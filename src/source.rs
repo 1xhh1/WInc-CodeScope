@@ -1,0 +1,564 @@
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use tree_sitter::{Node, Parser};
+
+pub type Docs = BTreeMap<u64, Doc>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Place {
+    pub path: String,
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl Place {
+    pub fn file(&self) -> &str {
+        self.path.rsplit(['/', '\\']).next().unwrap_or("")
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        same_path(&self.path, &other.path)
+            && self.name == other.name
+            && self.line == other.line
+            && self.column == other.column
+    }
+    pub fn detail(&self) -> String {
+        format!("{}  ·  L{}", self.file(), self.line)
+    }
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub place: Place,
+    pub file_local: bool,
+    pub start: usize,
+    pub end: usize,
+    pub calls: Vec<Place>,
+}
+
+#[derive(Debug)]
+pub struct Declaration {
+    pub place: Place,
+    pub file_local: bool,
+}
+
+#[derive(Debug)]
+pub struct Doc {
+    pub revision: u64,
+    pub path: String,
+    pub lang: String,
+    pub text: String,
+    pub functions: Vec<Function>,
+    pub macros: Vec<Place>,
+    pub declarations: Vec<Declaration>,
+    lines: Vec<usize>,
+    // UTF-8 byte ranges into the current snapshot.
+    names: Vec<(usize, usize)>,
+    pub dirty: bool,
+}
+pub const MAX_TEXT: usize = 2 * 1024 * 1024;
+// Legacy embedded headers often contain typographic punctuation in comments.
+// Do not guess an encoding for code, identifiers or string literals. Only
+// tolerate invalid UTF-8 inside comments, preserving all ASCII code columns.
+pub fn source_text(bytes: Vec<u8>, header: bool) -> Option<String> {
+    if bytes.len() > MAX_TEXT || bytes.contains(&0) {
+        return None;
+    }
+    let mut text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) if header => {
+            let src = e.as_bytes();
+            if src
+                .iter()
+                .any(|&b| b.is_ascii_control() && !b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            let mut i = 0;
+            let mut quote = None;
+            while i < src.len() {
+                let b = src[i];
+                if !b.is_ascii() {
+                    return None;
+                }
+                if let Some(q) = quote {
+                    if b == b'\\' && src.get(i + 1).is_some_and(u8::is_ascii) {
+                        i += 1;
+                    } else if b == q {
+                        quote = None;
+                    }
+                } else if matches!(b, b'\'' | b'"') {
+                    quote = Some(b);
+                } else if src[i..].starts_with(b"//") {
+                    i += src[i..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(src.len() - i);
+                    continue;
+                } else if src[i..].starts_with(b"/*") {
+                    i += src[i + 2..].windows(2).position(|w| w == b"*/")? + 4;
+                    continue;
+                }
+                i += 1;
+            }
+            // One placeholder per legacy byte. No physical file is rewritten.
+            let mut data = e.into_bytes();
+            for byte in &mut data {
+                if !byte.is_ascii() {
+                    *byte = b'?';
+                }
+            }
+            String::from_utf8(data).ok()?
+        }
+        _ => return None,
+    };
+    if text.starts_with('\u{feff}') {
+        text.drain(..3);
+    }
+    Some(text)
+}
+// Winc caps non-page messages at 1 MiB. Each four-number entry is at most 26 bytes.
+pub const MAX_HIGHLIGHTS: usize = 36_000;
+pub const KINDS: [&str; 4] = ["string", "keyword", "number", "type"];
+pub type Marks = [String; 4];
+
+pub fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(n, _)| n + 1))
+        .collect()
+}
+
+pub fn row<'a>(text: &'a str, starts: &[usize], line: usize) -> Option<&'a str> {
+    let from = *starts.get(line.checked_sub(1)?)?;
+    let end = starts.get(line).copied().unwrap_or(text.len());
+    Some(text[from..end].trim_end_matches(['\r', '\n']))
+}
+
+fn byte_in_line(s: &str, col: usize) -> Option<usize> {
+    let n = col.checked_sub(1)?;
+    if s.is_ascii() {
+        return (n <= s.len()).then_some(n);
+    }
+    s.char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(s.len()))
+        .nth(n)
+}
+
+pub fn coords(point: &Value) -> Option<(usize, usize)> {
+    let line = point["line"].as_u64()? as usize;
+    let col = point["column"].as_u64()? as usize;
+    (line > 0 && col > 0).then_some((line, col))
+}
+
+pub fn units(s: &str, encoding: &str) -> usize {
+    match encoding {
+        "utf-8" => s.len(),
+        "utf-32" => s.chars().count(),
+        _ => s.encode_utf16().count(),
+    }
+}
+
+pub fn scalar_column(line: &str, encoded: usize, encoding: &str) -> usize {
+    let mut n = 0;
+    line.chars()
+        .take_while(|c| {
+            n += match encoding {
+                "utf-8" => c.len_utf8(),
+                "utf-32" => 1,
+                _ => c.len_utf16(),
+            };
+            n <= encoded
+        })
+        .count()
+        + 1
+}
+
+impl Doc {
+    pub fn from(p: &Value) -> Option<Self> {
+        let lang = p["language"].as_str()?;
+        let text = p["text"].as_str()?;
+        let path = p["path"].as_str()?;
+        if !matches!(lang, "rust" | "c" | "cpp") || text.len() > MAX_TEXT || path.is_empty() {
+            return None;
+        }
+        Some(Self::new(path, lang, text.into(), p["revision"].as_u64()?))
+    }
+    pub fn new(path: &str, lang: &str, text: String, revision: u64) -> Self {
+        Self {
+            revision,
+            path: path.strip_prefix(r"\\?\").unwrap_or(path).into(),
+            lang: lang.into(),
+            lines: line_starts(&text),
+            text,
+            functions: vec![],
+            macros: vec![],
+            declarations: vec![],
+            names: vec![],
+            dirty: true,
+        }
+    }
+    pub fn offset(&self, line: usize, col: usize) -> Option<usize> {
+        Some(
+            self.lines.get(line.checked_sub(1)?)?
+                + byte_in_line(row(&self.text, &self.lines, line)?, col)?,
+        )
+    }
+    pub fn prefix(&self, place: &Place) -> &str {
+        self.offset(place.line, place.column)
+            .map(|n| &self.text[self.lines[place.line - 1]..n])
+            .unwrap_or("")
+    }
+    pub fn line(&self, n: usize) -> &str {
+        row(&self.text, &self.lines, n).unwrap_or("")
+    }
+
+    // On a failed edit the caller drops this snapshot until a fresh one is available.
+    pub fn change(&mut self, p: &Value) -> Option<()> {
+        if let Some(text) = p["text"].as_str() {
+            if text.len() > MAX_TEXT {
+                return None;
+            }
+            self.text = text.into();
+            self.lines = line_starts(text);
+        } else {
+            if p["baseRevision"].as_u64()? != self.revision {
+                return None;
+            }
+            for edit in p["changes"].as_array()? {
+                let at = |k: &str| {
+                    let (l, c) = coords(&edit[k])?;
+                    self.offset(l, c)
+                };
+                let (a, b) = (at("start")?, at("end")?);
+                let s = edit["text"].as_str()?;
+                if b < a || self.text.len() - (b - a) + s.len() > MAX_TEXT {
+                    return None;
+                }
+                self.text.replace_range(a..b, s);
+                self.lines = line_starts(&self.text);
+            }
+        }
+        self.revision = p["revision"].as_u64()?;
+        self.dirty = true;
+        self.names.clear();
+        self.functions.clear();
+        self.macros.clear();
+        self.declarations.clear();
+        Some(())
+    }
+
+    fn place(&self, node: Node) -> Place {
+        let pos = node.start_position();
+        Place {
+            path: self.path.clone(),
+            name: self.text[node.byte_range()].into(),
+            line: pos.row + 1,
+            column: self.text[self.lines[pos.row]..node.start_byte()]
+                .chars()
+                .count()
+                + 1,
+        }
+    }
+    pub fn parse(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let mut parser = Parser::new();
+        let language = match self.lang.as_str() {
+            "rust" => tree_sitter_rust::LANGUAGE,
+            "cpp" => tree_sitter_cpp::LANGUAGE,
+            _ => tree_sitter_c::LANGUAGE,
+        };
+        if parser.set_language(&language.into()).is_err() {
+            return;
+        }
+        let masked = (self.lang != "rust")
+            .then(|| crate::c_macros::mask(&self.text))
+            .flatten();
+        let Some(tree) = parser.parse(masked.as_deref().unwrap_or(self.text.as_bytes()), None)
+        else {
+            return;
+        };
+        // Masked AUTOSAR wrappers still need selectable names in the editor.
+        if let Some(bytes) = &masked {
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] != self.text.as_bytes()[i]
+                    && self.text.as_bytes()[i].is_ascii_uppercase()
+                {
+                    let start = i;
+                    while i < bytes.len()
+                        && (self.text.as_bytes()[i].is_ascii_alphanumeric()
+                            || self.text.as_bytes()[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    if crate::c_macros::is_wrapper(&self.text[start..i]) {
+                        self.names.push((start, i));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.dirty = false;
+        let parsed = masked.as_deref().unwrap_or(self.text.as_bytes());
+        let mut cursor = tree.walk();
+        let mut stack: Vec<usize> = Vec::new();
+        loop {
+            let node = cursor.node();
+            while stack
+                .last()
+                .is_some_and(|i| self.functions[*i].end <= node.start_byte())
+            {
+                stack.pop();
+            }
+            if node.is_named() && !node.is_missing() {
+                match node.kind() {
+                    "preproc_def" | "preproc_function_def" if self.lang != "rust" => {
+                        if let Some(name) = node.child_by_field_name("name")
+                            && (1..=1024).contains(&name.byte_range().len())
+                        {
+                            self.macros.push(self.place(name));
+                        }
+                    }
+                    "function_declarator" if self.lang != "rust" => {
+                        if let Some((name, owner)) = prototype(node)
+                            && (1..=1024).contains(&name.byte_range().len())
+                            && let Some(name) =
+                                crate::c_macros::definition_name(owner, name, &self.text)
+                        {
+                            self.declarations.push(Declaration {
+                                place: self.place(name),
+                                file_local: owner.kind() != "field_declaration"
+                                    && has_static(owner, parsed),
+                            });
+                        }
+                    }
+                    "function_item" | "function_definition" => {
+                        if let Some(name) = function_name(node)
+                            .and_then(|name| {
+                                if self.lang == "rust" {
+                                    Some(name)
+                                } else {
+                                    crate::c_macros::definition_name(node, name, &self.text)
+                                }
+                            })
+                            .filter(|n| {
+                                n.end_byte() > n.start_byte() && n.byte_range().len() <= 1024
+                            })
+                        {
+                            // Restrict file-local C/C++ implementations, but keep inline
+                            // header definitions visible to including translation units.
+                            let file_local = self.lang != "rust"
+                                && !is_header(&self.path)
+                                && has_static(node, parsed);
+                            stack.push(self.functions.len());
+                            self.functions.push(Function {
+                                place: self.place(name),
+                                file_local,
+                                start: node.start_byte(),
+                                end: node.end_byte(),
+                                calls: vec![],
+                            });
+                        }
+                    }
+                    "call_expression" => {
+                        if let Some(&i) = stack.last()
+                            && let Some(name) = node
+                                .child_by_field_name("function")
+                                .and_then(call_name)
+                                .filter(|n| {
+                                    n.end_byte() > n.start_byte() && n.byte_range().len() <= 1024
+                                })
+                        {
+                            let target = self.place(name);
+                            if self.lang == "rust" || !crate::c_macros::is_wrapper(&target.name) {
+                                self.functions[i].calls.push(target);
+                            }
+                        }
+                    }
+                    "identifier"
+                    | "field_identifier"
+                    | "type_identifier"
+                    | "shorthand_field_identifier"
+                    | "namespace_identifier"
+                        if node.end_byte() > node.start_byte()
+                            && node.byte_range().len() <= 1024 =>
+                    {
+                        self.names.push((node.start_byte(), node.end_byte()));
+                    }
+                    _ => (),
+                }
+            }
+            if !matches!(
+                node.kind(),
+                "comment"
+                    | "line_comment"
+                    | "block_comment"
+                    | "string_literal"
+                    | "raw_string_literal"
+                    | "char_literal"
+            ) && cursor.goto_first_child()
+            {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    if masked.is_some() {
+                        self.names.sort_unstable();
+                        self.names.dedup();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    pub fn enclosing(&self, line: usize, col: usize) -> Option<&Function> {
+        let at = self.offset(line, col)?;
+        self.functions
+            .iter()
+            .rev()
+            .find(|f| f.start <= at && at <= f.end)
+    }
+    #[cfg(test)]
+    pub fn word(&self, line: usize, col: usize) -> Option<&str> {
+        self.word_offset(line, col).map(|(name, _)| name)
+    }
+    pub fn word_offset(&self, line: usize, col: usize) -> Option<(&str, usize)> {
+        let n = self.offset(line, col)?;
+        let i = self
+            .names
+            .partition_point(|(a, _)| *a <= n)
+            .checked_sub(1)?;
+        let (a, b) = self.names[i];
+        (n <= b).then_some((&self.text[a..b], a))
+    }
+    pub fn colors(&self, id: u64, marks: &Marks) -> Value {
+        let mut data = Vec::new();
+        if marks.iter().any(|s| !s.is_empty()) {
+            let (mut start, mut count, mut current) = (0, 0, 0);
+            for &(a, b) in &self.names {
+                let word = &self.text[a..b];
+                if let Some(kind) = marks.iter().position(|s| s == word) {
+                    let line = self.lines.partition_point(|n| *n <= a);
+                    if line != current || start > a {
+                        start = self.lines[line - 1];
+                        count = 0;
+                        current = line;
+                    }
+                    count += self.text[start..a].chars().count();
+                    start = a;
+                    data.extend([line, count + 1, word.chars().count(), kind]);
+                    if data.len() >= 4 * MAX_HIGHLIGHTS {
+                        break;
+                    }
+                }
+            }
+        }
+        json!({"document":id,"revision":self.revision,"kinds":KINDS,"data":data})
+    }
+}
+
+fn has_static(node: Node, parsed: &[u8]) -> bool {
+    node.children(&mut node.walk()).any(|child| {
+        child.kind() == "storage_class_specifier"
+            && parsed.get(child.byte_range()) == Some(b"static")
+    })
+}
+
+// Walk outwards from the function's own declarator. A pointer outside it
+// belongs to the return type. A pointer inside it declares a variable.
+fn prototype(node: Node) -> Option<(Node, Node)> {
+    let mut name = node.child_by_field_name("declarator")?;
+    for _ in 0..32 {
+        match name.kind() {
+            "identifier" | "field_identifier" => break,
+            "qualified_identifier" | "template_function" | "template_method" => {
+                name = name.child_by_field_name("name")?;
+            }
+            "parenthesized_declarator" => name = name.named_child(0)?,
+            _ => return None,
+        }
+    }
+    if !matches!(name.kind(), "identifier" | "field_identifier") || name.is_missing() {
+        return None;
+    }
+    let mut owner = node.parent()?;
+    for _ in 0..32 {
+        match owner.kind() {
+            "declaration" | "field_declaration" => return Some((name, owner)),
+            "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator"
+            | "function_declarator" => owner = owner.parent()?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn function_name(mut n: Node) -> Option<Node> {
+    for _ in 0..32 {
+        match n.kind() {
+            "identifier" | "field_identifier" | "operator_name" | "destructor_name" => {
+                return Some(n);
+            }
+            "parenthesized_declarator" => n = n.named_child(0)?,
+            _ => {
+                n = n
+                    .child_by_field_name("name")
+                    .or_else(|| n.child_by_field_name("declarator"))?
+            }
+        }
+    }
+    None
+}
+
+fn call_name(mut n: Node) -> Option<Node> {
+    for _ in 0..24 {
+        n = match n.kind() {
+            "identifier" | "field_identifier" => return Some(n),
+            "field_expression" => n.child_by_field_name("field")?,
+            "generic_function" => n.child_by_field_name("function")?,
+            "scoped_identifier"
+            | "qualified_identifier"
+            | "template_function"
+            | "template_method" => n.child_by_field_name("name")?,
+            "parenthesized_expression" => n.named_child(0)?,
+            _ => return None,
+        };
+    }
+    None
+}
+pub fn by_path<'a>(docs: &'a Docs, path: &str) -> Option<&'a Doc> {
+    docs.values().find(|d| same_path(&d.path, path))
+}
+pub fn same_path(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                x.eq_ignore_ascii_case(&y) || matches!((x, y), (b'/', b'\\') | (b'\\', b'/'))
+            }))
+}
+pub fn is_header(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp"
+    )
+}
+#[cfg(test)]
+pub fn syntax_calls(docs: &Docs, center: &Place, incoming: bool) -> Vec<Place> {
+    crate::index::Index::default()
+        .search(docs)
+        .calls(center, incoming)
+        .into_iter()
+        .map(|r| r.place)
+        .collect()
+}

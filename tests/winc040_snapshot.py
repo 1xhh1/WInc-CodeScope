@@ -1,0 +1,127 @@
+"""Stage only an isolated test copy from a local Winc 0.4.0 checkout."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DIR = ROOT / "target/winc-040-offscreen"
+parser = argparse.ArgumentParser()
+parser.add_argument("--source", type=Path, required=True)
+parser.add_argument("--exe", type=Path, required=True)
+parser.add_argument("--editor-exe", type=Path)
+parser.add_argument("--zip", type=Path, help="Test Winc's installer in a disposable directory")
+parser.add_argument("--editor-zip", type=Path)
+args = parser.parse_args()
+DIR.mkdir(exist_ok=True, parents=True)
+exe = args.exe.resolve(strict=True)
+repo = args.source.resolve(strict=True)
+commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+assert commit.startswith("4b1a55e"), commit
+archive = DIR / "clean.tar"
+if not archive.exists():
+    subprocess.run(["git", "-C", repo, "archive", "--format=tar", "-o", archive, commit], check=True)
+    with tarfile.open(archive) as source:
+        source.extractall(DIR, filter="data")
+assert (DIR / "VERSION").read_text().strip() == "0.4.0"
+src = DIR / "crates/winc-app/src"
+snapshot = src / "app/snapshot/settings/plugins/code.rs"
+panel = src / "app/plugins/panel.rs"
+
+
+def include(path, extra):
+    marker = "// CodeScope test fixture"
+    original = path.read_text(encoding="utf8").split(marker)[0].rstrip()
+    updated = original + "\n\n" + marker + "\n" + extra
+    if updated != path.read_text(encoding="utf8"):
+        path.write_text(updated, encoding="utf8", newline="\n")
+
+
+include(panel, """
+#[cfg(test)]
+impl App {
+    pub(in crate::app) fn codescope_panel_fixture(&mut self, plugin: &str) {
+        self.code_fake_file_page(plugin, "explore", &[]);
+        let p = self.plugins.as_mut().unwrap().active.code.get_mut(plugin).unwrap();
+        p.pages.last_mut().unwrap().panel = true;
+    }
+}
+""")
+# Exercise the unmodified installer in a test-only directory. The second ZIP
+# must replace the first, including all runtime assets.
+include(src / "app/plugins/install.rs", """
+#[cfg(all(test, windows))]
+#[test]
+fn codescope_040_install_archives() {
+    let zip = std::env::var_os("CODESCOPE_INSTALL_ZIP").unwrap();
+    let root = std::env::temp_dir().join(format!("codescope-install-{}-{}",
+        std::process::id(), std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    for (source, exe, replacing) in [
+        (zip, "CODESCOPE_PACKAGE_EXE", false),
+        (std::env::var_os("CODESCOPE_INSTALL_EDITOR_ZIP").unwrap(), "CODESCOPE_EDITOR_EXE", true),
+    ] {
+        let PluginFound::One(prepared) = prepare_source(source.into(), root.clone(), true).unwrap()
+            else { panic!("expected a single plugin") };
+        assert_eq!(prepared.id, "lh.codescope");
+        assert!(prepared.binary.is_none());
+        let PluginOperation::Installed { folder, replaced_locally, .. } = install(*prepared).unwrap()
+            else { panic!("expected installation") };
+        assert_eq!(replaced_locally, replacing);
+        assert_eq!(folder.parent().unwrap(), root);
+        let exe = PathBuf::from(std::env::var_os(exe).unwrap());
+        let reference = exe.parent().unwrap();
+        let icons = std::fs::read_dir(reference.join("icons")).unwrap();
+        let mut files = vec![PathBuf::from("plugin.json"), PathBuf::from("codescope.exe")];
+        for icon in icons {
+            files.push(PathBuf::from("icons").join(icon.unwrap().file_name()));
+        }
+        assert!(files.len() > 2);
+        for file in files {
+            assert!(std::fs::read(folder.join(&file)).unwrap()
+                == std::fs::read(reference.join(&file)).unwrap(), "{file:?}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    eprintln!("Verified native ZIP installation, replacement and all runtime icons");
+}
+""")
+# Winc's generic fake host decodes with an empty asset root. Use the same
+# icon resolver as its process reader, pointing at the unpacked test plugin.
+include(src / "app/plugins/code.rs", """
+#[cfg(test)]
+impl App {
+    pub(in crate::app) fn codescope_message(&mut self, plugin: &str, body: &str) {
+        self.code_watch_host();
+        let exe = std::path::PathBuf::from(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap());
+        let icons = nodes::PageIcons::new(exe.parent().unwrap().to_owned());
+        if let Some(plugins) = &self.plugins {
+            self.code_inbound(plugin, messages::decode_with_icons(body.to_owned(), &plugins.code.source, &icons));
+        }
+    }
+}
+""")
+include(snapshot, (ROOT / "tests/host/winc040_snapshot.rs").read_text(encoding="utf8"))
+out = DIR / "screens"
+out.mkdir(exist_ok=True)
+env = dict(os.environ, RUSTUP_TOOLCHAIN=os.environ.get("RUSTUP_TOOLCHAIN","stable"), CODESCOPE_PACKAGE_EXE=str(exe), CODESCOPE_EDITOR_EXE=str(args.editor_exe.resolve(strict=True) if args.editor_exe else exe), CODESCOPE_TEST_PNG=str(out),
+           CARGO_TARGET_DIR=str(DIR / "target"), CARGO_PROFILE_TEST_DEBUG="0",
+           CARGO_PROFILE_TEST_CODEGEN_UNITS="16", CARGO_BUILD_JOBS="1")
+env.pop("CODESCOPE_INSTALL_ZIP", None)
+env.pop("CODESCOPE_INSTALL_EDITOR_ZIP", None)
+env.pop("CODESCOPE_BASELINE_035", None)
+if args.zip or args.editor_zip:
+    if not (args.zip and args.editor_zip and args.editor_exe):
+        parser.error("Provide --zip, --editor-zip and --editor-exe together")
+    env["CODESCOPE_INSTALL_ZIP"] = str(args.zip.resolve(strict=True))
+    env["CODESCOPE_INSTALL_EDITOR_ZIP"] = str(args.editor_zip.resolve(strict=True))
+skip = [] if args.zip else ["--skip", "codescope_040_install_archives"]
+result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
+                         "--lib", "codescope_040_", "--", "--nocapture","--test-threads=1", *skip],
+                        env=env, cwd=DIR, stdout=subprocess.PIPE)
+print(result.stdout.decode("utf-8"))
+result.check_returncode()
+assert (b"6 passed" if args.zip else b"5 passed") in result.stdout
+print("Offscreen frames:", out)

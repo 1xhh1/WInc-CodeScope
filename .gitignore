@@ -1,0 +1,10 @@
+/target/
+/targetcargo-local/
+/.local/
+/.env
+/.env.*
+/demo/target/
+/dist/
+/plugins/codescope/codescope.exe
+*.pdb
+__pycache__/

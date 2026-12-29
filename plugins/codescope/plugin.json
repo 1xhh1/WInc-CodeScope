@@ -1,0 +1,89 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "lh.codescope",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.3.6",
+  "winc": ">=0.4.0",
+  "platforms": [
+    "windows"
+  ],
+  "permissions": [
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/codescope.exe"
+    },
+    {
+      "kind": "file",
+      "scope": "workspace"
+    }
+  ],
+  "main": {
+    "command": {
+      "windows": "${plugin:dir}/codescope.exe"
+    }
+  },
+  "contributes": {
+    "pages": [
+      {
+        "id": "explore",
+        "title": "CodeScope",
+        "where": "panel",
+        "icon": "winc:layers"
+      }
+    ],
+    "buttons": [
+      {
+        "command": "page:lh.codescope.explore",
+        "where": "tabBar",
+        "title": "%command.panelTooltip%",
+        "icon": "winc:layers"
+      }
+    ],
+    "menus": [
+      {
+        "command": "page:lh.codescope.explore",
+        "where": [
+          "editor",
+          "selection"
+        ],
+        "title": "%command.panel%",
+        "icon": "winc:layers"
+      },
+      {
+        "command": "main:lh.codescope.definition",
+        "where": [
+          "editor",
+          "selection"
+        ],
+        "title": "%command.definition%",
+        "when": {
+          "languages": [
+            "c",
+            "cpp"
+          ]
+        }
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "ctrl+alt+g",
+        "command": "page:lh.codescope.explore"
+      },
+      {
+        "key": "ctrl+f9",
+        "command": "page:lh.codescope.explore"
+      },
+      {
+        "key": "ctrl+alt+d",
+        "command": "main:lh.codescope.definition",
+        "language": [
+          "c",
+          "cpp"
+        ]
+      }
+    ]
+  }
+}

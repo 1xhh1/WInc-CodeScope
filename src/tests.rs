@@ -1,0 +1,1292 @@
+use crate::app::App;
+use crate::model::*;
+use crate::source::*;
+use serde_json::{Value, json};
+
+fn snapshot(lang: &str, path: &str, text: &str) -> Value {
+    json!({"language":lang,"document":1,"revision":1,"path":path,"text":text})
+}
+fn doc(lang: &str, text: &str) -> Doc {
+    let mut d = Doc::from(&snapshot(lang, r"D:\测试\main.rs", text)).unwrap();
+    d.parse();
+    d
+}
+fn location(name: &str, line: usize) -> Place {
+    Place {
+        path: r"D:\work\main.rs".into(),
+        name: name.into(),
+        line,
+        column: 4,
+    }
+}
+
+#[test]
+fn cortex_interrupt_and_static_helper() {
+    let d = doc(
+        "c",
+        "static unsigned *read_adc(void) { return 0; }\nvoid TIM1_IRQHandler(void) { read_adc(); read_adc(); }",
+    );
+    assert_eq!(d.functions[0].place.name, "read_adc");
+    let f = d.enclosing(2, 32).unwrap();
+    assert_eq!(f.place.name, "TIM1_IRQHandler");
+    let center = f.place.clone();
+    let docs = Docs::from([(1, d)]);
+    let targets = syntax_calls(&docs, &center, false);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].line, 1);
+    assert_eq!(syntax_calls(&docs, &targets[0], true), [center]);
+}
+
+#[test]
+fn cpp_qualified_and_member_calls() {
+    let d = doc(
+        "cpp",
+        "void Motor::step(int n) { timer.set(n); hw::flush(); }",
+    );
+    let f = &d.functions[0];
+    assert_eq!(f.place.name, "step");
+    assert_eq!(
+        f.calls.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["set", "flush"]
+    );
+}
+
+#[test]
+fn rust_nested_methods_await_generics_and_strings() {
+    let d = doc(
+        "rust",
+        r#"async fn poll(){
+    fn inner(){ helper(); }
+    let label = "skip()";
+    // skip();
+    adc.read::<u16>().await;
+    bus::publish();
+}"#,
+    );
+    assert_eq!(d.functions.len(), 2);
+    assert_eq!(d.enclosing(2, 20).unwrap().place.name, "inner");
+    assert_eq!(
+        d.functions[0]
+            .calls
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "publish"]
+    );
+    assert_eq!(d.functions[1].calls[0].name, "helper");
+    assert!(d.word(3, 19).is_none());
+}
+
+#[test]
+fn highlights_ignore_substrings_strings_comments_and_survive_unicode_edit() {
+    let mut d = doc(
+        "rust",
+        "fn run() {\r\n    let 速度 = 0; let 速度表 = \"速度\"; // 速度\r\n    set(速度);\r\n}",
+    );
+    let marks = ["速度".into(), "set".into(), String::new(), String::new()];
+    assert_eq!(
+        d.colors(7, &marks)["data"],
+        json!([2, 9, 2, 0, 3, 5, 3, 1, 3, 9, 2, 0])
+    );
+    d.change(&json!({"baseRevision":1,"revision":2,"changes":[
+        {"start":{"line":2,"column":9},"end":{"line":2,"column":11},"text":"new_speed"},
+        {"start":{"line":3,"column":1},"end":{"line":3,"column":1},"text":"\n"}
+    ]}))
+    .unwrap();
+    d.parse();
+    assert_eq!(d.colors(7, &marks)["data"], json!([4, 5, 3, 1, 4, 9, 2, 0]));
+    assert_eq!(d.word(4, 10), Some("速度"));
+    assert_eq!(d.colors(7, &Marks::default())["data"], json!([]));
+}
+
+#[test]
+fn revision_and_bounds_reject_bad_edits() {
+    let mut d = doc("rust", "fn f(){}");
+    assert!(
+        d.change(&json!({"baseRevision":9,"revision":2,"changes":[]}))
+            .is_none()
+    );
+    assert!(
+        d.change(&json!({"baseRevision":1,"revision":2,"changes":[
+        {"start":{"line":2,"column":1},"end":{"line":2,"column":8},"text":""}]}))
+            .is_none()
+    );
+    assert!(
+        d.change(&json!({"revision":2,"text":"fn next() {}"}))
+            .is_some()
+    );
+    assert!(d.dirty);
+    assert!(d.offset(1, 0).is_none());
+    assert!(d.offset(0, 1).is_none());
+    assert!(d.offset(1, 100).is_none());
+}
+
+#[test]
+fn non_bmp_unicode_position_round_trips() {
+    for (enc, n) in [("utf-8", 8), ("utf-16", 4), ("utf-32", 3)] {
+        assert_eq!(units("测🚀a", enc), n);
+        assert_eq!(scalar_column("测🚀abc", n, enc), 4);
+    }
+}
+
+#[test]
+fn history_keeps_sibling_branches_and_is_bounded() {
+    let mut trail = Trail::default();
+    let a = location("main", 1);
+    let b = location("timer", 4);
+    let c = location("motor", 10);
+    for p in [&a, &b, &a, &c, &a, &b] {
+        trail.visit(p);
+    }
+    assert_eq!(trail.items.len(), 3);
+    assert_eq!(trail.current, Some(1));
+    assert_eq!(trail.items[2].0, Some(0));
+    for line in 20..197 {
+        trail.visit(&location("func", line));
+    }
+    assert_eq!(trail.items.len(), 160);
+    assert_eq!(trail.items[0].0, None);
+    assert_eq!(trail.parent(), Some(158));
+}
+
+#[test]
+fn cycles_do_not_expand_and_duplicate_nodes_are_removed() {
+    let mut graph = Graph {
+        center: Some(location("main", 1)),
+        ..Graph::default()
+    };
+    graph.populate(
+        None,
+        Direction::Out,
+        vec![Hit::local(location("run", 2)); 2],
+        "fake",
+    );
+    graph.populate(
+        Some(0),
+        Direction::Out,
+        vec![Hit::local(location("main", 1))],
+        "fake",
+    );
+    assert_eq!(graph.nodes.len(), 2);
+    assert!(graph.nodes[1].looped);
+    assert_eq!(graph.nodes[0].children, [1]);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_file_uri_normalization_keeps_data_and_rejects_other_documents() {
+    let d = doc("rust", "fn main() {}");
+    let item = json!({"uri":"file:///d%3A/%E6%B5%8B%E8%AF%95/main.rs","data":{"id":35}});
+    let verified = local_item(&item, &d).unwrap();
+    assert_eq!(verified["uri"], "file:///D:/%E6%B5%8B%E8%AF%95/main.rs");
+    assert_eq!(verified["data"], item["data"]);
+    assert!(local_item(&json!({"uri":"file:///D:/elsewhere.rs"}), &d).is_none());
+    assert!(local_item(&json!({"uri":"https://example.invalid/"}), &d).is_none());
+}
+
+#[test]
+fn preview_handles_column_encoding_and_outdated_lines() {
+    let mut v = Preview::new(
+        Hit {
+            place: location("fun", 2),
+            encoded: Some((9, "utf-16".into())),
+        },
+        Default::default(),
+    );
+    v.fill("header\n/*🚀*/fn fun(){}", "buffer");
+    assert_eq!(v.hit.place.column, 9);
+    assert_eq!(v.snippet, "header\n/*🚀*/fn fun(){}");
+    let mut old = Preview::new(Hit::local(location("fun", 60)), Default::default());
+    old.fill("hello", "buffer");
+    assert!(old.snippet.is_empty());
+    assert!(old.info.contains("Refresh"));
+}
+
+fn ready() -> App {
+    let mut a = App::default();
+    a.receive(&event("winc/pageOpened", json!({"page":"explore"})));
+    a.receive(&event(
+        "winc/documentOpened",
+        snapshot(
+            "rust",
+            r"D:\work\main.rs",
+            "fn run() { tick(); }\nfn tick() {}",
+        ),
+    ));
+    a.active = Some((1, 1, 4));
+    a.refresh();
+    a
+}
+fn query(app: &App, method: &str) -> u64 {
+    app.outbox
+        .iter()
+        .rev()
+        .find(|e| e["method"] == method)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn stale_server_replies_cannot_replace_new_graph() {
+    let mut a = ready();
+    let old = query(&a, "winc/lspServers");
+    a.active = Some((1, 2, 4));
+    a.refresh();
+    let latest = query(&a, "winc/lspServers");
+    assert_ne!(old, latest);
+    a.receive(&json!({"id":old,"result":{"servers":[]}}));
+    assert!(a.graph.nodes.is_empty());
+    a.receive(&json!({"id":latest,"error":{"code":-32002}}));
+    assert_eq!(a.graph.nodes[0].hit.place.name, "run");
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "tick");
+    assert!(!a.loading);
+}
+
+#[test]
+fn locked_graph_retains_focus_and_new_workspace_drops_state() {
+    let mut a = ready();
+    a.receive(&event("winc/click", json!({"id":"lock"})));
+    a.active = Some((1, 2, 4));
+    a.refresh();
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "run");
+    a.receive(&event("winc/click", json!({"id":"lock"})));
+    a.refresh();
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "tick");
+    a.marks[0] = "tick".into();
+    a.receive(&event("winc/workspaceChanged", json!({})));
+    assert!(a.docs.is_empty() && a.trail.items.is_empty() && a.graph.center.is_none());
+    assert_eq!(a.marks, Marks::default());
+}
+
+#[test]
+fn independent_mark_slots_are_stable_and_reusable() {
+    let mut app = App::default();
+    let mut r = snapshot(
+        "rust",
+        r"D:\work\main.rs",
+        "fn run(a:i32,b:i32,c:i32,d:i32,e:i32){}",
+    );
+    app.receive(&event("winc/documentOpened", r.clone()));
+    for column in [8, 14, 20, 26, 32, 14, 32] {
+        let at = json!({"line":1,"column":column});
+        r["selections"] = json!([{"start":at,"end":at}]);
+        app.receive(&event("winc/action", json!({"action":"mark"})));
+        let id = query(&app, "winc/getEditor");
+        app.receive(&json!({"id":id,"result":r}));
+    }
+    assert_eq!(app.marks, ["a", "e", "c", "d"]);
+    let colors = app.docs[&1].colors(1, &app.marks);
+    assert_eq!(
+        colors["data"],
+        json!([1, 8, 1, 0, 1, 20, 1, 2, 1, 26, 1, 3, 1, 32, 1, 1])
+    );
+}
+
+#[test]
+fn mixed_lsp_support_falls_back_only_for_missing_direction() {
+    let mut app = ready();
+    let id = query(&app, "winc/lspServers");
+    app.receive(&json!({"id":id,"result":{"servers":[{"name":"test","encoding":"utf-16"}]}}));
+    let id = query(&app, "winc/lspRequest");
+    app.receive(
+        &json!({"id":id,"result":{"result":[{"name":"run","uri":"file:///D:/work/main.rs"}]}}),
+    );
+    let requests: Vec<_> = app
+        .outbox
+        .iter()
+        .filter(|m| {
+            m["params"]["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("callHierarchy/"))
+        })
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(requests.len(), 2);
+    app.receive(&json!({"id":requests[1],"error":{"code":-32601}}));
+    assert!(app.loading);
+    app.receive(&json!({"id":requests[0],"result":{"result":[]}}));
+    assert_eq!(app.graph.source[0], "test");
+    assert!(app.graph.source[1].contains("Syntax"));
+    assert_eq!(
+        app.graph.nodes[app.graph.roots[1][0]].hit.place.name,
+        "tick"
+    );
+    assert!(!app.loading);
+}
+
+#[test]
+fn stdio_accepts_multiple_headers_and_limits_frame_size() {
+    let body = r#"{"text":"电机"}"#;
+    let data = format!(
+        "Content-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",
+        body.len()
+    );
+    assert_eq!(
+        crate::read(&mut data.as_bytes()).unwrap().unwrap()["text"],
+        "电机"
+    );
+    assert!(crate::read(&mut &b"Content-Length: 999999999\r\n\r\n"[..]).is_err());
+}
+
+#[test]
+fn autosar_wrappers_keep_the_real_declarator_and_columns() {
+    let text = r#"#define FUNC(r, section) r
+#define P2VAR(t, a, b) t *
+#define CREATE_CALLBACK(name) void name(void)
+FUNC(void, APP_CODE) Motor_Control(void) { sample_input(); }
+STATIC FUNC(Std_ReturnType, APP_CODE) ReadTemp(
+  P2VAR(uint16, AUTOMATIC, APP_DATA) value) { sample_input(); }
+CREATE_CALLBACK(on_change) { sample_input(); }
+s16_t sample_input(void) { read_channel(); }
+void read_channel(void) {}"#;
+    for lang in ["c", "cpp"] {
+        let d = doc(lang, text);
+        let names: Vec<_> = d.functions.iter().map(|f| f.place.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Motor_Control",
+                "ReadTemp",
+                "on_change",
+                "sample_input",
+                "read_channel"
+            ],
+            "{lang} {:#?}",
+            d.functions
+        );
+        for f in &d.functions {
+            let p = &f.place;
+            assert_eq!(d.word(p.line, p.column), Some(p.name.as_str()));
+            assert_eq!(p.column, d.line(p.line).find(&p.name).unwrap() + 1);
+            assert_eq!(d.enclosing(p.line, p.column).unwrap().place, *p);
+        }
+        let center = d.functions[3].place.clone();
+        let docs = Docs::from([(1, d)]);
+        assert_eq!(
+            syntax_calls(&docs, &center, true)
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Motor_Control", "ReadTemp", "on_change"]
+        );
+        assert_eq!(syntax_calls(&docs, &center, false)[0].name, "read_channel");
+    }
+}
+
+#[test]
+fn function_wrapper_prefix_preserves_ordinary_functions_and_calls() {
+    for lang in ["c", "cpp"] {
+        let parsed = doc(
+            lang,
+            "int CREATE_BUFFER(int n) { return n; }\nCREATE_HANDLER(poll) { CREATE_BUFFER(1); }",
+        );
+        assert_eq!(parsed.functions.len(), 2);
+        assert_eq!(parsed.functions[0].place.name, "CREATE_BUFFER");
+        assert_eq!(parsed.functions[1].place.name, "poll");
+        assert_eq!(parsed.functions[1].calls[0].name, "CREATE_BUFFER");
+    }
+}
+
+#[test]
+fn masking_skips_literals_comments_and_directives_and_handles_multiline_arguments() {
+    let prefix = "#define WRAP(x) \\\r\n FUNC(void, CODE) x\r\n/* FUNC(void,C) bogus() */\n// FUNC(a,b) fake\nconst char *s=\"FUNC(a,b) wrong\";\n";
+    let decl =
+        "FUNC /* ) */ (TYPE(1,2),\r\n CODE) /*🚀*/ ReadData(P2CONST(u8,A,B) p){ READ_ADC(); }";
+    let text = format!("{prefix}{decl}");
+    let masked = crate::c_macros::mask(&text).unwrap();
+    assert_eq!(masked.len(), text.len());
+    assert_eq!(&masked[..prefix.len()], prefix.as_bytes());
+    let d = doc("c", &text);
+    let f = d.functions.last().unwrap();
+    assert_eq!(f.place.name, "ReadData");
+    assert_eq!(f.place.column, " CODE) /*🚀*/ ".chars().count() + 1);
+    assert_eq!(f.calls[0].name, "READ_ADC");
+    assert_eq!(d.prefix(&f.place), " CODE) /*🚀*/ ");
+    assert!(crate::c_macros::mask("FUNC(x) ; FUNC(broken(").is_none());
+}
+
+fn click(a: &mut App, id: &str) {
+    a.receive(&event("winc/click", json!({"page":"explore","id":id})));
+}
+
+fn closed_target(encoding: &str, n: usize) -> App {
+    let mut a = ready();
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[]}}));
+    a.graph.populate(
+        None,
+        Direction::In,
+        vec![Hit {
+            place: Place {
+                path: r"D:\work\other.rs".into(),
+                name: "external".into(),
+                line: 2,
+                column: 1,
+            },
+            encoded: Some((n, encoding.to_owned())),
+        }],
+        "server",
+    );
+    a.outbox.clear();
+    a
+}
+
+#[test]
+fn click_converts_unopened_unicode_columns_for_all_lsp_encodings() {
+    for enc in ["utf-8", "utf-16", "utf-32"] {
+        let prefix = "/*测🚀*/fn ";
+        let mut a = closed_target(enc, units(prefix, enc));
+        let id = format!("go-{}-1", a.epoch);
+        click(&mut a, &id);
+        assert_eq!(a.outbox.len(), 1);
+        let req = query(&a, "winc/readFile");
+        a.receive(
+            &json!({"id":req,"result":{"text":format!("// header\r\n{prefix}external() {{}}")}}),
+        );
+        let opens: Vec<_> = a
+            .outbox
+            .iter()
+            .filter(|m| m["method"] == "winc/openFile")
+            .collect();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(
+            opens[0]["params"],
+            json!({"path":r"D:\work\other.rs","line":2,
+            "column":prefix.chars().count()+1,"view":"text"})
+        );
+        assert!(a.preview.is_none());
+    }
+}
+
+#[test]
+fn expired_diagram_and_superseded_reads_never_navigate() {
+    let mut a = closed_target("utf-16", 3);
+    let epoch = a.epoch;
+    click(&mut a, &format!("go-{}-0", epoch - 1));
+    assert!(a.outbox.is_empty());
+    click(&mut a, &format!("go-{epoch}-1"));
+    let request = query(&a, "winc/readFile");
+    click(&mut a, &format!("go-{epoch}-root"));
+    a.receive(&json!({"id":request,"result":{"text":"\nfn external(){}"}}));
+    let opens: Vec<_> = a
+        .outbox
+        .iter()
+        .filter(|m| m["method"] == "winc/openFile")
+        .collect();
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0]["params"]["path"], r"D:\work\main.rs");
+}
+
+#[test]
+fn locked_new_buffer_keeps_branches_and_can_then_expand() {
+    let mut a = closed_target("utf-16", 3);
+    let epoch = a.epoch;
+    click(&mut a, "lock");
+    assert!(!a.graph.nodes[1].expandable(&a.docs));
+    let mut p = snapshot("rust", r"D:\work\other.rs", "\nfn external(){ run(); }");
+    p["document"] = json!(2);
+    a.receive(&event("winc/documentOpened", p));
+    a.active = Some((2, 2, 4));
+    a.refresh();
+    assert!(a.locked && a.graph.nodes[1].expandable(&a.docs));
+    assert_eq!(a.epoch, epoch);
+    click(&mut a, &format!("fold-{epoch}-1"));
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[{"name":"test","encoding":"utf-16"}]}}));
+    assert_eq!(
+        a.outbox.last().unwrap()["params"]["params"]["position"]["character"],
+        3
+    );
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+}
+
+#[test]
+fn panel_actions_have_labels_and_visible_states_in_both_languages() {
+    fn buttons<'a>(
+        nodes: &'a [Value],
+        result: &mut std::collections::BTreeMap<&'a str, &'a Value>,
+    ) {
+        for node in nodes {
+            if node["type"] == "button" {
+                let id = node["id"].as_str().unwrap();
+                assert!(result.insert(id, node).is_none(), "duplicate {id}");
+                assert!(!node["text"].as_str().unwrap().trim().is_empty());
+                assert_eq!(node["compact"], true, "expected an icon for {id}");
+                assert_ne!(node["primary"], true, "{id} primary");
+                assert!(!node["tooltip"].as_str().unwrap().is_empty());
+                let glyph = node["icon"].as_str().unwrap();
+                assert!(
+                    glyph.starts_with("winc:")
+                        || std::path::Path::new("plugins/codescope")
+                            .join(glyph)
+                            .is_file(),
+                    "{id}: {glyph}"
+                );
+            }
+            if let Some(children) = node["children"].as_array() {
+                buttons(children, result);
+            }
+        }
+    }
+    for tag in ["en-US", "zh-CN"] {
+        let mut a = App::default();
+        a.receive(&event("winc/initialize", json!({"locale":tag})));
+        a.opened = true;
+        a.index.root = Some(r"D:\work".into());
+        a.index.authorized = true;
+        a.index.scope = vec!["drivers".into()];
+        a.docs.insert(1, doc("c", "int active(void) { return 0; }"));
+        a.inspected_at = Some((1, 1, 5));
+        a.graph.center = Some(location("active", 1));
+        a.trail.visit(a.graph.center.as_ref().unwrap());
+        for (width, mode) in [(594, "both"), (336, "incoming"), (400, "outgoing")] {
+            a.width = width;
+            click(&mut a, mode);
+            let view = crate::ui::render(&a);
+            let mut map = std::collections::BTreeMap::new();
+            buttons(&view, &mut map);
+            for id in [
+                "refresh", "lock", "live", "layout", "branches", "defines", "scope", "reindex",
+                "help", "history",
+            ] {
+                let b = map[id];
+                assert!(b["icon"].is_string(), "{id}");
+                assert!(!b["tooltip"].as_str().unwrap().is_empty(), "{id}");
+            }
+            for id in ["both", "incoming", "outgoing"] {
+                assert_eq!(map[id]["subtle"] == false, mode == id);
+            }
+            assert!(serde_json::to_string(&view).unwrap().contains("drivers"));
+        }
+        for id in ["lock", "live", "layout", "history"] {
+            click(&mut a, id);
+        }
+        let view = crate::ui::render(&a);
+        let mut map = std::collections::BTreeMap::new();
+        buttons(&view, &mut map);
+        assert_eq!(map["lock"]["text"], a.lang.text("Unlock", "解除锁定"));
+        assert_eq!(
+            map["live"]["text"],
+            a.lang.text("Stop following", "停止跟随")
+        );
+        assert_eq!(map["layout"]["text"], a.lang.text("Graph", "关系图"));
+        assert_eq!(map["history"]["icon"], "winc:history");
+        for id in ["live", "history", "lock", "layout"] {
+            assert_eq!(map[id]["subtle"], false, "{id}");
+        }
+        assert_eq!(map["reset"]["icon"], "winc:delete");
+        assert!(!a.index.busy());
+    }
+}
+
+fn assert_spots(node: &Value) {
+    let width = node["width"].as_i64().unwrap();
+    let spots = node["hotspots"].as_array().unwrap();
+    for (i, s) in spots.iter().enumerate() {
+        let bounds = |v: &Value| ["x", "y", "w", "h"].map(|k| v[k].as_i64().unwrap());
+        let [x, y, w, h] = bounds(s);
+        assert!(
+            x >= 0
+                && y >= 0
+                && w >= 24
+                && h >= 24
+                && x + w <= width
+                && y + h <= node["height"].as_i64().unwrap()
+        );
+        for t in &spots[..i] {
+            let [a, b, c, d] = bounds(t);
+            assert!(
+                x + w <= a || a + c <= x || y + h <= b || b + d <= y,
+                "{s} overlaps {t}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deep_graph_keeps_long_names_in_tips_and_actions_separate() {
+    let mut a = ready();
+    let full = "Demo_发送报文_ValidateAndForwardSignalToSecondaryController_Channel17";
+    a.graph.center = Some(location(full, 2));
+    for dir in BOTH {
+        let mut parent = None;
+        for depth in 1..=MAX_DEPTH {
+            let place = location(&format!("{full}_{depth}"), 10 + depth);
+            a.graph
+                .populate(parent, dir, vec![Hit::local(place)], "test");
+            let i = a.graph.nodes.len() - 1;
+            let node = &mut a.graph.nodes[i];
+            node.indexed = true;
+            node.expanded = depth < MAX_DEPTH;
+            node.sites = vec![location("run", 12345)];
+            parent = Some(i);
+        }
+    }
+    for width in [180, 256, 336, 391, 392, 567, 568, 594, 728, 1432, 2400] {
+        a.width = width;
+        for focus in [None, Some(Direction::In), Some(Direction::Out)] {
+            a.focus = focus;
+            for offset in [0, 4] {
+                a.offsets = [offset; 2];
+                let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+                assert_spots(&node);
+                let svg = node["source"].as_str().unwrap();
+                if width <= 336 {
+                    assert!(svg.contains('…') && !svg.contains(full));
+                }
+                assert!(svg.contains("12345"));
+                let mut names = 0;
+                for s in node["hotspots"].as_array().unwrap() {
+                    if s["id"].as_str().unwrap().starts_with("go-") {
+                        let tip = s["tooltip"].as_str().unwrap();
+                        assert!(tip.starts_with(full) && tip.contains("main.rs:"));
+                        names += 1;
+                    }
+                }
+                assert!(names >= 5);
+            }
+        }
+    }
+    a.outbox.clear();
+    let key = format!("fold-{}-0", a.epoch);
+    click(&mut a, &key);
+    assert!(!a.graph.nodes[0].expanded);
+    click(&mut a, &key);
+    assert!(a.graph.nodes[0].expanded);
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+}
+
+#[test]
+fn diagrams_bound_hotspots_escape_xml_and_page_large_groups() {
+    let mut a = ready();
+    let places = (1..=80)
+        .map(|n| Hit::local(location(&format!("a<&>_函数_{n}"), n)))
+        .collect();
+    a.graph.populate(None, Direction::In, places, "test");
+    for i in &a.graph.roots[0] {
+        let node = &mut a.graph.nodes[*i];
+        node.indexed = true;
+        node.sites = vec![location("run", 1217)];
+    }
+    for width in [180, 300, 336, 567, 568, 594, 690, 1200] {
+        a.receive(&event(
+            "winc/pageResized",
+            json!({"page":"explore","width":width}),
+        ));
+        let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+        let svg = node["source"].as_str().unwrap();
+        assert!(svg.contains("a&lt;&amp;&gt;"));
+        assert!(svg.contains(":1217"));
+        let spots = node["hotspots"].as_array().unwrap();
+        for prefix in ["peek-", "site-", "fold-", "go-"] {
+            assert!(
+                spots
+                    .iter()
+                    .any(|s| s["id"].as_str().unwrap().starts_with(prefix))
+            );
+        }
+        assert_spots(&node);
+        let next = spots.iter().find(|s| s["tooltip"] == "Next group").unwrap();
+        click(&mut a, next["id"].as_str().unwrap());
+        assert_eq!(a.offsets[0], if width < 568 { 4 } else { 8 });
+        let page = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+        let previous = page["hotspots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tooltip"] == "Previous group")
+            .unwrap();
+        assert!(previous["w"].as_i64().unwrap() >= 24);
+        click(&mut a, previous["id"].as_str().unwrap());
+        assert_eq!(a.offsets, [0; 2]);
+    }
+}
+
+#[test]
+fn static_wrappers_hide_private_definitions_and_their_callers() {
+    for lang in ["c", "cpp"] {
+        for storage in ["static", "STATIC", "STATIC_INLINE", "LOCAL_INLINE"] {
+            let mut global = Doc::new(
+                r"D:\work\public.c",
+                lang,
+                "int Read(){return 2;}\nvoid Caller(){Read(); Read();}".into(),
+                1,
+            );
+            let mut private = Doc::new(
+                r"D:\work\private.c",
+                lang,
+                format!(
+                    "{storage} FUNC(int,CODE) Read(void){{return 1;}}\nvoid Local(){{Read();}}"
+                ),
+                1,
+            );
+            global.parse();
+            private.parse();
+            assert!(private.functions[0].file_local, "{storage} in {lang}");
+            let docs = Docs::from([(1, global), (2, private)]);
+            let index = crate::index::Index::default();
+            let search = index.search(&docs);
+            for id in [1, 2] {
+                let [target, caller] = &docs[&id].functions[..] else {
+                    panic!("bad fixture")
+                };
+                let callees = search.calls(&caller.place, false);
+                let callers = search.calls(&target.place, true);
+                assert_eq!(callees.len(), 1);
+                assert_eq!(callers.len(), 1);
+                assert_eq!(callers[0].place, caller.place);
+                assert_eq!(callees[0].place, target.place);
+                assert_eq!(callees[0].sites.len(), if id == 1 { 2 } else { 1 });
+                assert_eq!(callees[0].sites, callers[0].sites);
+                assert!(search.has_calls(&target.place, true));
+                assert!(!search.has_calls(&target.place, false));
+            }
+        }
+    }
+}
+
+#[test]
+fn local_jump_supersedes_a_pending_editor_request_and_ignores_comments() {
+    let mut a = App::default();
+    let mut state = snapshot(
+        "c",
+        r"D:\work\main.c",
+        "int Leaf(){return 1;}\nvoid Run(){ Leaf(); } // Leaf",
+    );
+    a.receive(&event("winc/documentOpened", state.clone()));
+    let action = event("winc/action", json!({"action":"definition"}));
+    a.receive(&action);
+    let stale = query(&a, "winc/getEditor");
+    a.receive(&action);
+    let current = query(&a, "winc/getEditor");
+    let point = json!({"line":2,"column":14});
+    state["selections"] = json!([{"start":point,"end":point}]);
+    a.receive(&json!({"id":stale,"result":state}));
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+    a.receive(&json!({"id":current,"result":state}));
+    assert_eq!(a.outbox.last().unwrap()["params"]["line"], 1);
+    assert_eq!(a.outbox.last().unwrap()["params"]["column"], 5);
+    a.receive(&action);
+    let req = query(&a, "winc/getEditor");
+    let point = json!({"line":2,"column":27});
+    state["selections"] = json!([{"start":point,"end":point}]);
+    a.receive(&json!({"id":req,"result":state}));
+    assert_eq!(a.outbox.last().unwrap()["method"], "winc/notify");
+    assert_eq!(
+        a.outbox
+            .iter()
+            .filter(|m| m["method"] == "winc/openFile")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn workspace_filter_rejects_backup_remote_and_external_buffers() {
+    let mut app = App::default();
+    for path in [
+        r"C:\",
+        r"\\host\share\folder",
+        r"C:\work\..\other",
+        "relative",
+    ] {
+        assert!(crate::index::local_root(&json!({"path":path})).is_none());
+    }
+    assert!(
+        crate::index::local_root(&json!({"path":r"D:\work","remote":{"host":"example"}})).is_none()
+    );
+    app.receive(&event(
+        "winc/initialize",
+        json!({"workspace":{"path":r"D:\work"}}),
+    ));
+    for path in [
+        r"D:\worker\outside.c",
+        r"D:\work\Doc\_backup_old\file.c",
+        r"D:\work\..\else\file.c",
+    ] {
+        app.receive(&event(
+            "winc/documentOpened",
+            snapshot("c", path, "int Bad(){return 0;}"),
+        ));
+        assert!(app.docs.is_empty());
+    }
+    app.receive(&event(
+        "winc/documentOpened",
+        snapshot("c", "d:/WORK/ok.c", "int Fine(){return 0;}"),
+    ));
+    assert_eq!(app.docs.len(), 1);
+    assert!(app.outbox.is_empty() && app.wake_at().is_none());
+    app.receive(&event("winc/pageOpened", json!({"page":"explore"})));
+    let watch = query(&app, "winc/watchFiles");
+    app.receive(&event("winc/workspaceChanged", json!({"path":r"D:\work"})));
+    assert_eq!(query(&app, "winc/watchFiles"), watch);
+    app.receive(&event(
+        "winc/workspaceChanged",
+        json!({"path":r"D:\another"}),
+    ));
+    app.receive(&json!({"id":watch,"result":{}}));
+    assert!(
+        app.docs.is_empty() && !app.index.busy() && !app.index.waiting && !app.index.authorized
+    );
+}
+
+#[test]
+fn winc_040_never_sends_open_file_even_if_the_channel_is_missing() {
+    for version in ["0.4.0", "v0.4.0", "0.4.0+local"] {
+        let mut app = App::default();
+        app.receive(&event("winc/initialize", json!({"version":version})));
+        app.receive(&event(
+            "winc/documentOpened",
+            snapshot("c", r"D:\work\a.c", "void Leaf(){}\nvoid Center(){Leaf();}"),
+        ));
+        app.opened = true;
+        app.active = Some((1, 2, 7));
+        app.refresh();
+        let node = app.graph.roots[1][0];
+        let epoch = app.epoch;
+        for id in [
+            format!("go-{epoch}-{node}"),
+            format!("site-{epoch}-{node}"),
+            format!("go-{epoch}-root"),
+            "open".to_string(),
+        ] {
+            app.outbox.clear();
+            click(&mut app, &id);
+            assert!(app.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+            assert!(app.outbox.iter().any(|m| m["method"] == "winc/notify"));
+            assert!(app.preview.is_some());
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn jump_rechecks_authorization_scope_and_the_current_file() {
+    let root = std::env::current_dir().unwrap().join("demo");
+    let file = root.join("src/motor.rs");
+    let path = file.to_str().unwrap();
+    let mut index = crate::index::Index::default();
+    assert!(index.jump_path(path).is_none());
+    index.set_root(Some(root.clone()));
+    index.waiting = true;
+    assert!(index.jump_path(path).is_none());
+    index.waiting = false;
+    index.denied = true;
+    assert!(index.jump_path(path).is_none());
+    index.denied = false;
+    assert!(index.jump_path(path).is_none());
+    index.authorized = true;
+    assert_eq!(index.jump_path(path).as_ref(), Some(&file));
+    for rejected in [
+        "src/../../src/main.rs",
+        "src/missing.c",
+        "Cargo.toml",
+        "src/motor.rs:stream.rs",
+    ] {
+        assert!(
+            index
+                .jump_path(root.join(rejected).to_str().unwrap())
+                .is_none()
+        );
+    }
+    index.set_root(Some(root.join("other")));
+    assert!(index.jump_path(path).is_none());
+}
+
+#[test]
+fn ambiguous_definition_does_not_pick_first_and_direct_recursion_is_bounded() {
+    let mut a = App::default();
+    for (id, file, text) in [
+        (1, "app", "void Center(){ Center(); Leaf(); }"),
+        (2, "dev", "void Leaf(){}"),
+        (3, "sim", "void Leaf(){}"),
+    ] {
+        let mut s = snapshot("c", &format!(r"D:\work\{file}.c"), text);
+        s["document"] = json!(id);
+        a.receive(&event("winc/documentOpened", s));
+    }
+    a.opened = true;
+    a.active = Some((1, 1, 7));
+    a.refresh();
+    let out = &a.graph.roots[1];
+    assert_eq!(out.len(), 2);
+    assert!(a.graph.nodes[out[0]].looped);
+    let leaf = out[1];
+    assert_eq!(a.graph.nodes[leaf].alternatives.len(), 2);
+    let epoch = a.epoch;
+    click(&mut a, &format!("go-{epoch}-{leaf}"));
+    assert_eq!(a.chooser, Some((leaf, false)));
+    assert!(a.outbox.iter().all(|m| m["method"] == "winc/render"));
+    click(&mut a, &format!("choose-{epoch}-1"));
+    assert!(
+        a.outbox
+            .iter()
+            .any(|m| m["method"] == "winc/openFile" && m["params"]["path"] == r"D:\work\sim.c")
+    );
+}
+
+#[test]
+fn only_user_selected_top_level_folders_can_limit_the_manual_index() {
+    use crate::index::parse_scope;
+    assert_eq!(parse_scope("  ").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        parse_scope("app; HAL；app ; 测试").unwrap(),
+        vec!["app", "HAL", "测试"]
+    );
+    for invalid in [
+        ".",
+        "..",
+        r"..\outside",
+        r"C:\project",
+        "a/b",
+        "a:*",
+        "a;.git",
+        ";",
+        r"\\host",
+    ] {
+        assert!(parse_scope(invalid).is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn idle_editor_cannot_schedule_a_scan_or_a_timer() {
+    let mut app = App::default();
+    app.receive(&event(
+        "winc/initialize",
+        json!({"workspace":{"path":r"D:\work"}}),
+    ));
+    for method in [
+        "winc/filesChanged",
+        "winc/documentSaved",
+        "winc/selectionChanged",
+        "winc/click",
+    ] {
+        app.receive(&event(
+            method,
+            json!({"rescan":true,"document":1,"id":"reindex","path":r"D:\work\changed.c"}),
+        ));
+        app.tick();
+        assert!(app.wake_at().is_none() && !app.index.busy() && app.outbox.is_empty());
+    }
+    app.receive(&event("winc/pageOpened", json!({"page":"explore"})));
+    app.receive(&event("winc/pageClosed", json!({"tab":1})));
+    app.receive(&json!({"id":1,"result":{}}));
+    app.receive(&json!({"id":2,"result":{}}));
+    assert!(app.wake_at().is_none() && !app.index.authorized && !app.index.complete);
+}
+
+#[test]
+fn first_caret_detaches_even_when_the_dock_will_only_be_collapsed() {
+    let mut a = App::default();
+    a.receive(&event("winc/pageOpened", json!({"page":"explore"})));
+    a.receive(&event("winc/selectionChanged", json!({"document":null})));
+    assert!(
+        a.outbox
+            .iter()
+            .any(|m| m["method"] == "winc/watchSelection" && m["params"]["enabled"] == false)
+    );
+    a.refresh();
+    a.outbox.clear();
+    a.receive(&event(
+        "winc/selectionChanged",
+        json!({"document":1,"revision":1,"selections":[{"end":{"line":1,"column":1}}]}),
+    ));
+    assert!(a.wake_at().is_none() && a.outbox.is_empty() && !a.live);
+}
+
+#[test]
+fn legacy_header_punctuation_is_confined_to_comments() {
+    let raw = b"/* ptr\x92s */\n# define P2VAR(t,c,p) c t p * // \xf6\n";
+    let text = crate::source::source_text(raw.to_vec(), true).unwrap();
+    let d = doc("c", &text);
+    assert_eq!((d.macros[0].line, d.macros[0].column), (2, 10));
+    assert!(crate::source::source_text(raw.to_vec(), false).is_none());
+    for raw in [
+        b"// \x00".as_slice(),
+        b"/*\x92",
+        b"// \x01\xfe",
+        b"char *s=\"//\xff\";",
+        b"#define A \x81",
+        b"/* \x81 */ \xff",
+    ] {
+        assert!(crate::source::source_text(raw.to_vec(), true).is_none());
+    }
+}
+#[test]
+fn inspect_autosar_and_nested_macros_without_reading_files() {
+    let header = "#define FUNC(r, code) r\n#define P2VAR(t, a, b) t *\n#define CREATE_CALLBACK(name) void name(void)\n#define MAX_TEMP 81U\n#define IS_HOT(t) ((t) > MAX_TEMP)\n#define OR_HOT(a,b) \\\n   (IS_HOT(a) || IS_HOT(b))\n";
+    let code = "FUNC(void,CODE) Read(P2VAR(int,A,B) p){ OR_HOT(*p, read(2,3)); }\nCREATE_CALLBACK(on_change){ Read(0); }";
+    for language in ["c", "cpp"] {
+        let mut header = Doc::new(r"D:\work\cfg.h", "c", header.into(), 1);
+        header.parse();
+        assert_eq!(header.macros.len(), 6);
+        let mut body = Doc::new(r"D:\work\read.c", language, code.into(), 1);
+        body.parse();
+        let docs = Docs::from([(1, body), (2, header)]);
+        let index = crate::index::Index::default();
+        for (line, name, expected) in [
+            (1, "FUNC", "void"),
+            (1, "P2VAR", "int *"),
+            (1, "OR_HOT", "(((*p)>81U)||((read(2,3))>81U))"),
+            (2, "CREATE_CALLBACK", "void on_change(void)"),
+        ] {
+            let col = docs[&1].line(line).find(name).unwrap() + 2;
+            let view =
+                crate::preproc::Inspector::inspect(&index, &docs, &docs[&1], line, col, None)
+                    .unwrap_or_else(|| panic!("no view for {language} {name}"));
+            assert_eq!(view.sites[0].column, 9);
+            assert!(view.raw.starts_with(&format!("#define {name}")));
+            assert!(!view.partial, "{view:?}");
+            assert_eq!(
+                view.expanded.unwrap().replace(' ', ""),
+                expected.replace(' ', "")
+            );
+        }
+        let calls = index
+            .search(&docs)
+            .calls(&docs[&1].functions[0].place, false);
+        assert!(calls.iter().any(|r| r.is_macro && r.place.name == "OR_HOT"));
+    }
+}
+#[test]
+fn nested_macro_argument_prescan_respects_paste_and_stringification() {
+    let code = "#define DUP(a) ((a)+(a))\n#define N 17\n#define JOIN(x,y) x##y\n#define XJOIN(x,y) JOIN(x,y)\n#define STR(x) #x\n#define XSTR(x) STR(x)\nint f(){ DUP(DUP(1)); JOIN(ADC,N); XJOIN(ADC,N); STR(N); XSTR(N); }";
+    let mut d = Doc::new(r"D:\work\macros.c", "c", code.into(), 1);
+    d.parse();
+    let docs = Docs::from([(1, d)]);
+    let d = &docs[&1];
+    for (word, expected) in [
+        ("DUP", "((((1)+(1)))+(((1)+(1))))"),
+        ("JOIN", "ADCN"),
+        ("XJOIN", "ADC17"),
+        ("STR", "\"N\""),
+        ("XSTR", "\"17\""),
+    ] {
+        let col = d.line(7).find(word).unwrap() + 1;
+        let view = crate::preproc::Inspector::inspect(
+            &crate::index::Index::default(),
+            &docs,
+            d,
+            7,
+            col,
+            None,
+        )
+        .unwrap();
+        assert!(!view.partial, "{word}");
+        assert_eq!(view.expanded.unwrap().replace(' ', ""), expected, "{word}");
+    }
+}
+#[test]
+fn macro_ambiguity_recursion_and_unsaved_lines() {
+    let text = "#define A B\n#define B A\n#define LOG(x) #x\n#define JOIN(x,y) x##y\nvoid test(){ A; LOG(x); JOIN(PA,L); }\n";
+    let mut d = Doc::new(r"D:\work\read.c", "c", text.into(), 1);
+    d.parse();
+    let mut docs = Docs::from([(1, d)]);
+    let index = crate::index::Index::default();
+    let view = |docs: &Docs, name: &str, choice| {
+        crate::preproc::Inspector::inspect(
+            &index,
+            docs,
+            &docs[&1],
+            5,
+            docs[&1].line(5).find(name).unwrap() + 1,
+            choice,
+        )
+        .unwrap()
+    };
+    assert!(view(&docs, "A", None).partial);
+    assert_eq!(view(&docs, "LOG", None).expanded.unwrap(), "\"x\"");
+    assert_eq!(view(&docs, "JOIN", None).expanded.unwrap(), "PAL");
+    let mut other = Doc::new(r"D:\work\cfg.h", "c", "#define A 65535\n".into(), 1);
+    other.parse();
+    docs.insert(2, other);
+    let both = view(&docs, "A", None);
+    assert_eq!(both.sites.len(), 2);
+    assert!(both.raw.is_empty());
+    assert_eq!(view(&docs, "A", Some(1)).expanded.unwrap(), "65535");
+    let d = docs.get_mut(&2).unwrap();
+    d.change(&json!({"revision":2,"text":"#define A 1000\n"}))
+        .unwrap();
+    d.parse();
+    assert_eq!(view(&docs, "A", Some(1)).expanded.unwrap(), "1000");
+}
+#[test]
+fn three_valued_conditions_and_no_invented_build_flags() {
+    use crate::preproc::{Branches, State::*};
+    let data = "#define TARGET 2u\n#if defined(MCU) && (MCU == TARGET) && \\\n !defined(SIM)\nnormal\n#if !DEBUG\nrelease\n#else\ndebug\n#endif\n#elif MCU==3\nother\n#else\nfallback\n#endif\n";
+    let b = Branches::analyze(data, "-DMCU=2; -USIM; DEBUG=0");
+    assert_eq!(b.nearest(6), 5);
+    assert_eq!(b.nearest(1), 2);
+    assert_eq!(b.lines[3], On);
+    assert_eq!(b.lines[5], On);
+    assert_eq!(b.lines[7], Off);
+    assert_eq!(b.lines[10], Off);
+    assert_eq!(b.lines[12], Off);
+    let b = Branches::analyze(data, "MCU=3");
+    assert_eq!(b.lines[3], Off);
+    assert_eq!(b.lines[10], On);
+    let b = Branches::analyze(data, "");
+    for i in [3, 5, 7, 10, 12] {
+        assert_eq!(b.lines[i], Unknown);
+    }
+    let b = Branches::analyze(
+        "/*\n#if 0\n*/\n#if 0 && UNKNOWN\n测🚀\n#else\nok\n#endif\n#undef TEST\n#ifdef TEST\noff\n#endif",
+        "",
+    );
+    assert_eq!(b.guards, [4, 6, 10]);
+    let d = doc(
+        "c",
+        "/*\n#if 0\n*/\n#if 0 && UNKNOWN\n测🚀\n#else\nok\n#endif\n#undef TEST\n#ifdef TEST\noff\n#endif",
+    );
+    assert_eq!(b.colors(&d, 21)["data"], json!([5, 1, 2, 0, 11, 1, 3, 0]));
+    assert!(Branches::analyze("#if 0\ntext", "").malformed);
+    assert!(crate::preproc::flags("OK=1; BAD!=").is_none());
+}
+#[test]
+fn branch_numeric_precedence_and_limits() {
+    use crate::preproc::{Branches, State::*};
+    for (expression, expected) in [
+        ("0x10UL >> 2 == 4 && (FLAGS & 4)", On),
+        ("0 || 1 && 0", Off),
+        ("1 / 0", Unknown),
+        ("0b10 + 2 * 3 == 010", On),
+        ("UNKNOWN(9)", Unknown),
+        ("defined X && !defined(Y)", On),
+        ("1<<999", Unknown),
+    ] {
+        let b = Branches::analyze(
+            &format!("#if {expression}\ncode\n#endif"),
+            "FLAGS=0x04;X;-UY",
+        );
+        assert_eq!(b.lines[1], expected, "{expression}");
+    }
+    assert_eq!(
+        Branches::analyze(&format!("#if {}1\nx\n#endif", "!".repeat(4000)), "").lines[1],
+        Unknown
+    );
+}
+
+#[test]
+fn parse_prototypes_without_changing_the_graph() {
+    let text = r#"
+extern void Start(void), End(void);
+typedef int Callback(int);
+int (*callback)(int);
+void Process(void handler(int));
+int *GetPointer(void);
+STATIC FUNC(void, CODE) Check(
+    P2VAR(uint8, AUTOMATIC, DATA) p);
+/* void Comment(void); */
+void Run(void) { Start(); }
+"#;
+    for lang in ["c", "cpp"] {
+        let d = doc(lang, text);
+        let names: Vec<_> = d
+            .declarations
+            .iter()
+            .map(|d| d.place.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Start", "End", "Process", "GetPointer", "Check"],
+            "{lang}"
+        );
+        assert!(d.declarations.last().unwrap().file_local);
+        assert_eq!(d.functions.len(), 1);
+        assert_eq!(d.functions[0].calls[0].name, "Start");
+    }
+    let cpp = doc(
+        "cpp",
+        "class Motor { public: static void step(int n); int &get(); };",
+    );
+    assert_eq!(cpp.declarations.len(), 2);
+    assert!(!cpp.declarations[0].file_local);
+    assert_eq!(cpp.declarations[1].place.name, "get");
+    assert!(
+        doc("rust", "extern \"C\" { fn go(); }")
+            .declarations
+            .is_empty()
+    );
+}
+
+#[test]
+fn jump_prototypes_and_implementations_by_exact_location() {
+    let mut source=Doc::new(r"D:\work\motor.c","c",
+        "STATIC void Local(void);\nSTATIC void Local(void){}\nvoid Start(void){ Local(); Start(); }\n".into(),1);
+    let mut header = Doc::new(
+        r"D:\work\motor.h",
+        "c",
+        "extern void Local(void);\nextern void Start(void);\n".into(),
+        1,
+    );
+    source.parse();
+    header.parse();
+    let mut docs = Docs::from([(1, source), (2, header)]);
+    let index = crate::index::Index::default();
+    let search = index.search(&docs);
+    let local = &docs[&1].functions[0].place;
+    let global = &docs[&1].functions[1];
+    let local_decl = &docs[&1].declarations[0].place;
+    let header_decl = &docs[&2].declarations[1].place;
+    assert_eq!(search.navigation(local), (true, vec![local_decl.clone()]));
+    assert_eq!(search.navigation(local_decl), (false, vec![local.clone()]));
+    assert_eq!(
+        search.navigation(&global.place),
+        (true, vec![header_decl.clone()])
+    );
+    assert_eq!(
+        search.navigation(header_decl),
+        (false, vec![global.place.clone()])
+    );
+    assert_eq!(
+        search.navigation(&global.calls[1]),
+        (false, vec![global.place.clone()])
+    );
+    assert!(
+        search
+            .navigation(&docs[&2].declarations[0].place)
+            .1
+            .is_empty()
+    );
+    let old = global.place.clone();
+    let header = docs.get_mut(&2).unwrap();
+    header
+        .change(&json!({"revision":2,"text":"void Other(void);"}))
+        .unwrap();
+    header.parse();
+    assert_eq!(index.search(&docs).navigation(&old), (true, vec![]));
+}
+
+#[test]
+fn shortcut_from_middle_end_and_selected_identifier_switches_only_function_names() {
+    let mut app = App::default();
+    let mut state = snapshot(
+        "c",
+        r"D:\workspace\test.c",
+        "void Read(void);\n/*测🚀*/ void Read(void) {Read();}\nvoid Other(void) {}",
+    );
+    app.receive(&event("winc/documentOpened", state.clone()));
+    for (line, start, end, expected) in [
+        (2, 13, 13, 1),
+        (2, 15, 15, 1),
+        (2, 17, 17, 1),
+        (2, 13, 17, 1),
+        (1, 6, 6, 2),
+        (2, 25, 25, 2),
+        (3, 7, 7, 0),
+    ] {
+        state["selections"] =
+            json!([{"start":{"line":line,"column":start},"end":{"line":line,"column":end}}]);
+        app.receive(&event("winc/action", json!({"action":"definition"})));
+        let id = query(&app, "winc/getEditor");
+        app.receive(&json!({"id":id,"result":state}));
+        let msg = app.outbox.last().unwrap();
+        if expected == 0 {
+            assert_eq!(msg["method"], "winc/notify");
+        } else {
+            assert_eq!(msg["method"], "winc/openFile", "{line} {start} {msg}");
+            assert_eq!(msg["params"]["line"], expected, "{line} {start}");
+        }
+    }
+}

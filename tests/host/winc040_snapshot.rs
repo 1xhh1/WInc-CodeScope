@@ -1,0 +1,1359 @@
+// Included in the upstream Winc 0.4.0 snapshot test module by the test driver.
+// Use only the test listener, test workspace, and Winc's in-memory renderer.
+#[cfg(windows)]
+fn codescope_hover(app: &mut App, point: (f32, f32), expected: &[&str]) {
+    app.on_mouse_move(point.0, point.1);
+    // Advance the native delay without sleeping through it on every frame.
+    app.overlays.tooltip.last.borrow_mut().take();
+    app.overlays.tooltip.since =
+        Some(std::time::Instant::now() - app.tooltip_delay() - crate::app::animation::TOOLTIP_FADE);
+    paint(app);
+    let last = app.overlays.tooltip.last.borrow();
+    let label = &last.as_ref().expect("Winc did not paint a tooltip").1;
+    for value in expected {
+        assert!(label.contains(value), "{value:?} missing in {label:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn codescope_040_click_and_paint() {
+    codescope_graph("en-US", 400, false);
+}
+
+#[cfg(windows)]
+#[test]
+fn codescope_040_toolbar() {
+    codescope_graph("en-US", 594, true);
+    codescope_graph("zh-CN", 594, true);
+}
+
+#[cfg(windows)]
+fn codescope_graph(locale: &str, width: u32, controls: bool) {
+    let zh = locale == "zh-CN";
+    winc_i18n::set_locale(if zh {
+        winc_i18n::Locale::ZhCn
+    } else {
+        winc_i18n::Locale::EnUs
+    });
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let dir = sample_folder(if !controls {
+        "codescope-panel"
+    } else if zh {
+        "codescope-zh"
+    } else {
+        "codescope-en"
+    });
+    let source = if controls {
+        "int sample_input(void) {\n    set_channel();\n    start_conversion();\n    wait_ready();\n    return read_channel();\n}\n"
+    } else {
+        "int sample_input(void) {\n    return read_channel();\n}\n"
+    };
+    let input = dir.join("sample.c");
+    let target = dir.join("温度.c");
+    let caller = dir.join("events.c");
+    let callee_text = "// temperature\n/*测🚀*/ int read_channel(void) { return 35; }\n";
+    let caller_text = "void on_change(void) {\n    sample_input();\n}\n";
+    std::fs::write(&input, source).unwrap();
+    std::fs::write(&target, callee_text).unwrap();
+    std::fs::write(&caller, caller_text).unwrap();
+    if controls {
+        std::fs::write(
+            dir.join("adc.c"),
+            "void set_channel(void) {}\nvoid start_conversion(void) {}\nvoid wait_ready(void) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("task.c"),
+            "#define PERIOD_MS 20\nvoid sample_task(void) { on_change(); }\n",
+        )
+        .unwrap();
+        std::fs::write(&target, "int read_sensor(void) { return 35; }\nint read_channel(void) { return read_sensor(); }\n").unwrap();
+    }
+    if controls && !zh {
+        for (file, src) in [
+            ("device.c", "void write_device_register(void) {}\n"),
+            (
+                "queue.c",
+                "void enqueue_packet(void) { write_device_register(); }\n",
+            ),
+            (
+                "transport.c",
+                "void send_packet(void) { enqueue_packet(); }\n",
+            ),
+            (
+                "messages.c",
+                "void send_buffered_message(void) { send_packet(); }\nvoid flush_outgoing_queue(void) { send_packet(); }\n",
+            ),
+        ] {
+            std::fs::write(dir.join(file), src).unwrap();
+        }
+    }
+    let mut app = codescope_installed(&dir);
+    if controls {
+        if let Some(file) = std::env::var_os("CODESCOPE_PANEL_THEME") {
+            let path = PathBuf::from(file);
+            let (themes, _) = winc_theme::Themes::load(path.parent());
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            let entry = themes.list(true).iter().find(|t| t.id == id).unwrap();
+            app.palette = Arc::clone(&entry.palette);
+        } else {
+            app.palette = Arc::clone(&app.appearance.themes.list(true)[0].palette);
+        }
+        app.frame.renderer = Some(offscreen(&app, (1500., 1040.), 1.));
+        app.window.controls = true;
+        if let Ok(font) = std::env::var("CODESCOPE_PANEL_FONT") {
+            app.config.ui_font = Some(font);
+            app.apply_fonts().unwrap();
+        }
+        app.measure_fonts();
+    }
+    let plugin = "lh.codescope";
+    for _ in 0..30 {
+        app.editor.new_untitled();
+    }
+    app.open_path(&input);
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::point(4);
+    paint(&mut app);
+    assert_eq!(app.editor.tab_count(), 31);
+    codescope_press(&mut app, "ctrl+alt+g");
+    paint(&mut app);
+    assert!(app.shown_panel_page().is_some());
+    if controls {
+        app.drag_plugin_panel(width as f32 + 24.);
+        paint(&mut app);
+    }
+    app.code_fake_sent(plugin);
+    let (forward, received) = mpsc::channel();
+    let _listener = crate::instance::Listener::bind_own(move |item, ack| {
+        let _ = forward.send((item, ack));
+    })
+    .unwrap();
+    let mut child = Command::new(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap())
+        .env(
+            "USERNAME",
+            format!("test-{}", std::env::var("USERNAME").unwrap()),
+        )
+        .env("LOCALAPPDATA", &dir)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input_pipe = child.stdin.take().unwrap();
+    let mut output_pipe = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut header = String::new();
+        while output_pipe.read_line(&mut header).unwrap() > 0 {
+            let len = header
+                .split_once(':')
+                .unwrap()
+                .1
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            header.clear();
+            output_pipe.read_line(&mut header).unwrap();
+            header.clear();
+            let mut data = vec![0; len];
+            output_pipe.read_exact(&mut data).unwrap();
+            if tx.send(String::from_utf8(data).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut send = |s: &str| {
+        write!(input_pipe, "Content-Length: {}\r\n\r\n{s}", s.len()).unwrap();
+        input_pipe.flush().unwrap();
+    };
+    let settle_icons = |app: &mut App| {
+        // Icons are rasterized asynchronously by Winc, including for list-only pages.
+        paint(app);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(20));
+            app.poll_page_images();
+            paint(app);
+        }
+    };
+    let limit = Duration::from_secs(12);
+    let one = Json::Number(1.);
+    let point = Json::object([("line", one.clone()), ("column", Json::Number(5.))]);
+    let doc = Json::object([
+        ("path", text(&input.to_string_lossy())),
+        ("text", text(source)),
+        ("document", Json::Number(31.)),
+        ("revision", one.clone()),
+        ("language", text("c")),
+        (
+            "selections",
+            Json::Array(vec![Json::object([
+                ("start", point.clone()),
+                ("end", point),
+            ])]),
+        ),
+    ]);
+    send(&notification(
+        "winc/initialize",
+        Json::object([
+            ("version", text(winc_version::VERSION)),
+            ("locale", text(locale)),
+            (
+                "workspace",
+                Json::object([("path", text(&dir.to_string_lossy()))]),
+            ),
+            ("protocol", one),
+        ]),
+    ));
+    send(&notification(
+        "winc/pageOpened",
+        Json::object([
+            ("page", text("explore")),
+            ("width", Json::Number(f64::from(width))),
+        ]),
+    ));
+    send(&notification("winc/selectionChanged", doc.clone()));
+    let mut started = false;
+    loop {
+        let body = rx.recv_timeout(limit).unwrap();
+        let message = Json::parse(&body).unwrap();
+        match message.get("method").and_then(Json::as_str).unwrap() {
+            "winc/watchFiles" => send(
+                &Json::object([
+                    ("jsonrpc", text("2.0")),
+                    ("id", message.get("id").unwrap().clone()),
+                    ("result", Json::object([("ok", Json::Bool(true))])),
+                ])
+                .compact(),
+            ),
+            "winc/watchSelection" => (),
+            "winc/getEditor" => send(
+                &Json::object([
+                    ("jsonrpc", text("2.0")),
+                    ("id", message.get("id").unwrap().clone()),
+                    ("result", doc.clone()),
+                ])
+                .compact(),
+            ),
+            "winc/render"
+                if !started
+                    && body.contains(if zh {
+                        "建立工程索引"
+                    } else {
+                        "Build index"
+                    }) =>
+            {
+                started = true;
+                if controls {
+                    app.codescope_message(plugin, &body);
+                    settle_icons(&mut app);
+                    if let Some(out) = std::env::var_os("CODESCOPE_TEST_PNG") {
+                        let frame = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+                        write_png(
+                            &PathBuf::from(out).join(format!("start-{locale}.png")),
+                            frame,
+                        )
+                        .unwrap();
+                    }
+                }
+                if controls {
+                    let rect = app
+                        .hits
+                        .plugin_page
+                        .iter()
+                        .find(|(_, hit)| &*hit.id == "reindex")
+                        .unwrap()
+                        .0;
+                    app.code_fake_sent(plugin);
+                    click(&mut app, (rect.x + rect.w / 2., rect.y + rect.h / 2.));
+                    let action = app
+                        .code_fake_sent(plugin)
+                        .into_iter()
+                        .find(|b| b.contains("winc/click") && b.contains("reindex"))
+                        .unwrap();
+                    send(&action);
+                    app.on_mouse_move(0., 0.);
+                } else {
+                    send(&notification(
+                        "winc/click",
+                        Json::object([("page", text("explore")), ("id", text("reindex"))]),
+                    ));
+                }
+            }
+            "winc/render"
+                if body.contains(if zh {
+                    "工程索引完成"
+                } else {
+                    "Index ready"
+                }) && body.contains("on_change") =>
+            {
+                app.codescope_message(plugin, &body);
+                break;
+            }
+            "winc/render" => (),
+            _ => panic!("{body}"),
+        }
+    }
+    let draw_ready = |app: &mut App| {
+        let start = Instant::now();
+        loop {
+            app.poll_page_images();
+            paint(app);
+            if !app.hits.page_images.is_empty() {
+                break;
+            }
+            assert!(start.elapsed() < limit, "no SVG hit regions");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    let save = |app: &App, name: &str| {
+        if let Some(out) = std::env::var_os("CODESCOPE_TEST_PNG") {
+            let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+            write_png(&PathBuf::from(out).join(format!("{name}.png")), image).unwrap();
+        }
+    };
+    if controls {
+        draw_ready(&mut app);
+        save(&app, &format!("panel-{locale}"));
+        let button = |app: &App, id: &str| {
+            let mut hits = app
+                .hits
+                .plugin_page
+                .iter()
+                .filter(|(_, hit)| &*hit.id == id);
+            let (rect, _) = hits.next().unwrap_or_else(|| panic!("missing {id}"));
+            assert!(hits.next().is_none());
+            assert!(
+                (24.0..=30.).contains(&rect.w) && rect.h >= 24.,
+                "Expected a compact icon for {id} {rect:?}"
+            );
+            assert!(
+                rect.x >= app.layout.plugin_panel.x
+                    && rect.right() <= app.layout.plugin_panel.right()
+            );
+            (rect.x + rect.w / 2., rect.y + rect.h / 2.)
+        };
+        for (width, dark) in [
+            (728_u32, true),
+            (594, true),
+            (336, true),
+            (256, true),
+            (400, false),
+        ] {
+            if !dark {
+                app.palette = Arc::clone(&app.appearance.themes.list(false)[0].palette);
+                app.frame.renderer = Some(offscreen(&app, (1500., 1040.), 1.));
+            }
+            app.drag_plugin_panel(width as f32 + 24.);
+            paint(&mut app);
+            send(&notification(
+                "winc/pageResized",
+                Json::object([
+                    ("page", text("explore")),
+                    ("width", Json::Number(f64::from(width))),
+                ]),
+            ));
+            let body = rx.recv_timeout(limit).unwrap();
+            assert!(body.contains("relationships"), "{body}");
+            app.codescope_message(plugin, &body);
+            draw_ready(&mut app);
+            settle_icons(&mut app);
+            for id in [
+                "refresh", "reindex", "scope", "live", "branches", "defines", "lock", "layout",
+                "incoming", "outgoing", "both",
+            ] {
+                button(&app, id);
+            }
+            if width == 728 && !zh {
+                let pt = Json::object([("line", Json::Number(1.)), ("column", Json::Number(7.))]);
+                let device_doc = Json::object([
+                    ("path", text(&dir.join("device.c").to_string_lossy())),
+                    ("text", text("void write_device_register(void) {}\n")),
+                    ("document", Json::Number(88.)),
+                    ("revision", Json::Number(1.)),
+                    ("language", text("c")),
+                    (
+                        "selections",
+                        Json::Array(vec![Json::object([("start", pt.clone()), ("end", pt)])]),
+                    ),
+                ]);
+                let action = |name: &str| {
+                    notification(
+                        "winc/click",
+                        Json::object([("page", text("explore")), ("id", text(name))]),
+                    )
+                };
+                macro_rules! render_until {
+                    ($state:expr, $wanted:expr) => {{
+                        loop {
+                            let body = rx.recv_timeout(limit).unwrap();
+                            let msg = Json::parse(&body).unwrap();
+                            match msg.get("method").unwrap().as_str().unwrap() {
+                                "winc/getEditor" => send(
+                                    &Json::object([
+                                        ("jsonrpc", text("2.0")),
+                                        ("id", msg.get("id").unwrap().clone()),
+                                        ("result", $state.clone()),
+                                    ])
+                                    .compact(),
+                                ),
+                                "winc/render"
+                                    if body.contains($wanted) && body.contains("relationships") =>
+                                {
+                                    app.codescope_message(plugin, &body);
+                                    draw_ready(&mut app);
+                                    settle_icons(&mut app);
+                                    break;
+                                }
+                                "winc/watchSelection" | "winc/render" => (),
+                                _ => panic!("{body}"),
+                            }
+                        }
+                    }};
+                }
+                send(&action("refresh"));
+                send(&notification("winc/selectionChanged", device_doc.clone()));
+                render_until!(device_doc, "enqueue_packet");
+                send(&action("incoming"));
+                render_until!(device_doc, "enqueue_packet");
+                for expected in ["send_packet  ", "send_buffered_message  "] {
+                    let image = &app.hits.page_images[0];
+                    let fold = image
+                        .spots
+                        .iter()
+                        .filter(|spot| spot.id.as_deref().is_some_and(|id| id.starts_with("fold-")))
+                        .min_by_key(|spot| spot.x)
+                        .unwrap();
+                    let point = (
+                        image.rect.x + (fold.x as f32 + fold.w as f32 / 2.) * image.scale,
+                        image.rect.y + (fold.y as f32 + fold.h as f32 / 2.) * image.scale,
+                    );
+                    let key = fold.id.clone().unwrap();
+                    app.code_fake_sent(plugin);
+                    click(&mut app, point);
+                    let msg = app
+                        .code_fake_sent(plugin)
+                        .into_iter()
+                        .find(|m| m.contains("winc/click") && m.contains(&*key))
+                        .unwrap();
+                    send(&msg);
+                    render_until!(device_doc, expected);
+                }
+                app.on_mouse_move(0., 0.);
+                settle_icons(&mut app);
+                save(&app, "packet-chain");
+                send(&action("both"));
+                render_until!(device_doc, "enqueue_packet");
+                send(&action("refresh"));
+                send(&notification("winc/selectionChanged", doc.clone()));
+                render_until!(doc, "on_change");
+            }
+            if width == 594 {
+                let point = button(&app, "both");
+                let expected = if zh {
+                    ["双向", "同时显示上游和下游"]
+                } else {
+                    ["Both", "Show callers and callees"]
+                };
+                codescope_hover(&mut app, point, &expected);
+                save(&app, &format!("hover-{locale}"));
+                let image = &app.hits.page_images[0];
+                let name = image
+                    .spots
+                    .iter()
+                    .find(|s| {
+                        s.id.as_deref().is_some_and(|id| id.starts_with("go-"))
+                            && s.tip
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("on_change  "))
+                    })
+                    .unwrap();
+                let point = (
+                    image.rect.x + (name.x as f32 + name.w as f32 / 2.) * image.scale,
+                    image.rect.y + (name.y as f32 + name.h as f32 / 2.) * image.scale,
+                );
+                codescope_hover(&mut app, point, &["on_change", "events.c:1:6"]);
+                app.on_mouse_move(0., 0.);
+                app.overlays.tooltip.leaving = None;
+                paint(&mut app);
+                let image = &app.hits.page_images[0];
+                let expand = image
+                    .spots
+                    .iter()
+                    .find(|spot| spot.id.as_deref().is_some_and(|id| id.starts_with("fold-")))
+                    .unwrap();
+                let point = (
+                    image.rect.x + (expand.x as f32 + expand.w as f32 / 2.) * image.scale,
+                    image.rect.y + (expand.y as f32 + expand.h as f32 / 2.) * image.scale,
+                );
+                let id = expand.id.clone().unwrap();
+                app.code_fake_sent(plugin);
+                click(&mut app, point);
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|b| b.contains("winc/click") && b.contains(&*id))
+                    .unwrap();
+                send(&message);
+                let expanded = rx.recv_timeout(limit).unwrap();
+                assert!(
+                    expanded.contains("sample_task") || expanded.contains("read_sensor"),
+                    "{expanded}"
+                );
+                app.codescope_message(plugin, &expanded);
+                draw_ready(&mut app);
+                save(&app, &format!("expanded-{locale}"));
+                let image = &app.hits.page_images[0];
+                let fold = image
+                    .spots
+                    .iter()
+                    .find(|spot| spot.id.as_deref() == Some(&*id))
+                    .unwrap();
+                let point = (
+                    image.rect.x + (fold.x as f32 + fold.w as f32 / 2.) * image.scale,
+                    image.rect.y + (fold.y as f32 + fold.h as f32 / 2.) * image.scale,
+                );
+                click(&mut app, point);
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|b| b.contains("winc/click") && b.contains(&*id))
+                    .unwrap();
+                send(&message);
+                let collapsed = rx.recv_timeout(limit).unwrap();
+                assert!(!collapsed.contains("sample_task") && !collapsed.contains("read_sensor"));
+                app.codescope_message(plugin, &collapsed);
+                draw_ready(&mut app);
+                app.on_mouse_move(0., 0.);
+                paint(&mut app);
+            }
+            app.on_mouse_move(0., 0.);
+            settle_icons(&mut app);
+            let panel = app.layout.plugin_panel;
+            eprintln!("panel {locale} {width}: {panel:?}");
+            save(&app, &format!("panel-{locale}-{width}"));
+            if width == 256 {
+                continue;
+            }
+            let mut locked = false;
+            let mut ids = vec!["incoming", "outgoing", "both", "layout", "layout"];
+            // Long graphs scroll in narrow panels. Exercise the footer on the wide page.
+            if width == 594 {
+                button(&app, "help");
+                ids.extend(["history", "history"]);
+            }
+            ids.extend(["lock", "lock"]);
+            for id in ids {
+                app.code_fake_sent(plugin);
+                let xy = button(&app, id);
+                click(&mut app, xy);
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|b| {
+                        Json::parse(b).is_some_and(|m| {
+                            m.get("method") == Some(&text("winc/click"))
+                                && m.get("params").and_then(|p| p.get("id")) == Some(&text(id))
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("no click {id} at {xy:?}"));
+                send(&message);
+                let body = rx.recv_timeout(limit).unwrap();
+                assert!(body.contains("winc/render"), "{body}");
+                app.codescope_message(plugin, &body);
+                if body.contains("relationships") {
+                    draw_ready(&mut app);
+                } else {
+                    assert!(id == "layout" && body.contains("calls"), "{id} {body}");
+                    paint(&mut app);
+                }
+                settle_icons(&mut app);
+                if id == "lock" {
+                    locked = !locked;
+                    assert_eq!(
+                        locked,
+                        body.contains(if zh { "解除锁定" } else { "Unlock" })
+                    );
+                    if locked {
+                        save(&app, &format!("locked-{locale}-{width}"));
+                    } else {
+                        // Unlock schedules another forced refresh after the button response.
+                        let refreshed = rx.recv_timeout(limit).unwrap();
+                        assert!(refreshed.contains("relationships"), "{refreshed}");
+                        app.codescope_message(plugin, &refreshed);
+                        draw_ready(&mut app);
+                    }
+                }
+                if id == "incoming" || (id == "layout" && !body.contains("relationships")) {
+                    save(&app, &format!("{id}-{locale}-{width}"));
+                }
+                if id == "history" && body.contains("\"trail\"") {
+                    app.on_mouse_move(0., 0.);
+                    settle_icons(&mut app);
+                    save(&app, &format!("history-{locale}-{width}"));
+                }
+            }
+        }
+        send(&notification("winc/exit", Json::Null));
+        assert!(child.wait().unwrap().success());
+        delete_for_test(&dir).unwrap();
+        winc_i18n::set_locale(winc_i18n::Locale::EnUs);
+        return;
+    }
+    let pos = |s: &str, word: &str| s[..s.find(word).unwrap()].chars().count();
+    let cases = [
+        (
+            "go-",
+            "read_channel",
+            &target,
+            pos(callee_text, "read_channel"),
+            32,
+        ),
+        (
+            "site-",
+            "sample_input → read_channel",
+            &input,
+            pos(source, "read_channel"),
+            32,
+        ),
+        (
+            "go-",
+            "on_change",
+            &caller,
+            pos(caller_text, "on_change"),
+            33,
+        ),
+        (
+            "site-",
+            "on_change → sample_input",
+            &caller,
+            pos(caller_text, "sample_input"),
+            33,
+        ),
+        (
+            "go-",
+            "read_channel",
+            &target,
+            pos(callee_text, "read_channel"),
+            33,
+        ),
+    ];
+    for (n, (action, label, expected, offset, tabs)) in cases.into_iter().enumerate() {
+        draw_ready(&mut app);
+        if n == 0 {
+            save(&app, "before");
+        }
+        let image = &app.hits.page_images[0];
+        let spot = image
+            .spots
+            .iter()
+            .find(|spot| {
+                spot.id.as_deref().is_some_and(|id| id.starts_with(action))
+                    && spot
+                        .tip
+                        .as_deref()
+                        .is_some_and(|tip| tip.starts_with(label))
+            })
+            .unwrap_or_else(|| panic!("missing {label}: {:?}", image.spots));
+        let hit = (
+            image.rect.x + (spot.x as f32 + spot.w as f32 / 2.) * image.scale,
+            image.rect.y + (spot.y as f32 + spot.h as f32 / 2.) * image.scale,
+        );
+        let id = spot.id.clone().unwrap();
+        app.code_fake_sent(plugin);
+        click(&mut app, hit);
+        let sent = app.code_fake_sent(plugin);
+        let message = sent
+            .iter()
+            .find(|body| body.contains("winc/click") && body.contains(&*id))
+            .unwrap_or_else(|| panic!("no {id} at {hit:?}: {sent:?}"));
+        eprintln!("Winc mouse {hit:?} -> {message}");
+        send(message);
+        let start = Instant::now();
+        let mut accepted = false;
+        let mut rendered = false;
+        while !accepted || !rendered {
+            if let Ok((request, ack)) = received.try_recv() {
+                assert_eq!(request.targets.len(), 1);
+                assert_eq!(request.targets[0].path, *expected);
+                ack.send(true).unwrap();
+                app.open_files_for_caller(&request.targets, None);
+                accepted = true;
+            }
+            while let Ok(body) = rx.try_recv() {
+                let msg = Json::parse(&body).unwrap();
+                assert_eq!(msg.get("method"), Some(&text("winc/render")), "{body}");
+                app.codescope_message(plugin, &body);
+                rendered = true;
+            }
+            assert!(start.elapsed() < limit, "no jump");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        paint(&mut app);
+        while app.editor.active().unwrap().is_pending() {
+            app.poll_loads();
+            assert!(start.elapsed() < limit);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        draw_ready(&mut app);
+        save(&app, &format!("after-{n}"));
+        let active = app.editor.active.unwrap();
+        let tab = &app.editor.tabs()[active];
+        eprintln!(
+            "Winc paint: tabs={} active={active} offset={} file={:?}",
+            app.editor.tab_count(),
+            tab.selection.head,
+            tab.path
+        );
+        assert_eq!(app.editor.tab_count(), tabs);
+        assert_eq!(tab.path.as_ref(), Some(expected));
+        assert_eq!(tab.selection.head, offset);
+    }
+    send(&notification("winc/exit", Json::Null));
+    assert!(child.wait().unwrap().success());
+    delete_for_test(&dir).unwrap();
+}
+
+// Exercise the real plugin process in Winc's offscreen application.
+#[cfg(windows)]
+#[test]
+fn codescope_040_pick_process() {
+    winc_i18n::set_locale(winc_i18n::Locale::EnUs);
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = sample_folder("codescope-click-isolated");
+    let input = dir.join("caller.c");
+    let target = dir.join("b.c");
+    let source = "void caller(void) { jump_target(); }\n";
+    let expected = "// target\n  void jump_target(void) {}\n";
+    std::fs::write(&input, source).unwrap();
+    std::fs::write(dir.join("a.c"), "void jump_target(void) {}\n").unwrap();
+    std::fs::write(&target, expected).unwrap();
+    let mut app = app_with_plugin(&dir);
+    app.code_fake_grants("acme.a", &[winc_config::plugin::Permission::WorkspaceFiles]);
+    for _ in 0..30 {
+        app.editor.new_untitled();
+    }
+    app.open_path(&input);
+    assert_eq!(app.editor.tab_count(), 31);
+    app.editor.active_mut().unwrap().selection =
+        winc_core::Selection::point(source.find("jump_target").unwrap());
+    paint(&mut app);
+
+    let (tx, rx) = mpsc::channel();
+    let _listener = crate::instance::Listener::bind_own(move |launch, answer| {
+        let _ = tx.send((launch, answer));
+    })
+    .unwrap();
+    // Test builds register winc-test-<user>-<pid>; keep the live editor out of this test.
+    let mut child = Command::new(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap())
+        .env(
+            "USERNAME",
+            format!("test-{}", std::env::var("USERNAME").unwrap()),
+        )
+        .env("LOCALAPPDATA", &dir)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sink = child.stdin.take().unwrap();
+    let mut write = |body: &str| {
+        write!(sink, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        sink.flush().unwrap();
+    };
+    let mut input_stream = BufReader::new(child.stdout.take().unwrap());
+    let (out, messages) = mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let mut line = String::new();
+            if input_stream.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let n: usize = line.split_once(':').unwrap().1.trim().parse().unwrap();
+            let mut blank = String::new();
+            input_stream.read_line(&mut blank).unwrap();
+            let mut payload = vec![0; n];
+            input_stream.read_exact(&mut payload).unwrap();
+            if out.send(String::from_utf8(payload).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || {
+        let body = messages.recv_timeout(Duration::from_secs(8)).unwrap();
+        Json::parse(&body).unwrap()
+    };
+    let result = |id: Json, value: Json| {
+        Json::object([("jsonrpc", text("2.0")), ("id", id), ("result", value)]).compact()
+    };
+    let workspace = Json::object([("path", text(&dir.to_string_lossy()))]);
+    write(&notification(
+        "winc/initialize",
+        Json::object([
+            ("protocol", Json::Number(1.0)),
+            ("version", text("0.4.0")),
+            ("locale", text("en-US")),
+            ("workspace", workspace),
+        ]),
+    ));
+    write(&notification(
+        "winc/pageOpened",
+        Json::object([("page", text("explore"))]),
+    ));
+    let mut built = false;
+    loop {
+        let msg = next();
+        match msg.get("method").and_then(Json::as_str).unwrap() {
+            "winc/watchFiles" => write(&result(
+                msg.get("id").unwrap().clone(),
+                Json::object([("ok", Json::Bool(true))]),
+            )),
+            "winc/watchSelection" => (),
+            "winc/render" if !built && msg.compact().contains("Build index") => {
+                built = true;
+                write(&notification(
+                    "winc/click",
+                    Json::object([("id", text("reindex"))]),
+                ));
+            }
+            "winc/render" if msg.compact().contains("Index ready") => break,
+            "winc/render" => (),
+            _ => panic!("{}", msg.compact()),
+        }
+    }
+    write(&notification(
+        "winc/pageClosed",
+        Json::object([("page", text("explore"))]),
+    ));
+    assert_eq!(next().get("method"), Some(&text("winc/watchSelection")));
+    let point = Json::object([
+        ("line", Json::Number(1.0)),
+        (
+            "column",
+            Json::Number((source.find("jump_target").unwrap() + 1) as f64),
+        ),
+    ]);
+    let selection = Json::object([("start", point.clone()), ("end", point)]);
+    let doc = Json::object([
+        ("document", Json::Number(31.0)),
+        ("revision", Json::Number(1.0)),
+        ("language", text("c")),
+        ("path", text(&input.to_string_lossy())),
+        ("text", text(source)),
+        ("selections", Json::Array(vec![selection])),
+    ]);
+    app.code_interacted("acme.a");
+    write(&notification(
+        "winc/action",
+        Json::object([("action", text("definition"))]),
+    ));
+    let editor = next();
+    assert_eq!(editor.get("method"), Some(&text("winc/getEditor")));
+    write(&result(editor.get("id").unwrap().clone(), doc.clone()));
+    let pick = next();
+    assert_eq!(pick.get("method"), Some(&text("winc/showPick")));
+    eprintln!("Picker from CodeScope: {}", pick.compact());
+    app.codescope_message("acme.a", &pick.compact());
+    assert!(app.overlays.picker.open);
+    shoot_if_asked(&mut app, "codescope-pick");
+    let parts = crate::app::workspace::picker::picker_parts(&app, app.picker_rect());
+    let row = parts.row(1, app.overlays.picker.scroll);
+    click(&mut app, (row.x + row.w / 2.0, row.y + row.h / 2.0));
+    assert!(!app.overlays.picker.open);
+    let response = app
+        .code_fake_sent("acme.a")
+        .into_iter()
+        .find(|s| {
+            Json::parse(s)
+                .is_some_and(|m| m.get("id") == pick.get("id") && m.get("result").is_some())
+        })
+        .unwrap();
+    eprintln!("Click result: {response}");
+    write(&response);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut route = "";
+    while app.editor.active().and_then(|d| d.path.as_ref()) != Some(&target) {
+        assert!(
+            Instant::now() < deadline,
+            "target not opened, route={route}"
+        );
+        if let Ok((launch, answer)) = rx.try_recv() {
+            assert_eq!(launch.targets.len(), 1);
+            assert_eq!(launch.targets[0].path, target);
+            eprintln!("Handoff {:?}", launch.targets);
+            route = "handoff";
+            app.open_files(&launch.targets);
+            answer.send(true).unwrap();
+        }
+        if let Ok(body) = messages.try_recv() {
+            eprintln!("Plugin message after click: {body}");
+            let msg = Json::parse(&body).unwrap();
+            assert_eq!(msg.get("method"), Some(&text("winc/openFile")));
+            route = "openFile";
+            app.codescope_message("acme.a", &body);
+        }
+        app.code_wake("acme.a");
+        app.poll_loads();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while app.editor.active().unwrap().is_pending() {
+        assert!(Instant::now() < deadline);
+        app.poll_loads();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!(
+        "route={route} active={:?} visible={} docs={}",
+        app.editor.active,
+        app.editor.tab_count(),
+        app.editor.documents.len()
+    );
+    shoot_if_asked(&mut app, "codescope-jump");
+    let active = app.editor.active.unwrap();
+    assert_eq!(app.editor.tabs()[active].path.as_ref(), Some(&target));
+    assert_eq!(app.editor.tab_count(), 32);
+    assert_eq!(
+        app.editor.tabs()[active].selection.head,
+        expected.find("jump_target").unwrap()
+    );
+    assert_eq!(route, "handoff");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(messages.try_recv().is_err());
+    write(&notification("winc/exit", Json::Null));
+    assert!(child.wait().unwrap().success());
+    delete_for_test(&dir).unwrap();
+}
+
+// Included in the upstream Winc 0.4.0 snapshot test module by the test driver.
+// Use only the test listener, test workspace, and Winc's in-memory renderer.
+#[cfg(windows)]
+#[test]
+fn codescope_040_macro_colors() {
+    winc_i18n::set_locale(winc_i18n::Locale::EnUs);
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let dir = sample_folder("codescope-macros");
+    let source = "#define LIMIT 95U\n#define ABOVE(t,n) ((t) > (n))\n#define IS_HOT(t) ABOVE(t,LIMIT)\n\nint monitor(int temp) {\n#if defined(BOARD) && BOARD == 2\n    return IS_HOT(temp + 1);\n#else\n    return 0;\n#endif\n}\n";
+    let input = dir.join("thermal.c");
+    std::fs::write(&input, source).unwrap();
+    let mut app = app_with_plugin(&dir);
+    let plugin = "acme.a";
+    app.code_fake_grants(plugin, &[winc_config::plugin::Permission::WorkspaceFiles]);
+    app.codescope_panel_fixture(plugin);
+    app.code_fake_documents(plugin, &["c", "cpp"]);
+    app.open_path(&input);
+    app.editor.active_mut().unwrap().selection =
+        winc_core::Selection::point(source.find("IS_HOT(temp").unwrap());
+    let started = Instant::now();
+    let opened = loop {
+        app.poll_loads();
+        app.code_tick(Instant::now());
+        app.code_wake(plugin);
+        if let Some(body) = app
+            .code_fake_sent(plugin)
+            .into_iter()
+            .find(|msg| msg.contains("winc/documentOpened"))
+        {
+            break body;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "No document after authorization: {}",
+            app.editor.active().unwrap().highlighter.language().id
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let sent = Json::parse(&opened).unwrap();
+    let params = sent.get("params").unwrap();
+    paint(&mut app);
+    app.toggle_plugin_panel_page(plugin, "explore");
+    paint(&mut app);
+    app.code_fake_sent(plugin);
+    let mut child = Command::new(std::env::var_os("CODESCOPE_EDITOR_EXE").unwrap())
+        .arg("--editor-colors")
+        .env(
+            "USERNAME",
+            format!("test-{}", std::env::var("USERNAME").unwrap()),
+        )
+        .env("LOCALAPPDATA", &dir)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input_pipe = child.stdin.take().unwrap();
+    let mut output_pipe = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut header = String::new();
+        while output_pipe.read_line(&mut header).unwrap() > 0 {
+            let len = header
+                .split_once(':')
+                .unwrap()
+                .1
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            header.clear();
+            output_pipe.read_line(&mut header).unwrap();
+            header.clear();
+            let mut data = vec![0; len];
+            output_pipe.read_exact(&mut data).unwrap();
+            if tx.send(String::from_utf8(data).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut send = |s: &str| {
+        write!(input_pipe, "Content-Length: {}\r\n\r\n{s}", s.len()).unwrap();
+        input_pipe.flush().unwrap();
+    };
+    let limit = Duration::from_secs(12);
+    let one = Json::Number(1.);
+    let point = Json::object([("line", Json::Number(7.)), ("column", Json::Number(12.))]);
+    let doc = Json::object([
+        ("path", text(&input.to_string_lossy())),
+        ("text", text(source)),
+        ("document", params.get("document").unwrap().clone()),
+        ("revision", params.get("revision").unwrap().clone()),
+        ("language", text("c")),
+        (
+            "selections",
+            Json::Array(vec![Json::object([
+                ("start", point.clone()),
+                ("end", point),
+            ])]),
+        ),
+    ]);
+    send(&notification(
+        "winc/initialize",
+        Json::object([
+            ("version", text(winc_version::VERSION)),
+            ("locale", text("en-US")),
+            (
+                "workspace",
+                Json::object([("path", text(&dir.to_string_lossy()))]),
+            ),
+            ("protocol", one),
+        ]),
+    ));
+    send(&opened);
+    send(&notification(
+        "winc/pageOpened",
+        Json::object([("page", text("explore")), ("width", Json::Number(400.))]),
+    ));
+    send(&notification("winc/selectionChanged", doc.clone()));
+    loop {
+        let body = rx.recv_timeout(limit).unwrap();
+        let message = Json::parse(&body).unwrap();
+        match message.get("method").and_then(Json::as_str).unwrap() {
+            "winc/watchFiles" => send(
+                &Json::object([
+                    ("jsonrpc", text("2.0")),
+                    ("id", message.get("id").unwrap().clone()),
+                    ("result", Json::object([("ok", Json::Bool(true))])),
+                ])
+                .compact(),
+            ),
+            "winc/watchSelection" => (),
+            "winc/getEditor" => send(
+                &Json::object([
+                    ("jsonrpc", text("2.0")),
+                    ("id", message.get("id").unwrap().clone()),
+                    ("result", doc.clone()),
+                ])
+                .compact(),
+            ),
+            "winc/render" if body.contains("Expansion preview") && body.contains("95U") => {
+                app.codescope_message(plugin, &body);
+                break;
+            }
+            "winc/render" => (),
+            _ => panic!("{body}"),
+        }
+    }
+    let save = |app: &App, name: &str| {
+        if let Some(out) = std::env::var_os("CODESCOPE_TEST_PNG") {
+            let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+            write_png(&PathBuf::from(out).join(format!("{name}.png")), image).unwrap();
+        }
+    };
+
+    let start = Instant::now();
+    loop {
+        app.poll_page_images();
+        paint(&mut app);
+        if !app.hits.page_images.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < limit, "macro graph did not render");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    save(&app, "macros");
+    let action = |name: &str| {
+        notification(
+            "winc/click",
+            Json::object([("page", text("explore")), ("id", text(name))]),
+        )
+    };
+    send(&action("defines"));
+    let req = Json::parse(&rx.recv_timeout(limit).unwrap()).unwrap();
+    assert_eq!(req.get("method"), Some(&text("winc/showInput")));
+    send(
+        &Json::object([
+            ("jsonrpc", text("2.0")),
+            ("id", req.get("id").unwrap().clone()),
+            ("result", Json::object([("value", text("BOARD=2"))])),
+        ])
+        .compact(),
+    );
+    let body = rx.recv_timeout(limit).unwrap();
+    assert!(body.contains("branches-view"), "{body}");
+    app.codescope_message(plugin, &body);
+    paint(&mut app);
+    save(&app, "branches");
+    let doc_id = app.editor.active().unwrap().id;
+    assert!(!app.has_plugin_colors(doc_id));
+    send(&action("tint"));
+    let colors = rx.recv_timeout(limit).unwrap();
+    assert!(colors.contains("winc/setColors"), "{colors}");
+    eprintln!("Colors from plugin: {colors}");
+    app.codescope_message(plugin, &colors);
+    app.codescope_message(plugin, &rx.recv_timeout(limit).unwrap());
+    paint(&mut app);
+    assert!(app.has_plugin_colors(doc_id), "Host rejected editor colors");
+    let mut row = Vec::new();
+    let mut merged = Vec::new();
+    app.plugin_highlight_line(
+        app.editor.active().unwrap(),
+        8,
+        (0, 12),
+        &mut row,
+        &mut merged,
+    );
+    assert!(!row.is_empty(), "Missing color overlay");
+    let mut active_row = Vec::new();
+    app.plugin_highlight_line(
+        app.editor.active().unwrap(),
+        6,
+        (0, 12),
+        &mut active_row,
+        &mut merged,
+    );
+    assert!(active_row.is_empty());
+    save(&app, "editor-colors");
+    send(&action("tint"));
+    app.codescope_message(plugin, &rx.recv_timeout(limit).unwrap());
+    app.codescope_message(plugin, &rx.recv_timeout(limit).unwrap());
+    paint(&mut app);
+    let mut row = Vec::new();
+    let mut merged = Vec::new();
+    app.plugin_highlight_line(
+        app.editor.active().unwrap(),
+        8,
+        (0, 12),
+        &mut row,
+        &mut merged,
+    );
+    assert!(row.is_empty(), "Tint should be removed");
+    send(&notification("winc/exit", Json::Null));
+    assert!(child.wait().unwrap().success());
+    delete_for_test(&dir).unwrap();
+}
+
+// Load the actual package, including translated labels and permissions. Offscreen
+// Winc has no window proxy. The graph test connects the child using stdio.
+#[cfg(windows)]
+fn codescope_installed(dir: &std::path::Path) -> App {
+    use winc_config::plugin::Plugin;
+    let exe = PathBuf::from(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap());
+    let package = exe.parent().unwrap();
+    let root = dir.join("plugins");
+    let id = "lh.codescope";
+    let dest = root.join(id);
+    std::fs::create_dir_all(dest.join("locales")).unwrap();
+    for file in [
+        "plugin.json",
+        "locales/zh-CN.json",
+        "locales/en-US.json",
+        "codescope.exe",
+    ] {
+        std::fs::copy(package.join(file), dest.join(file)).unwrap();
+    }
+    let spec = std::fs::read_to_string(dest.join("plugin.json")).unwrap();
+    let plugin = Plugin::parse(&spec, "0.4.0").unwrap();
+    assert_eq!(plugin.id, id);
+    let mut app = app_with(dir, false);
+    winc_keymap::install(winc_keymap::Preset::VsCode, &Default::default());
+    app.config.plugins_enabled = Some(true);
+    app.config.plugins_active.insert(id.into(), true);
+    app.state
+        .approve_plugin(id, &plugin.version, &plugin.permissions);
+    reload_plugins(&mut app, &root);
+    app.close_settings();
+    assert!(
+        app.code_page_in_panel(id, "explore"),
+        "{:?}",
+        app.settings.listed.plugin_details_page[0].problems
+    );
+    app.code_fake_start(id, "codescope.exe");
+    app
+}
+
+#[cfg(windows)]
+fn codescope_press(app: &mut App, shortcut: &str) {
+    use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+    let (key, code, mods) = match shortcut {
+        "ctrl+alt+g" => (
+            Key::Character("g".into()),
+            KeyCode::KeyG,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        ),
+        "ctrl+f9" => (
+            Key::Named(NamedKey::F9),
+            KeyCode::F9,
+            ModifiersState::CONTROL,
+        ),
+        _ => panic!("unhandled key"),
+    };
+    let physical = PhysicalKey::Code(code);
+    app.pointer.modifiers = mods;
+    let base = winc_keymap::base_of(&key, physical, mods);
+    let stroke = app
+        .stroke_of(&key, &base, physical, KeyLocation::Standard)
+        .unwrap();
+    assert_eq!(stroke, winc_keymap::parse_spec(shortcut).unwrap().0);
+    assert!(app.plugin_key(stroke, None).is_some(), "missing {shortcut}");
+    assert!(app.on_shortcut(stroke), "{shortcut}");
+    app.pointer.modifiers = ModifiersState::empty();
+    paint(app);
+}
+
+#[cfg(windows)]
+#[test]
+fn codescope_040_shortcuts() {
+    use crate::app::input::context_menu::{MenuTarget, PopupRow};
+    use winc_config::plugin::ButtonLocation;
+    winc_i18n::set_locale(winc_i18n::Locale::EnUs);
+    let dir = sample_folder("codescope-shortcuts");
+    let input = dir.join("sensor.c");
+    std::fs::write(&input, "int temperature(void) { return 35; }\n").unwrap();
+    let mut app = codescope_installed(&dir);
+    app.frame.renderer = Some(offscreen(&app, (1280., 820.), 1.));
+    app.window.controls = true;
+    app.measure_fonts();
+    app.open_path(&input);
+    paint(&mut app);
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.shown_panel_page().is_none());
+    let save = |app: &App, name: &str| {
+        if let Some(out) = std::env::var_os("CODESCOPE_TEST_PNG") {
+            let frame = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+            write_png(&PathBuf::from(out).join(format!("{name}.png")), frame).unwrap();
+        }
+    };
+    codescope_press(&mut app, "ctrl+alt+g");
+    let first = app
+        .shown_panel_page()
+        .expect("Ctrl+Alt+G should open panel from C editor");
+    assert!(app.layout.plugin_panel.w >= 280.);
+    codescope_press(&mut app, "ctrl+alt+g");
+    assert!(app.shown_panel_page().is_none());
+    reload_plugins(&mut app, &dir.join("plugins"));
+    paint(&mut app);
+    codescope_press(&mut app, "ctrl+alt+g");
+    assert_eq!(app.shown_panel_page(), Some(first));
+    codescope_press(&mut app, "ctrl+alt+g");
+    assert!(app.shown_panel_page().is_none());
+    let button = app.plugin_button_rects(ButtonLocation::TabBar)[0].0;
+    click(
+        &mut app,
+        (button.x + button.w / 2., button.y + button.h / 2.),
+    );
+    paint(&mut app);
+    assert_eq!(app.shown_panel_page(), Some(first));
+    codescope_press(&mut app, "ctrl+alt+g");
+    // Winc hides a dock that doesn't fit, even when it handled the shortcut.
+    app.frame.renderer = Some(offscreen(&app, (620., 820.), 1.));
+    app.relayout();
+    paint(&mut app);
+    codescope_press(&mut app, "ctrl+alt+g");
+    assert!(app.shown_panel_page().is_none());
+    app.frame.renderer = Some(offscreen(&app, (1280., 820.), 1.));
+    app.relayout();
+    paint(&mut app);
+    assert_eq!(app.shown_panel_page(), Some(first));
+    codescope_press(&mut app, "ctrl+alt+g");
+    eprintln!("Verified Ctrl+Alt+G in editor, after reload, button and narrow window");
+    if std::env::var_os("CODESCOPE_BASELINE_035").is_some() {
+        delete_for_test(&dir).unwrap();
+        return;
+    }
+    codescope_press(&mut app, "ctrl+f9");
+    assert_eq!(app.shown_panel_page(), Some(first));
+    codescope_press(&mut app, "ctrl+f9");
+    assert!(app.shown_panel_page().is_none());
+    assert!(
+        button.w > 0. && button.w <= 40.,
+        "Expected an icon-only button, got {button:?}"
+    );
+    codescope_hover(
+        &mut app,
+        (button.x + button.w / 2., button.y + button.h / 2.),
+        &["CodeScope", "Toggle Panel", "Ctrl+Alt+G", "Ctrl+F9"],
+    );
+    save(&app, "tab-hover");
+    app.on_mouse_move(0., 0.);
+    app.overlays.tooltip.leaving = None;
+    for selected in [false, true] {
+        let doc = app.editor.active_mut().unwrap();
+        doc.selection = if selected {
+            winc_core::Selection {
+                anchor: 4,
+                head: 15,
+            }
+        } else {
+            winc_core::Selection::point(4)
+        };
+        let id = doc.id;
+        app.open_context_menu(MenuTarget::Editor(id), (360., 108.));
+        paint(&mut app);
+        let menu = &app.popup().unwrap().levels[0];
+        let entries: Vec<_> = menu
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| match row {
+                PopupRow::Item {
+                    label,
+                    enabled: true,
+                    ..
+                } if label.title.contains("CodeScope") && label.title.contains("Panel") => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries.len(), 1, "{:?}", menu.rows);
+        let rect = menu.row_rects[entries[0]];
+        save(
+            &app,
+            if selected {
+                "menu-selection"
+            } else {
+                "menu-editor"
+            },
+        );
+        click(&mut app, (rect.x + rect.w / 2., rect.y + rect.h / 2.));
+        paint(&mut app);
+        assert_eq!(app.shown_panel_page(), Some(first));
+        codescope_press(&mut app, "ctrl+alt+g");
+    }
+    delete_for_test(&dir).unwrap();
+}

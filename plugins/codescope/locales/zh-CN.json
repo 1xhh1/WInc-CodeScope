@@ -1,0 +1,7 @@
+{
+  "plugin.name": "CodeScope · 代码探索器",
+  "plugin.description": "手动建立并复用工程索引，查看函数调用、宏定义、展开结果和条件编译分支。",
+  "command.definition": "CodeScope · 切换函数声明与定义或跳到宏定义",
+  "command.panel": "CodeScope · 切换面板",
+  "command.panelTooltip": "CodeScope · 切换面板  (Ctrl+Alt+G / Ctrl+F9)"
+}

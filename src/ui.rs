@@ -1,0 +1,945 @@
+use crate::{
+    app::App,
+    diagram::{fit, text_units},
+    model::*,
+};
+use serde_json::{Value, json};
+
+// Winc keeps the name for keyboard navigation while compact draws only the
+// 16 px icon. Native hover / focus and the selected background follow its theme.
+fn tool(id: &str, name: &str, glyph: &str, tip: &str, active: bool) -> Value {
+    let tip = if tip.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}  ·  {tip}")
+    };
+    json!({"type":"button", "id":id, "text":name, "icon":glyph, "compact":true,
+        "subtle":!active, "tooltip":tip.chars().take(480).collect::<String>()})
+}
+fn action(id: &str, name: &str, glyph: &str, tip: &str) -> Value {
+    tool(id, name, glyph, tip, false)
+}
+fn icon(id: &str, name: &str, glyph: &str) -> Value {
+    action(id, name, glyph, "")
+}
+fn strip(children: Vec<Value>) -> Value {
+    json!({"type":"box","direction":"row","align":"center","gap":3,"children":children})
+}
+
+fn hint(text: impl AsRef<str>) -> Value {
+    json!({"type":"text","muted":true,"text":text.as_ref()})
+}
+fn row(children: Vec<Value>) -> Value {
+    json!({"type":"box","direction":"row","align":"center","gap":6,"children":children})
+}
+fn section(children: Vec<Value>) -> Value {
+    json!({"type":"box","gap":7,"children":children})
+}
+pub fn direction(app: &App, dir: Direction) -> &'static str {
+    match dir {
+        Direction::In => app.lang.text("Callers", "谁调用它"),
+        Direction::Out => app.lang.text("Callees", "它调用谁"),
+    }
+}
+pub fn empty(app: &App, dir: Direction) -> &'static str {
+    let source = &app.graph.source[dir.slot()];
+    if source.is_empty() {
+        return app.lang.text("Looking up…", "查询中…");
+    }
+    if app.index.waiting {
+        return app.lang.text("Checking access…", "正在确认权限…");
+    }
+    if app.index.busy() {
+        return app.lang.text("Indexing…", "索引中，结果待补全");
+    }
+    if !app.graph.inferred[dir.slot()] {
+        return app.lang.text("No LSP results", "语言服务未返回关系");
+    }
+    if !app.index.complete {
+        return app.lang.text("None in this file", "当前文件中未发现");
+    }
+    if app.index.partial() {
+        return app.lang.text("None indexed", "已索引文件中未发现");
+    }
+    if dir == Direction::In {
+        app.lang.text("No direct callers", "未发现直接调用它的函数")
+    } else {
+        app.lang.text("No direct calls", "未发现直接调用")
+    }
+}
+pub fn heading(app: &App, dir: Direction, count: usize) -> String {
+    let pending = app.graph.source[dir.slot()].is_empty() || app.index.busy() || app.index.waiting;
+    let title = direction(app, dir);
+    if pending && count == 0 {
+        format!("{title}  …")
+    } else {
+        format!("{title}  {count}")
+    }
+}
+
+// Winc 0.4 sends both expand and click for a tree row. Separate native
+// controls keep the same click contract as the diagram, including by keyboard.
+fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
+    for &i in indices {
+        let b = &app.graph.nodes[i];
+        let p = &b.hit.place;
+        let key = format!("{}-{i}", app.epoch);
+        let mut cells = vec![];
+        if b.expandable(&app.docs) {
+            cells.push(if b.expanded {
+                icon(
+                    &format!("fold-{key}"),
+                    app.lang.text("Collapse", "收起分支"),
+                    "icons/less.svg",
+                )
+            } else {
+                icon(
+                    &format!("fold-{key}"),
+                    app.lang.text("Expand", "展开下一层"),
+                    "winc:add",
+                )
+            });
+        }
+        let prefix = "  ".repeat(b.depth - 1);
+        let arrow = if b.dir == Direction::In { "↗" } else { "↘" };
+        let width = app.width.saturating_sub(110) / 8;
+        let name = fit(&p.name, width.saturating_sub(prefix.len() + 2).max(7));
+        cells.push(json!({"type":"link","id":format!("go-{key}"),
+            "text":format!("{prefix}{arrow} {name}")}));
+        if let Some(site) = b.sites.first() {
+            let text = if b.sites.len() == 1 {
+                localized!(app.lang, "Call L{}", "调用 L{}", site.line)
+            } else {
+                localized!(app.lang, "{} calls", "{} 处调用", b.sites.len())
+            };
+            cells.push(action(
+                &format!("site-{key}"),
+                &text,
+                "icons/line.svg",
+                &site.detail(),
+            ));
+        }
+        cells.push(action(
+            &format!("peek-{key}"),
+            app.lang.text("Preview", "预览"),
+            "winc:preview",
+            &format!("{} · {}:{}", p.name, p.path, p.line),
+        ));
+        if app.width >= 460 {
+            cells.push(hint(format!(
+                "{}  {}",
+                p.detail(),
+                b.note(&app.docs, app.lang)
+            )));
+        }
+        out.push(strip(cells));
+        if app.width < 460 {
+            out.push(hint(format!(
+                "{}  {}",
+                p.detail(),
+                b.note(&app.docs, app.lang)
+            )));
+        }
+        if b.expanded {
+            branches(app, &b.children, out);
+        }
+    }
+}
+
+fn trail(app: &App, parent: Option<usize>, depth: usize) -> Vec<Value> {
+    let mut out = vec![];
+    for (i, (ancestor, p)) in app.trail.items.iter().enumerate() {
+        if *ancestor != parent {
+            continue;
+        }
+        let mut item = json!({"id":i.to_string(),"text":p.name,"file":p.file(),"detail":p.detail(),
+            "tooltip":p.path.chars().take(480).collect::<String>(),"expanded":true});
+        let children = trail(app, Some(i), depth + 1);
+        if depth < 12 {
+            item["items"] = Value::Array(children);
+            out.push(item);
+        } else {
+            out.push(item);
+            out.extend(children);
+        }
+    }
+    out
+}
+
+// Group controls by task. At 256 px seven 28 px icons and six 3 px gaps fit
+// on one line. A Winc text cell takes at least 160 px, so omit it on small docks.
+fn graph_controls(app: &App, out: &mut Vec<Value>) {
+    let lang = app.lang;
+    let mut tools = Vec::new();
+    if app.trail.parent().is_some() {
+        tools.push(icon(
+            "back",
+            lang.text("Back to previous function", "回上层"),
+            "icons/back.svg",
+        ));
+    }
+    let center = app.graph.center.as_ref();
+    if app.width >= 445 || center.is_none() && app.width >= 290 {
+        let title = if app.show_list {
+            lang.text("Call list", "调用列表")
+        } else {
+            lang.text("Call graph", "调用关系")
+        };
+        let label = center.map_or_else(
+            || title.to_owned(),
+            |p| {
+                let available = app.width.saturating_sub(if app.trail.parent().is_some() {
+                    268
+                } else {
+                    234
+                });
+                if text_units(&p.name) * 8 + 16 < available {
+                    p.name.clone()
+                } else {
+                    title.to_owned()
+                }
+            },
+        );
+        tools.push(json!({"type":"text","spans":[{"text":label,"bold":true}]}));
+    }
+    if center.is_some() {
+        for (id, name, glyph, tip, mode) in [
+            (
+                "incoming",
+                direction(app, Direction::In),
+                "icons/callers.svg",
+                lang.text(
+                    "Show only functions that call this function.",
+                    "只看哪些函数调用了当前函数。",
+                ),
+                Some(Direction::In),
+            ),
+            (
+                "both",
+                lang.text("Both", "双向"),
+                "icons/both.svg",
+                lang.text("Show callers and callees.", "同时显示上游和下游。"),
+                None,
+            ),
+            (
+                "outgoing",
+                direction(app, Direction::Out),
+                "icons/callees.svg",
+                lang.text(
+                    "Show only functions this function calls.",
+                    "只看当前函数调用了哪些函数。",
+                ),
+                Some(Direction::Out),
+            ),
+        ] {
+            tools.push(tool(id, name, glyph, tip, app.focus == mode));
+        }
+        tools.push(if app.show_list {
+            tool(
+                "layout",
+                lang.text("Graph", "关系图"),
+                "icons/graph.svg",
+                lang.text("Show connected nodes.", "切换到调用关系图。"),
+                true,
+            )
+        } else {
+            action(
+                "layout",
+                lang.text("List", "列表"),
+                "winc:list",
+                lang.text("Show source locations in a list.", "查看带源码位置的列表。"),
+            )
+        });
+    }
+    tools.push(action(
+        "refresh",
+        lang.text("Refresh graph", "刷新图"),
+        "winc:refresh",
+        if app.locked {
+            lang.text("Refresh the locked function.", "刷新已锁定的函数。")
+        } else {
+            lang.text(
+                "Read the cursor once without rebuilding the index.",
+                "读取一次光标位置，不重建工程索引。",
+            )
+        },
+    ));
+    if !app.subscribed {
+        tools.push(if app.live {
+            tool(
+                "live",
+                lang.text("Stop following", "停止跟随"),
+                "winc:pause",
+                lang.text(
+                    "Cursor tracking is on, even when collapsed.",
+                    "正在跟随光标，收起面板仍会继续。",
+                ),
+                true,
+            )
+        } else {
+            action(
+                "live",
+                lang.text("Follow cursor", "跟随光标"),
+                "icons/follow.svg",
+                lang.text(
+                    "Keep tracking the cursor until paused, even when collapsed.",
+                    "持续跟随光标，收起面板后仍会跟随，直到主动停止。",
+                ),
+            )
+        });
+    }
+    if center.is_some() {
+        tools.push(if app.locked {
+            tool(
+                "lock",
+                lang.text("Unlock", "解除锁定"),
+                "icons/unpin.svg",
+                lang.text(
+                    "Allow the graph to switch functions again.",
+                    "允许中心函数随光标切换。",
+                ),
+                true,
+            )
+        } else {
+            action(
+                "lock",
+                lang.text("Lock", "锁定"),
+                "icons/pin.svg",
+                lang.text(
+                    "Keep the current function in place while navigating.",
+                    "跳转时保留当前中心函数。",
+                ),
+            )
+        });
+    }
+    out.push(strip(tools));
+}
+
+// Full status and scope are available on hover. Errors, a pending folder
+// change and a running scan always stay visible, including without a graph.
+fn index_tools(app: &App, items: &mut Vec<Value>) {
+    let i = &app.index;
+    let l = app.lang;
+    if i.root.is_none() || i.waiting {
+        return;
+    }
+    if i.busy() {
+        items.push(tool(
+            "stop",
+            l.text("Stop", "停止索引"),
+            "winc:stop",
+            l.text(
+                "Cancel the scan and keep the previous index.",
+                "取消本次扫描，保留上一次索引。",
+            ),
+            true,
+        ));
+    } else if !i.authorized {
+        items.push(tool(
+            "retry",
+            if i.denied {
+                l.text("Retry access", "重试授权")
+            } else {
+                l.text("Load index", "读取工程索引")
+            },
+            "winc:database",
+            l.text("Request workspace access.", "申请工作区权限。"),
+            true,
+        ));
+    } else {
+        let name = if i.complete || i.failed {
+            l.text("Rebuild index", "重建索引")
+        } else {
+            l.text("Build index", "建立工程索引")
+        };
+        let status = i.status();
+        let tip = localized!(
+            l,
+            "{status}\nScan the selected folders once.",
+            "{status}\n手动扫描选定目录一次。"
+        );
+        items.push(tool(
+            "reindex",
+            name,
+            "icons/database.svg",
+            &tip,
+            !i.complete || i.scope_changed() || i.failed,
+        ));
+        let scope = if i.scope.is_empty() {
+            i.root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        } else {
+            i.scope.join(l.text(", ", "、"))
+        };
+        items.push(tool(
+            "scope",
+            l.text("Folders", "索引范围"),
+            "winc:folder",
+            &localized!(
+                l,
+                "{scope}\nChoose folders for the next build.",
+                "{scope}\n选择下次建立索引时扫描的一级目录。"
+            ),
+            i.scope_changed(),
+        ));
+    }
+}
+
+fn index_notice(app: &App, out: &mut Vec<Value>) {
+    let i = &app.index;
+    let l = app.lang;
+    if !i.complete || i.busy() || i.failed || !i.authorized {
+        out.push(hint(i.status()));
+    }
+    if i.scope_changed() && !i.busy() {
+        out.push(hint(l.text(
+            "Rebuild to apply the folder changes.",
+            "范围已更改，重建后生效。",
+        )));
+    }
+    if i.old_index() {
+        out.push(hint(l.text(
+            "Rebuild once to add function declarations and macro definitions.",
+            "重建一次索引即可加入函数声明和宏定义。",
+        )));
+    } else if i.missing_declarations() {
+        out.push(hint(l.text(
+            "Rebuild once to switch between declarations and definitions.",
+            "重建一次索引即可在函数声明和定义之间切换。",
+        )));
+    }
+}
+
+fn is_native(app: &App) -> bool {
+    app.inspected_at
+        .is_some_and(|(id, ..)| app.docs.get(&id).is_some_and(|d| d.lang != "rust"))
+}
+
+fn utilities(app: &App, out: &mut Vec<Value>) {
+    let l = app.lang;
+    let i = &app.index;
+    let mut tools = vec![];
+    index_tools(app, &mut tools);
+    if is_native(app) {
+        tools.push(tool(
+            "branches",
+            if app.show_branches {
+                l.text("Hide #if", "收起 #if")
+            } else {
+                l.text("#if branches", "#if 分支")
+            },
+            "winc:code",
+            l.text(
+                "Inspect conditional compilation in this file.",
+                "查看当前文件的条件编译分支。",
+            ),
+            app.show_branches,
+        ));
+        tools.push(tool(
+            "defines",
+            l.text("Defines", "宏配置"),
+            "winc:settings",
+            if app.defines.is_empty() {
+                l.text(
+                    "Set symbols such as BOARD=2 or -UDEBUG.",
+                    "设置 BOARD=2 或 -UDEBUG 等条件。",
+                )
+            } else {
+                &app.defines
+            },
+            !app.defines.is_empty(),
+        ));
+        if app.editor_colors {
+            tools.push(tool(
+                "tint",
+                if app.tint {
+                    l.text("Clear tint", "取消灰显")
+                } else {
+                    l.text("Dim code", "灰显代码")
+                },
+                "icons/tint.svg",
+                l.text(
+                    "Dim inactive lines in the editor.",
+                    "在编辑器中灰显无效分支。",
+                ),
+                app.tint,
+            ));
+        }
+    }
+    let n = app.trail.items.len();
+    tools.push(tool(
+        "history",
+        &localized!(l, "History  {n}", "阅读路径  {n}"),
+        "winc:history",
+        l.text(
+            "Show or hide previously visited functions.",
+            "查看或收起访问过的函数。",
+        ),
+        app.show_trail,
+    ));
+    if app.subscribed {
+        let count = app.marks.iter().filter(|s| !s.is_empty()).count();
+        tools.push(tool(
+            "marks",
+            &localized!(l, "Marks  {count}/4", "标记  {count}/4"),
+            "winc:tag",
+            l.text("Show symbol highlights.", "查看符号高亮。"),
+            app.show_marks,
+        ));
+    }
+    if app.subscribed && app.local_mode() && app.graph.center.is_some() {
+        tools.push(tool(
+            "semantic",
+            if app.checking() {
+                l.text("Looking up…", "查询中…")
+            } else {
+                l.text("Check LSP", "查语言服务")
+            },
+            "winc:server",
+            l.text("Query the language server once.", "单次查询语言服务。"),
+            app.checking(),
+        ));
+    }
+    tools.push(tool(
+        "help",
+        if app.show_help {
+            l.text("Hide help", "收起说明")
+        } else {
+            l.text("Help", "操作说明")
+        },
+        "winc:help",
+        l.text("Navigation and index details.", "查看操作和索引说明。"),
+        app.show_help,
+    ));
+    let (files, skipped) = i.file_counts();
+    if i.complete && !i.busy() && !i.failed {
+        let scope = if i.scope.is_empty() {
+            i.root
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(l.text("Workspace", "工作区"))
+                .to_owned()
+        } else {
+            i.scope.join(l.text(", ", "、"))
+        };
+        let skip = if skipped > 0 {
+            localized!(l, " · {skipped} skipped", " · 跳过 {skipped}")
+        } else {
+            String::new()
+        };
+        let stats = localized!(l, "{files} files{skip}", "{files} 文件{skip}");
+        let via = if app.graph.inferred.contains(&true) && app.graph.center.is_some() {
+            l.text("Index match", "索引推测")
+        } else {
+            l.text("Index", "索引")
+        };
+        let stats = format!("{via} · {stats}");
+        let available = app.width.saturating_sub(tools.len() * 31);
+        let room = if available >= 180 {
+            available
+        } else {
+            app.width
+        };
+        let budget = (room / 8).saturating_sub(text_units(&stats) + 5);
+        let label = if budget >= 6 {
+            format!("{}  ·  {stats}", fit(&scope, budget))
+        } else {
+            stats
+        };
+        if available >= 180 {
+            tools.insert(0, hint(label));
+        } else {
+            out.push(hint(label));
+        }
+    }
+    out.push(strip(tools));
+}
+
+pub fn render(app: &App) -> Vec<Value> {
+    let mut out = vec![];
+    graph_controls(app, &mut out);
+    out.push(json!({"type":"separator"}));
+    let needs_setup = !app.index.complete
+        || app.index.busy()
+        || app.index.failed
+        || app.index.scope_changed()
+        || app.index.old_index()
+        || app.index.missing_declarations();
+    if needs_setup {
+        utilities(app, &mut out);
+        index_notice(app, &mut out);
+    }
+    preprocessor(app, &mut out);
+    if let Some(place) = &app.graph.center {
+        if app.show_list {
+            let title = fit(&place.name, (app.width.saturating_sub(48) / 8).max(8));
+            let mut header = vec![
+                json!({"type":"link","text":title,"id":format!("go-{}-root",app.epoch)}),
+                action(
+                    &format!("peek-{}-root", app.epoch),
+                    app.lang.text("Preview", "预览"),
+                    "winc:preview",
+                    &format!("{} · {}:{}", place.name, place.path, place.line),
+                ),
+            ];
+            let detail = place.detail();
+            let separate =
+                app.width < 460 || (text_units(&title) + text_units(&detail)) * 8 + 56 > app.width;
+            if !separate {
+                header.push(hint(&detail));
+            }
+            out.push(strip(header));
+            if separate {
+                out.push(hint(detail));
+            }
+            let mut items = vec![];
+            for dir in BOTH {
+                if app.focus.is_some_and(|d| d != dir) {
+                    continue;
+                }
+                let idx = dir.slot();
+                let roots = &app.graph.roots[idx];
+                items.push(hint(heading(app, dir, roots.len())));
+                if roots.is_empty() {
+                    items.push(hint(empty(app, dir)));
+                }
+                branches(app, roots, &mut items);
+            }
+            out.push(json!({"type":"box","id":"calls","style":"flush","gap":3,"maxHeight":520,"children":items}));
+        } else {
+            out.push(crate::diagram::render(app, place));
+        }
+        if let Some((i, site)) = app.chooser {
+            let b = &app.graph.nodes[i];
+            let choices = if site { &b.sites } else { &b.alternatives };
+            let title = if site {
+                app.lang.text("Choose a call site", "选择调用位置")
+            } else {
+                app.lang
+                    .text("Choose a definition", "有多个同名定义，请选择文件")
+            };
+            let mut items = vec![row(vec![
+                hint(format!("{title} · {}", b.hit.place.name)),
+                icon("dismiss", app.lang.text("Close", "关闭"), "icons/close.svg"),
+            ])];
+            for (n, p) in choices.iter().enumerate().take(80) {
+                let label = app
+                    .index
+                    .root
+                    .as_ref()
+                    .and_then(|root| std::path::Path::new(&p.path).strip_prefix(root).ok())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&p.path);
+                items.push(json!({"type":"link","id":format!("choose-{}-{n}",app.epoch),"text":format!("{}:{}  ·  {label}",p.line,p.column)}));
+            }
+            if choices.len() > 80 {
+                items.push(hint(
+                    app.lang
+                        .text("Showing the first 80 matches", "显示前 80 处"),
+                ));
+            }
+            out.push(
+                json!({"type":"box","style":"flush","maxHeight":220,"gap":4,"children":items}),
+            );
+        }
+        if app.loading {
+            out.push(json!({"type":"progress","kind":"spinner","text":app.lang.text("Looking up calls…", "正在查询调用关系")}));
+        } else {
+            let [left, right] = &app.graph.source;
+            let origin = if let Some(dir) = app.focus {
+                app.graph.source[dir.slot()].clone()
+            } else if left == right {
+                left.to_owned()
+            } else {
+                localized!(
+                    app.lang,
+                    "Callers {left}  ·  Callees {right}",
+                    "上游 {left}  ·  下游 {right}"
+                )
+            };
+            // Keep a short, honest provenance on the graph. An unusual mix
+            // (e.g. one empty language-server direction) deserves a full line.
+            if !origin.is_empty()
+                && (app.show_help
+                    || left != right
+                    || !app.index.complete
+                    || origin
+                        != app
+                            .lang
+                            .text("Index match · By name", "索引推测 · 按函数名匹配"))
+            {
+                out.push(hint(origin));
+            }
+        }
+        if app.show_help {
+            if app.compat_040 {
+                out.push(hint(app.lang.text("Winc 0.4.0 opens files in the current process. If the connection fails, check the location and preview.", "Winc 0.4.0 兼容跳转 · 使用当前 Winc 进程打开工作区文件，连接失败时显示位置和预览。")));
+            }
+            if app.subscribed && app.local_mode() {
+                out.push(hint(app.lang.text("C/C++ uses local data. Check LSP runs once. Refresh graph returns to local results.", "C/C++ 默认只查本地。点「查语言服务」可单次核对，点「刷新图」回到本地。")));
+            }
+            out.push(hint(app.lang.text("Arrows point from caller to callee. Click a name to open its definition, a line for the call site or the eye for a preview. Use + and − to expand or collapse. Lock keeps the graph in place.", "箭头由发起调用的函数指向目标。点函数名看定义，点下方行号看调用位置，点眼睛预览。加减号只展开或收起。锁定后跳转会保留原图。")));
+            out.push(icon(
+                "follow",
+                if app.follow_call {
+                    app.lang
+                        .text("Follow enclosing function", "改为跟随所在函数")
+                } else {
+                    app.lang.text("Follow called function", "改为跟随调用名称")
+                },
+                "icons/follow.svg",
+            ));
+            if app.graph.inferred.contains(&true) {
+                out.push(hint(
+                    app.lang.text("Local results prefer unsaved text. Select a file for ambiguous definitions. Unresolved names lead to call sites. Build flags, function pointers and macros can affect results.", "离线分析优先使用未保存内容。多处定义可选文件，缺少定义时跳到调用点。条件编译、函数指针和复杂宏可能影响结果。"),
+                ));
+            }
+        }
+        if app.graph.clipped {
+            out.push(hint(app.lang.text(
+                "More results available. Open a function to explore it.",
+                "结果已截断。打开目标函数可继续探索。",
+            )));
+        }
+    } else if app.inspector.is_none() && !app.show_branches {
+        let msg = match app.active {
+            Some((id, _, _)) if app.docs.contains_key(&id) => {
+                app.lang.text("Choose a function body or a macro name in the editor.", "请在编辑器中选中函数体内的位置或宏名。")
+            }
+            _ => {
+                app.lang.text("Open a workspace folder and a local Rust, C or C++ file up to 2 MiB.", "请在 Winc 中打开工程文件夹，再打开 Rust、C 或 C++ 文件。支持 2 MiB 以内的本地源码。")
+            }
+        };
+        out.push(section(vec![
+            json!({"type":"heading","text":app.lang.text("Select a function or macro", "从一个函数开始")}),
+            hint(msg),
+        ]));
+    }
+    if !needs_setup {
+        out.push(json!({"type":"separator"}));
+        utilities(app, &mut out);
+    }
+    if app.show_help && !needs_setup {
+        out.push(hint(app.index.status()));
+    }
+    if app.show_help
+        && let Some(path) = &app.index.root
+    {
+        out.push(hint(app.lang.text("Use Ctrl+Alt+D in C/C++ to switch between declaration and definition. Rebuild the index after source changes.", "在 C/C++ 中按 Ctrl+Alt+D 切换函数声明与定义。源码变动后按需重建索引。")));
+        out.push(hint(localized!(
+            app.lang,
+            "Workspace {}",
+            "索引根目录 {}",
+            path.display()
+        )));
+        out.push(hint(
+            app.lang.text("Only the main workspace is indexed. Unreadable files, non-UTF-8 files and files over 2 MiB are skipped.", "仅扫描主工作区。超过 2 MiB、非 UTF-8 或无法读取的文件会跳过。"),
+        ));
+    }
+    if let Some(view) = &app.preview {
+        let p = &view.hit.place;
+        out.push(section(vec![
+            row(vec![
+                action("open", app.lang.text("Open source", "打开源码"), "winc:open", app.lang.text("Jump to this source location.", "跳转到预览的源码位置。")),
+                icon("close", app.lang.text("Hide preview", "收起预览"), "icons/close.svg"),
+            ]),
+            json!({"type":"text","mono":true,"text":format!("{}  ·  {}:{}:{}",p.name,p.path,p.line,p.column)}),
+            hint(&view.info),
+            json!({"type":"code","text":view.snippet,"language":view.lang}),
+        ]));
+    }
+    if app.show_trail {
+        out.push(row(vec![
+            hint(localized!(
+                app.lang,
+                "History  {}",
+                "阅读路径  {}",
+                app.trail.items.len()
+            )),
+            icon(
+                "reset",
+                app.lang.text("Clear history", "清空历史"),
+                "winc:delete",
+            ),
+        ]));
+    }
+    if app.show_marks && app.subscribed {
+        let mut marks = vec![row(vec![
+            icon(
+                "mark",
+                app.lang.text("Mark symbol", "标记光标处"),
+                "winc:add",
+            ),
+            icon(
+                "clear",
+                app.lang.text("Clear marks", "清空标记"),
+                "winc:clean",
+            ),
+        ])];
+        for (i, word) in app.marks.iter().enumerate() {
+            if !word.is_empty() {
+                marks.push(
+                    json!({"type":"button","id":format!("remove{i}"),"style":"chip","dismiss":true,
+                "text":format!("{}   {word}",i+1),"tooltip":app.lang.text("Remove this mark", "点击取消此标记")}),
+                );
+            }
+        }
+        marks.push(hint(app.lang.text(
+            "Ctrl+Alt+M  ·  Up to four highlights in theme colors",
+            "Ctrl+Alt+M  ·  最多 4 个同名高亮，颜色跟随主题",
+        )));
+        out.push(section(marks));
+    }
+    if app.show_trail && !app.trail.items.is_empty() {
+        out.push(json!({"type":"tree","id":"trail","items":trail(app,None,0),
+            "selected":app.trail.current.map(|i|i.to_string())}));
+    }
+    out
+}
+
+fn preprocessor(app: &App, out: &mut Vec<Value>) {
+    let lang = app.lang;
+    if let Some(view) = &app.inspector {
+        let mut items = vec![];
+        if view.sites.len() > 1 {
+            items.push(hint(lang.text(
+                "Multiple definitions · Select one to inspect it.",
+                "有多个宏定义，请选择对应文件查看。",
+            )));
+            for (i, p) in view
+                .sites
+                .iter()
+                .enumerate()
+                .skip(app.macro_page * 5)
+                .take(5)
+            {
+                let path = app
+                    .index
+                    .root
+                    .as_ref()
+                    .and_then(|r| std::path::Path::new(&p.path).strip_prefix(r).ok())
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(&p.path);
+                items.push(row(vec![
+                    tool(&format!("macroview-{}-{i}",app.inspector_epoch),lang.text("View","查看"), "winc:preview",path, !view.raw.is_empty()&&i==view.selected),
+                    json!({"type":"link","id":format!("macrodef-{}-{i}",app.inspector_epoch),"text":format!("{path}:{}",p.line)})
+                ]));
+            }
+            if view.sites.len() > 5 {
+                items.push(row(vec![
+                    icon(
+                        "macro-prev",
+                        lang.text("Previous", "上一页"),
+                        "icons/prev.svg",
+                    ),
+                    hint(format!(
+                        "{}/{}",
+                        app.macro_page + 1,
+                        view.sites.len().div_ceil(5)
+                    )),
+                    icon("macro-next", lang.text("Next", "下一页"), "icons/next.svg"),
+                ]));
+            }
+        } else {
+            let p = &view.sites[0];
+            items.push(json!({"type":"link","id":format!("macrodef-{}-0",app.inspector_epoch),"text":format!("{}  ·  {}:{}",p.name,p.file(),p.line)}));
+        }
+        if !view.raw.is_empty() {
+            items.push(json!({"type":"code","text":view.raw,"language":"c"}));
+            if let Some(result) = &view.expanded {
+                items.push(hint(lang.text("Expansion preview", "展开预览")));
+                if result.is_empty() {
+                    items.push(hint(lang.text("Empty replacement", "替换为空")));
+                } else {
+                    items.push(json!({"type":"code","text":result,"language":"c"}));
+                }
+            }
+        }
+        if view.partial {
+            items.push(hint(lang.text("Incomplete preview. Check ambiguous names, recursion, size limits or a stale index.","预览不完整，请检查重名、递归、长度限制或索引是否过期。")));
+        }
+        out.push(json!({"type":"box","id":"macro","style":"flush","gap":4,"maxHeight":240,"children":items}));
+    }
+    let Some((id, _, _)) = app.inspected_at else {
+        return;
+    };
+    let Some(d) = app.docs.get(&id).filter(|d| d.lang != "rust") else {
+        return;
+    };
+    if app.tint && app.painted.is_none() {
+        out.push(hint(lang.text(
+            "Select Refresh graph to apply colors to the current document version.",
+            "点击刷新图以更新当前版本的灰显。",
+        )));
+    }
+    if !app.show_branches {
+        return;
+    }
+    let Some(b) = &app.branches else {
+        return;
+    };
+    if !app.defines.is_empty() {
+        out.push(hint(&app.defines));
+    }
+    if b.guards.is_empty() {
+        out.push(hint(lang.text(
+            "No conditional directives in this file.",
+            "此文件无条件编译指令。",
+        )));
+        return;
+    }
+    if b.malformed {
+        out.push(hint(lang.text(
+            "Unbalanced directives · No lines dimmed",
+            "条件指令不匹配，已停用灰显",
+        )));
+    }
+    out.push(hint(lang.text(
+        "✓ Active   − Inactive   ? Unknown · Set -UNAME to mark a symbol undefined.",
+        "✓ 有效   − 无效   ? 未知 · 可用 -UNAME 明确未定义。",
+    )));
+    out.push(row(vec![
+        icon(
+            "branch-prev",
+            lang.text("Previous condition", "上一条条件"),
+            "icons/prev.svg",
+        ),
+        icon(
+            "branch-next",
+            lang.text("Next condition", "下一条条件"),
+            "icons/next.svg",
+        ),
+        icon(
+            "lines-prev",
+            lang.text("Previous 12 lines", "上翻 12 行"),
+            "icons/up.svg",
+        ),
+        icon(
+            "lines-next",
+            lang.text("Next 12 lines", "下翻 12 行"),
+            "icons/down.svg",
+        ),
+    ]));
+    let from = app.branch_line.saturating_sub(1);
+    let mut items = Vec::new();
+    for (i, state) in b.lines.iter().enumerate().skip(from).take(12) {
+        use crate::preproc::State;
+        let line = i + 1;
+        let tag = match state {
+            State::On => "✓",
+            State::Off => "−",
+            State::Unknown => "?",
+        };
+        let s = d.line(line);
+        let mut short = s.chars().take(140).collect::<String>();
+        if short.len() < s.len() {
+            short.push('…');
+        }
+        items.push(row(vec![json!({"type":"link","text":format!("L{line}"),"id":format!("branchline-{}-{line}",app.inspector_epoch)}),
+            json!({"type":"text","muted":*state==State::Off,"mono":true,"text":format!("{tag} {short}")})]));
+    }
+    out.push(json!({"type":"box","id":"branches-view","style":"flush","maxHeight":270,"gap":3,"children":items}));
+}

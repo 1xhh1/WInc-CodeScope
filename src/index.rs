@@ -1,0 +1,809 @@
+//! On-disk symbol table for one local Winc workspace. Only the worker reads
+//! files. Editor snapshots shadow entire files, including deleted functions.
+mod cache;
+use crate::source::*;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{self, Receiver},
+};
+use std::time::{Duration, Instant};
+
+pub const EXTENSIONS: &[&str] = &[
+    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp", "inl", "rs",
+];
+pub fn language(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Some("rust"),
+        "c" if ext != "C" => Some("c"),
+        "h" => Some("c"),
+        s if EXTENSIONS.contains(&s) => Some("cpp"),
+        _ => None,
+    }
+}
+fn ignored(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".metadata"
+            | ".cache"
+            | ".idea"
+            | ".vs"
+            | "node_modules"
+            | "target"
+            | "build"
+            | "cmakefiles"
+            | "__pycache__"
+    ) || name.starts_with("cmake-build-")
+        || name.starts_with("_backup_")
+}
+fn key(path: &str) -> String {
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+pub fn local_root(p: &Value) -> Option<PathBuf> {
+    if !p["remote"].is_null() {
+        return None;
+    }
+    let raw = p["path"].as_str().or_else(|| p.as_str())?;
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let path = PathBuf::from(raw);
+    (path.is_absolute()
+        && path.parent().is_some()
+        && !raw.starts_with(['\\', '/'])
+        && !path.components().any(|c| c == Component::ParentDir))
+    .then_some(path)
+}
+
+fn in_scope(root: &Path, file: &Path) -> bool {
+    if language(file).is_none() {
+        return false;
+    }
+    let (Some(root), Some(file)) = (root.to_str(), file.to_str()) else {
+        return false;
+    };
+    let (root, file) = (key(root), key(file));
+    let Some(relative) = Path::new(&file).strip_prefix(&root).ok() else {
+        return false;
+    };
+    relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(s) if !ignored(s)))
+}
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes directory junctions as well as symbolic links.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc> {
+    if linked(meta) || !meta.is_file() || meta.len() > MAX_TEXT as u64 {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(real_root) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(real)
+        .ok()?
+        .take(MAX_TEXT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = source_text(bytes, is_header(path.to_str()?))?;
+    let mut doc = Doc::new(path.to_str()?, language(path)?, text, 0);
+    doc.parse();
+    (!doc.dirty).then_some(doc)
+}
+
+// A build is a transaction. The UI owns the last usable catalog until a
+// completed replacement is accepted. Only the explicit build action calls walk.
+#[derive(Default)]
+struct Progress {
+    total: AtomicUsize,
+    parsed: AtomicUsize,
+}
+struct Scan {
+    rx: Receiver<Option<(Catalog, cache::Pending)>>,
+    cancelled: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+}
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+// Restrict scans to explicitly selected top-level directories. Never follow
+// junctions or let an absolute component replace the workspace root.
+pub fn parse_scope(input: &str) -> Option<Vec<String>> {
+    let mut folders = Vec::<String>::new();
+    for name in input
+        .split([';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if name.contains([
+            '/', '\\', ':', '\0', '\r', '\n', '*', '?', '"', '<', '>', '|',
+        ]) || name.ends_with('.')
+            || ignored(name.as_ref())
+            || name.len() > 255
+            || folders.len() >= 40
+        {
+            return None;
+        }
+        if !folders.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            folders.push(name.to_owned());
+        }
+    }
+    if folders.is_empty() && !input.trim().is_empty() {
+        return None;
+    }
+    Some(folders)
+}
+fn walk(root: &Path, scope: &[String], stop: &AtomicBool) -> Option<(Vec<PathBuf>, usize)> {
+    let mut dirs = vec![];
+    if scope.is_empty() {
+        dirs.push(root.to_owned());
+    }
+    for name in scope {
+        let path = root.join(name);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if linked(&meta) || !meta.is_dir() {
+            return None;
+        }
+        dirs.push(path);
+    }
+    let mut files = vec![];
+    let mut skipped = 0;
+    while let Some(dir) = dirs.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            if dir == root || dir.parent() == Some(root) && !scope.is_empty() {
+                return None;
+            }
+            skipped += 1;
+            continue;
+        };
+        for entry in entries {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(entry) = entry else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                skipped += 1;
+                continue;
+            };
+            if linked(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if !ignored(&entry.file_name()) {
+                    dirs.push(entry.path());
+                }
+            } else if meta.is_file() && language(&entry.path()).is_some() {
+                files.push(entry.path());
+            }
+        }
+    }
+    Some((files, skipped))
+}
+
+fn build(
+    root: &Path,
+    scope: Vec<String>,
+    stop: &AtomicBool,
+    progress: &Progress,
+) -> Option<(Catalog, cache::Pending)> {
+    let real = root.canonicalize().ok()?;
+    let (files, skipped) = walk(root, &scope, stop)?;
+    progress.total.store(files.len(), Ordering::Relaxed);
+    let mut catalog = Catalog {
+        scope,
+        skipped,
+        ..Default::default()
+    };
+    for path in files {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let parsed = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| parse_file(&path, &real, &m));
+        if let Some(doc) = parsed {
+            catalog.insert(&doc.path, doc.functions, doc.macros, doc.declarations);
+        } else {
+            catalog.skipped += 1;
+        }
+        progress.parsed.fetch_add(1, Ordering::Relaxed);
+    }
+    let pending = cache::prepare(root, &catalog, stop).ok()?;
+    Some((catalog, pending))
+}
+
+type Table = HashMap<String, Vec<Arc<Function>>>;
+#[derive(Default)]
+struct Catalog {
+    scope: Vec<String>,
+    files: Table,
+    definitions: Table,
+    callers: Table,
+    macros: HashMap<String, Vec<Place>>,
+    declarations: HashMap<String, Vec<Declaration>>,
+    legacy: bool,
+    missing_declarations: bool,
+    skipped: usize,
+    count: usize,
+}
+impl Catalog {
+    fn insert(
+        &mut self,
+        path: &str,
+        functions: Vec<Function>,
+        macros: Vec<Place>,
+        declarations: Vec<Declaration>,
+    ) {
+        for decl in declarations {
+            self.declarations
+                .entry(decl.place.name.clone())
+                .or_default()
+                .push(decl);
+        }
+        for p in macros {
+            self.macros.entry(p.name.clone()).or_default().push(p);
+        }
+        let path = key(path);
+        self.count += functions.len();
+        let mut entries = Vec::with_capacity(functions.len());
+        for f in functions {
+            let f = Arc::new(f);
+            self.definitions
+                .entry(f.place.name.clone())
+                .or_default()
+                .push(f.clone());
+            let mut seen = HashSet::new();
+            for c in &f.calls {
+                if seen.insert(&c.name) {
+                    self.callers
+                        .entry(c.name.clone())
+                        .or_default()
+                        .push(f.clone());
+                }
+            }
+            entries.push(f);
+        }
+        self.files.insert(path, entries);
+    }
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub lang: crate::locale::Lang,
+    pub root: Option<PathBuf>,
+    pub failed: bool,
+    pub denied: bool,
+    pub waiting: bool,
+    pub due: Option<Instant>,
+    table: Catalog,
+    scan: Option<Scan>,
+    pub complete: bool,
+    pub authorized: bool,
+    pub scope: Vec<String>,
+    notice: Option<&'static str>,
+}
+
+impl Index {
+    /// The 0.4.0 single-instance opener doesn't do the plugin API's scope
+    /// checks. Recheck the file at click time, including for LSP and history.
+    pub fn jump_path(&self, raw: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let file = Path::new(raw);
+        if !self.authorized
+            || self.waiting
+            || self.denied
+            || !file.is_absolute()
+            || raw.starts_with(['\\', '/'])
+            || raw.get(2..)?.contains([':', '\0', '\r', '\n'])
+            || !in_scope(root, file)
+        {
+            return None;
+        }
+        let real_root = root.canonicalize().ok()?;
+        let real_file = file.canonicalize().ok()?;
+        let meta = file.symlink_metadata().ok()?;
+        (real_file.starts_with(&real_root)
+            && in_scope(&real_root, &real_file)
+            && !linked(&meta)
+            && meta.is_file()
+            && meta.len() <= MAX_TEXT as u64)
+            .then(|| file.to_path_buf())
+    }
+
+    pub fn includes(&self, path: &str) -> bool {
+        self.root
+            .as_ref()
+            .is_none_or(|r| in_scope(r, Path::new(path)))
+    }
+    pub fn set_root(&mut self, root: Option<PathBuf>) {
+        *self = Self {
+            root,
+            ..Self::default()
+        };
+    }
+    pub fn busy(&self) -> bool {
+        self.scan.is_some()
+    }
+    /// Never enumerate the project, validate timestamps or rebuild on a cache miss.
+    pub fn restore(&mut self) {
+        let Some(root) = self.root.as_ref().filter(|_| self.authorized) else {
+            return;
+        };
+        match cache::load(root) {
+            Ok(Some(catalog)) => {
+                self.scope.clone_from(&catalog.scope);
+                self.table = catalog;
+                self.complete = true;
+                self.notice = Some(self.lang.text("Index loaded", "已读取本地索引"));
+            }
+            Ok(None) => (),
+            Err(_) => {
+                self.failed = true;
+                self.notice = Some(self.lang.text(
+                    "Cannot read the index. Rebuild it manually.",
+                    "索引无法读取，请手动重建",
+                ));
+            }
+        }
+    }
+    pub fn start(&mut self) {
+        let Some(root) = self
+            .root
+            .clone()
+            .filter(|_| self.authorized && !self.busy())
+        else {
+            return;
+        };
+        self.failed = false;
+        self.notice = None;
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        self.scan = Some(Scan {
+            rx,
+            cancelled: cancelled.clone(),
+            progress: progress.clone(),
+        });
+        self.due = Some(Instant::now() + Duration::from_millis(120));
+        let scope = self.scope.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(build(&root, scope, &cancelled, &progress));
+        });
+    }
+    pub fn stop(&mut self) {
+        if self.scan.take().is_some() {
+            self.due = None;
+            self.notice = Some(if self.complete {
+                self.lang
+                    .text("Stopped. Previous index kept", "已停止，保留原索引")
+            } else {
+                self.lang
+                    .text("Stopped. No index built", "已停止，未建立索引")
+            });
+        }
+    }
+    pub fn poll(&mut self) -> bool {
+        self.due = None;
+        let Some(scan) = &self.scan else { return false };
+        let result = match scan.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                self.due = Some(Instant::now() + Duration::from_millis(250));
+                return false;
+            }
+            Ok(result) => result,
+            Err(_) => None,
+        };
+        self.scan = None;
+        if let Some((catalog, pending)) = result
+            && pending.commit().is_ok()
+        {
+            self.table = catalog;
+            self.complete = true;
+            self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
+            return true;
+        }
+        self.failed = true;
+        self.notice = Some(if self.complete {
+            self.lang.text(
+                "Rebuild or save failed. Previous index kept",
+                "重建或保存失败，保留原索引",
+            )
+        } else {
+            self.lang.text(
+                "Index failed. Check folders and local write access.",
+                "索引失败，请检查选定目录和本地写入权限",
+            )
+        });
+        false
+    }
+    pub fn status(&self) -> String {
+        let lang = self.lang;
+        if self.waiting {
+            return lang
+                .text("Checking workspace access…", "正在确认工作区权限…")
+                .into();
+        }
+        if self.denied {
+            return lang
+                .text(
+                    "Access denied · Current file only",
+                    "工作区访问被拒绝 · 仅当前文件",
+                )
+                .into();
+        }
+        if self.root.is_none() {
+            return lang
+                .text("Open a local workspace folder", "请打开本地工程文件夹")
+                .into();
+        }
+        if !self.authorized {
+            return lang
+                .text(
+                    "Workspace changed · Load index on demand",
+                    "已切换工程，按需读取索引",
+                )
+                .into();
+        }
+        if let Some(scan) = &self.scan {
+            let total = scan.progress.total.load(Ordering::Relaxed);
+            let done = scan.progress.parsed.load(Ordering::Relaxed);
+            return if total == 0 {
+                lang.text("Listing files…", "正在列出工程文件…").into()
+            } else if total == done {
+                lang.text("Saving index…", "正在保存索引…").into()
+            } else {
+                localized!(
+                    lang,
+                    "Indexing · {done}/{total} files",
+                    "正在建立索引 · {done}/{total} 文件"
+                )
+            };
+        }
+        if !self.complete {
+            return self
+                .notice
+                .unwrap_or(lang.text("No workspace index", "尚未建立工程索引"))
+                .into();
+        }
+        let label = self
+            .notice
+            .unwrap_or(self.lang.text("Index ready", "工程索引完成"));
+        let skipped = self.table.skipped;
+        let extra = if skipped == 0 {
+            String::new()
+        } else {
+            localized!(lang, " · {skipped} skipped", " · 跳过 {skipped}")
+        };
+        let macros = self.table.macros.len();
+        let summary = if macros == 0 {
+            String::new()
+        } else if macros == 1 {
+            lang.text(" · 1 macro name", " · 1 个宏名").into()
+        } else {
+            localized!(lang, " · {macros} macro names", " · {macros} 个宏名")
+        };
+        localized!(
+            lang,
+            "{label} · {} files · {} functions{summary}{extra}",
+            "{label} · {} 文件 · {} 函数{summary}{extra}",
+            self.table.files.len(),
+            self.table.count
+        )
+    }
+    pub fn search<'a>(&'a self, docs: &'a Docs) -> Search<'a> {
+        Search {
+            table: &self.table,
+            docs,
+        }
+    }
+    pub fn scope_changed(&self) -> bool {
+        self.complete && self.scope != self.table.scope
+    }
+    pub fn old_index(&self) -> bool {
+        self.table.legacy
+    }
+    pub fn missing_declarations(&self) -> bool {
+        self.table.missing_declarations
+    }
+    pub fn file_counts(&self) -> (usize, usize) {
+        (self.table.files.len(), self.table.skipped)
+    }
+    pub fn partial(&self) -> bool {
+        self.table.skipped != 0
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Relation {
+    pub place: Place,
+    pub sites: Vec<Place>,
+    pub alternatives: Vec<Place>,
+    pub unresolved: bool,
+    pub is_macro: bool,
+}
+
+pub struct Search<'a> {
+    table: &'a Catalog,
+    docs: &'a Docs,
+}
+
+impl<'a> Search<'a> {
+    fn file(&self, path: &str) -> impl Iterator<Item = &'a Function> {
+        let doc = by_path(self.docs, path);
+        let disk = doc
+            .is_none()
+            .then(|| self.table.files.get(&key(path)))
+            .flatten();
+        doc.into_iter()
+            .flat_map(|d| &d.functions)
+            .chain(disk.into_iter().flatten().map(Arc::as_ref))
+    }
+    pub fn find(&self, p: &Place) -> Option<&'a Function> {
+        self.file(&p.path)
+            .filter(|f| f.place.name == p.name)
+            .min_by_key(|f| {
+                (
+                    f.place.line.abs_diff(p.line),
+                    f.place.column.abs_diff(p.column),
+                )
+            })
+    }
+    fn candidates(&self, p: &Place, incoming: bool) -> Vec<&'a Function> {
+        let rust = by_path(self.docs, &p.path).map_or_else(
+            || language(Path::new(&p.path)) == Some("rust"),
+            |d| d.lang == "rust",
+        );
+        let index = if incoming {
+            &self.table.callers
+        } else {
+            &self.table.definitions
+        };
+        let mut list: Vec<_> = self
+            .docs
+            .values()
+            .filter(|d| (d.lang == "rust") == rust)
+            .flat_map(|d| &d.functions)
+            .filter(|f| {
+                if incoming {
+                    f.calls.iter().any(|c| c.name == p.name)
+                } else {
+                    f.place.name == p.name
+                }
+            })
+            .chain(
+                index
+                    .get(&p.name)
+                    .into_iter()
+                    .flatten()
+                    .map(Arc::as_ref)
+                    .filter(|f| {
+                        by_path(self.docs, &f.place.path).is_none()
+                            && (language(Path::new(&f.place.path)) == Some("rust")) == rust
+                    }),
+            )
+            .collect();
+        list.sort_by(|a, b| (&a.place.path, a.place.line).cmp(&(&b.place.path, b.place.line)));
+        list
+    }
+    pub fn macro_defs(&self, name: &str, path: &str) -> Vec<Place> {
+        if language(Path::new(path)) == Some("rust") {
+            return vec![];
+        }
+        let visible = |p: &Place| same_path(path, &p.path) || is_header(&p.path);
+        let mut found: Vec<_> = self
+            .docs
+            .values()
+            .filter(|d| d.lang != "rust")
+            .flat_map(|d| &d.macros)
+            .filter(|p| p.name == name && visible(p))
+            .chain(
+                self.table
+                    .macros
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| visible(p) && by_path(self.docs, &p.path).is_none()),
+            )
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| {
+            (!same_path(path, &a.path), &a.path, a.line).cmp(&(
+                !same_path(path, &b.path),
+                &b.path,
+                b.line,
+            ))
+        });
+        found.dedup();
+        found
+    }
+    // Prototypes are separate from implementations so they never become
+    // additional graph nodes or cause spurious definition choices.
+    fn declarations(&self, at: &Place, local: bool) -> Vec<Place> {
+        let mut matches: Vec<_> = self
+            .docs
+            .values()
+            .flat_map(|d| &d.declarations)
+            .filter(|d| d.place.name == at.name)
+            .chain(
+                self.table
+                    .declarations
+                    .get(&at.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| by_path(self.docs, &d.place.path).is_none()),
+            )
+            .filter(|d| {
+                let same = same_path(&at.path, &d.place.path);
+                if local || d.file_local {
+                    same
+                } else {
+                    same || is_header(&d.place.path)
+                }
+            })
+            .map(|d| d.place.clone())
+            .collect();
+        matches.sort_by(|a, b| {
+            (!is_header(&a.path), &a.path, a.line, a.column).cmp(&(
+                !is_header(&b.path),
+                &b.path,
+                b.line,
+                b.column,
+            ))
+        });
+        matches.dedup();
+        matches
+    }
+
+    pub fn navigation(&self, at: &Place) -> (bool, Vec<Place>) {
+        let doc = by_path(self.docs, &at.path);
+        if let Some(f) = doc.and_then(|d| d.functions.iter().find(|f| f.place.same(at))) {
+            return (true, self.declarations(at, f.file_local));
+        }
+        let prototype = doc.and_then(|d| d.declarations.iter().find(|d| d.place.same(at)));
+        let mut targets = self.definitions(at);
+        if let Some(decl) = prototype {
+            if decl.file_local {
+                targets.retain(|p| same_path(&p.path, &at.path));
+            }
+        } else {
+            for p in self.macro_defs(&at.name, &at.path) {
+                if !targets.contains(&p) {
+                    targets.push(p);
+                }
+            }
+            if targets.is_empty() {
+                let declarations = self.declarations(at, false);
+                if !declarations.is_empty() {
+                    return (true, declarations);
+                }
+            }
+        }
+        (false, targets)
+    }
+
+    pub fn definitions(&self, call: &Place) -> Vec<Place> {
+        let functions = self.candidates(call, false);
+        let shadow = functions
+            .iter()
+            .any(|f| f.file_local && same_path(&f.place.path, &call.path));
+        functions
+            .into_iter()
+            .filter(|f| {
+                if shadow {
+                    f.file_local && same_path(&f.place.path, &call.path)
+                } else {
+                    !f.file_local
+                }
+            })
+            .map(|f| f.place.clone())
+            .collect()
+    }
+    // Test the next layer without resolving all grandchildren. Resolving
+    // every outgoing name just to draw a plus is expensive for large drivers.
+    pub fn has_calls(&self, center: &Place, incoming: bool) -> bool {
+        let Some(f) = self.find(center) else {
+            return false;
+        };
+        if !incoming {
+            return !f.calls.is_empty();
+        }
+        self.incoming(f).next().is_some()
+    }
+    fn incoming(&self, f: &'a Function) -> impl Iterator<Item = &'a Function> {
+        let center = &f.place;
+        let shadow: HashSet<_> = self
+            .candidates(center, false)
+            .into_iter()
+            .filter(|d| d.file_local)
+            .map(|d| key(&d.place.path))
+            .collect();
+        self.candidates(center, true)
+            .into_iter()
+            .filter(move |caller| {
+                same_path(&caller.place.path, &center.path)
+                    || (!f.file_local && !shadow.contains(&key(&caller.place.path)))
+            })
+    }
+    pub fn calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
+        let Some(f) = self.find(center) else {
+            return vec![];
+        };
+        if incoming {
+            self.incoming(f)
+                .take(81)
+                .map(|caller| Relation {
+                    place: caller.place.clone(),
+                    sites: caller
+                        .calls
+                        .iter()
+                        .filter(|c| c.name == center.name)
+                        .cloned()
+                        .collect(),
+                    ..Relation::default()
+                })
+                .collect()
+        } else {
+            let mut out: Vec<Relation> = Vec::new();
+            let mut seen = HashMap::<&str, usize>::new();
+            for c in &f.calls {
+                if let Some(&i) = seen.get(c.name.as_str()) {
+                    out[i].sites.push(c.clone());
+                } else if out.len() < 81 {
+                    let mut defs = self.definitions(c);
+                    let mut is_macro = false;
+                    if defs.is_empty() && language(Path::new(&f.place.path)) != Some("rust") {
+                        defs = self.macro_defs(&c.name, &c.path);
+                        is_macro = !defs.is_empty();
+                    }
+                    seen.insert(&c.name, out.len());
+                    out.push(Relation {
+                        place: if defs.len() == 1 {
+                            defs[0].clone()
+                        } else {
+                            c.clone()
+                        },
+                        sites: vec![c.clone()],
+                        unresolved: defs.len() != 1,
+                        is_macro,
+                        alternatives: if defs.len() > 1 { defs } else { vec![] },
+                    });
+                }
+            }
+            out
+        }
+    }
+}

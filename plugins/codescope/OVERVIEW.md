@@ -1,0 +1,45 @@
+# CodeScope 0.3.6
+
+Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
+
+Hover over an icon for its name and action. To restrict the index, click the folder icon (**Folders**) and enter top-level folders separated by semicolons. Include both headers and implementations. Leave it blank for the entire workspace. Click the database with a plus sign (**Build index**). Once the file count appears below the graph, hover over the database for details. Indexes from 0.3.4 and 0.3.5 can be reused. Click **Rebuild index** if the panel reports missing declarations or macros.
+
+## Find a function
+
+The top row shows **Callers**, **Both**, **Callees**, **List** or **Graph**, **Refresh graph**, **Follow cursor** and **Lock** in that order. A back arrow appears when you can return to a previous function. Selected icons have a highlighted background. Refresh reads the cursor once. Enable following for continuous updates. Click the pin to unlock a fixed graph.
+
+After indexing, the database, folder, conditional code, history and help actions move below the graph. Hover over shortened names to see the full symbol and location.
+
+## Switch between declarations and definitions
+
+Place the caret on a C/C++ function name and press **Ctrl+Alt+D**. A call goes to the definition when available, falling back to a declaration. At the definition, press the shortcut to open the declaration. Press it again on the declaration to return to the definition. Use the path and line number to choose among matches. A function without a separate declaration displays a notice.
+
+## Inspect a C or C++ macro
+
+1. Place the caret on a macro at its use site. Open CodeScope or select **Refresh graph**. Turn on **Follow cursor** to update the panel as you move.
+2. The link above the original `#define` opens its definition. If there are several, use **View** to inspect each candidate or click its path to jump.
+3. **Expansion preview** shows the replacement with arguments substituted. For example, with `#define LIMIT 95U` and `#define HOT(x) ((x) > LIMIT)`, selecting `HOT(temp + 1)` shows `((temp + 1) > 95U)`. Nested macros, line continuations, common uses of `#`, `##` and variadic arguments are supported. Limits on recursion, files and output keep previews responsive.
+
+**Ctrl+Alt+D** and the **CodeScope · Switch Declaration / Definition or Go to Macro** context command work in C/C++ even when the panel is closed. Place the caret on the name or select the entire name. Filter duplicate definitions by file or folder. Winc's native navigation shortcuts remain unchanged.
+
+## Check conditional code
+
+Select **Defines**, enter e.g. `DEBUG=1; BOARD=2; -USIMULATOR`, and open **#if branches**. These settings only affect branch analysis for the current workspace session. `-U` means explicitly undefined. Unknown symbols stay unknown. Use the arrows to switch guards or page through lines. Click a line number to navigate.
+
+- **✓** marks active code, **−** marks inactive code and **?** marks uncertain code.
+- Both editions include this panel. The **editor-colors** edition adds **Dim code** and **Clear tint**. It uses the theme's comment style for inactive lines. After editing, select **Refresh graph** to reapply the overlay.
+- Only the editor-colors edition subscribes to C/C++ document events. Winc can start it on file open. Neither edition starts a workspace scan automatically. Install only one edition at a time.
+
+These are local previews. CodeScope does not run a compiler, follow the complete include chain, import build settings or filter the call graph by preprocessor conditions. Check complex expansions and target-specific arithmetic against your build.
+
+## Read the call graph
+
+Arrows run from callers through the current function to callees. Narrow panels stack the same groups vertically. Click a name to open its definition, a line to visit the call site, or the eye for a preview. Use **+** and **−** to expand and collapse. **Lock** keeps the graph centered while browsing. Switch to **List** or revisit a branch in **History**. Unresolved names lead to their use sites. Nodes marked `#define` represent macros.
+
+## Index and privacy
+
+**Refresh graph** reads the current buffer, including unsaved changes. **Rebuild index** updates cross-file data after source or branch changes. **Stop** cancels the scan and retains the previous index. Collapsing the panel may leave a scan or cursor tracking active. Use **Stop following** when finished.
+
+The single-worker index covers the local workspace, excluding links, common build directories and backup directories. Source files are limited to 2 MiB and UTF-8. A legacy header with ASCII code and non-ASCII comments can also be read. Ambiguity, overloads, indirect calls and build conditions may affect matches. CodeScope stores symbol names, paths, calls and positions under `%LOCALAPPDATA%\CodeScope\indexes`. It never caches source text or edits project files.
+
+Grant workspace access to enable cross-file queries and jumps. On Winc 0.4.0 CodeScope uses the running editor's local file-opening channel to avoid a new-tab crash. If unavailable, it reports the target location. CodeScope neither launches clangd nor changes Winc's language service settings.
