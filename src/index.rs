@@ -18,7 +18,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub const EXTENSIONS: &[&str] = &[
-    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp", "inl", "rs",
+    "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "ipp", "inl", "rs", "tpp", "ixx", "cppm",
+    "c++", "h++",
 ];
 pub fn language(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
@@ -209,7 +210,17 @@ impl Folders {
     }
 }
 
+fn stamp(m: &fs::Metadata) -> Option<(u64, u64)> {
+    let ns = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((m.len(), ns.try_into().ok()?))
+}
 struct Input {
+    stamp: Option<(u64, u64)>,
     path: PathBuf,
     size: u64,
 }
@@ -271,6 +282,7 @@ fn walk(
                 files.push(Input {
                     path: entry.path(),
                     size: meta.len(),
+                    stamp: stamp(&meta),
                 });
                 progress.discovered.store(files.len(), Ordering::Relaxed);
             }
@@ -306,26 +318,74 @@ fn release_scratch() {
 }
 fn build(
     root: &Path,
+    previous: Option<&Catalog>,
+    saves: &[PathBuf],
     scope: Vec<String>,
     stop: &AtomicBool,
     progress: &Progress,
 ) -> Option<(Catalog, cache::Pending)> {
     let real = root.canonicalize().ok()?;
-    let (mut files, skipped) = walk(root, &scope, stop, progress)?;
-    progress.total.store(files.len(), Ordering::Relaxed);
+    let (mut files, skipped) = if !saves.is_empty() {
+        let old = previous?;
+        let mut inputs: Vec<Input> = old
+            .files
+            .iter()
+            .map(|f| Input {
+                path: PathBuf::from(old.file_path(f)),
+                size: 0,
+                stamp: f.stamp,
+            })
+            .collect();
+        for path in saves {
+            inputs.retain(|f| !same_path(&f.path.to_string_lossy(), &path.to_string_lossy()));
+            inputs.push(Input {
+                path: path.clone(),
+                size: fs::metadata(path).ok()?.len(),
+                stamp: None,
+            });
+        }
+        (inputs, old.skipped)
+    } else {
+        walk(root, &scope, stop, progress)?
+    };
+    let count = files.len();
+    progress.total.store(count, Ordering::Relaxed);
     let mut catalog = Catalog::new(scope, skipped);
+    if let Some(old) = previous {
+        files.retain(|f| {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let reused = f
+                .stamp
+                .zip(f.path.to_str())
+                .and_then(|(s, p)| old.reuse(p, s, &mut catalog))
+                .is_some();
+            if reused {
+                progress.parsed.fetch_add(1, Ordering::Relaxed);
+            }
+            !reused
+        });
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
     // Large generated headers and initializers can produce very large syntax
     // trees. Let one worker tackle them while others handle the smaller jobs.
     // Start with the largest before the replacement catalog has grown.
     files.sort_unstable_by_key(|f| std::cmp::Reverse(f.size));
-    let count = files.len();
     const LARGE_FILE: u64 = 640 * 1024;
     let (large, small) = files.split_at(files.partition_point(|f| f.size >= LARGE_FILE));
     let parse = |input: &Input| {
         let path = &input.path;
         let meta = fs::symlink_metadata(path).ok()?;
         let doc = parse_file(path, &real, &meta)?;
+        let signature = stamp(&meta);
+        if signature != stamp(&fs::symlink_metadata(path).ok()?) {
+            return None;
+        }
         Some((
+            signature,
             doc.path,
             doc.functions,
             doc.macros,
@@ -367,8 +427,11 @@ fn build(
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some((path, functions, macros, declarations, extras)) = result {
+            if let Some((signature, path, functions, macros, declarations, extras)) = result {
                 catalog.insert(path, functions, macros, declarations, extras)?;
+                catalog.files.last_mut()?.stamp = signature;
+            } else if !saves.is_empty() {
+                return None;
             } else {
                 catalog.skipped += 1;
             }
@@ -394,6 +457,9 @@ pub struct Index {
     scan: Option<Scan>,
     pub complete: bool,
     pub authorized: bool,
+    pub on_save: bool,
+    saves: Vec<PathBuf>,
+    pub save_due: Option<Instant>,
     pub scope: Vec<String>,
     notice: Option<&'static str>,
 }
@@ -506,7 +572,47 @@ impl Index {
             }
         }
     }
+    pub fn saved(&mut self, path: &str) {
+        if !self.on_save
+            || !self.authorized
+            || !self.complete
+            || self.scope_changed()
+            || !self.includes(path)
+        {
+            return;
+        }
+        let Some(root) = self.root.as_ref() else {
+            return;
+        };
+        let p = Path::new(path);
+        if !self.scope.is_empty() && !self.scope.iter().any(|s| p.starts_with(root.join(s))) {
+            return;
+        }
+        if !self.saves.iter().any(|v| v == p) {
+            self.saves.push(p.to_owned());
+        }
+        self.save_due = Some(Instant::now() + Duration::from_millis(480));
+    }
+    pub fn flush_saves(&mut self) {
+        self.save_due = None;
+        if self.on_save && !self.scope_changed() && !self.saves.is_empty() {
+            if self.busy() {
+                self.save_due = Some(Instant::now() + Duration::from_millis(500));
+                return;
+            }
+            let paths = std::mem::take(&mut self.saves);
+            self.scan_files(true, paths);
+        } else {
+            self.saves.clear();
+        }
+    }
     pub fn start(&mut self) {
+        self.scan_files(false, vec![]);
+    }
+    pub fn incremental(&mut self) {
+        self.scan_files(true, vec![]);
+    }
+    fn scan_files(&mut self, reuse: bool, saves: Vec<PathBuf>) {
         let Some(root) = self
             .root
             .clone()
@@ -526,14 +632,17 @@ impl Index {
         });
         self.due = Some(Instant::now() + Duration::from_millis(120));
         let scope = self.scope.clone();
+        let old = reuse.then(|| self.table.clone());
         std::thread::spawn(move || {
-            let result = build(&root, scope, &cancelled, &progress);
+            let result = build(&root, old.as_deref(), &saves, scope, &cancelled, &progress);
             #[cfg(windows)]
             release_scratch();
             let _ = tx.send(result);
         });
     }
     pub fn stop(&mut self) {
+        self.saves.clear();
+        self.save_due = None;
         if self.scan.take().is_some() {
             self.due = None;
             self.notice = Some(if self.complete {
@@ -646,6 +755,12 @@ impl Index {
             String::new()
         } else {
             localized!(lang, " · {skipped} skipped", " · 跳过 {skipped}")
+        };
+        let reused = self.table.reused;
+        let extra = if reused > 0 {
+            localized!(lang, "{extra} · {reused} reused", "{extra} · 复用 {reused}")
+        } else {
+            extra
         };
         let macros = self.table.macro_count;
         let summary = if macros == 0 {

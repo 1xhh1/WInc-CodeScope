@@ -66,7 +66,8 @@ def exercise(exe, base, locale):
         old = node(h, "symbol-tree")["items"][0]["id"]
         assert query(h, "#max", header) == ["MAX_POWER"]
         assert query(h, "@motor", header) == ["Motor"]
-        assert query(h, "$motor", header) == ["g_motor"]
+        assert set(query(h, "$motor", header)) == {"g_motor", "Motor.v"}
+        assert query(h, "$g_motor", header) == ["g_motor"]
         assert node(h, "preview-type")
         h.click("preview-type")
         read = h.take("winc/readFile")
@@ -88,7 +89,8 @@ def exercise(exe, base, locale):
         start(h, state, "已读取本地索引" if zh else "Index loaded")
         h.click("symbols")
         h.take("winc/render", lambda _: node(h, "symbol-tree"))
-        assert query(h, "$motor", header) == ["g_motor"]
+        assert set(query(h, "$motor", header)) == {"g_motor", "Motor.v"}
+        assert query(h, "$g_motor", header) == ["g_motor"]
         assert node(h, "preview-type")
         h.click("outline")
         h.take("winc/render", lambda _: node(h, "symbol-outline-query"))
@@ -124,7 +126,7 @@ def exercise(exe, base, locale):
         h.take("winc/render", lambda _: node(h, "symbol-tree") and not node(h, "index-progress")
                and ("工作区文件" if zh else "Workspace file") in h.screen
                and ("类型、变量" if zh else "include types") not in h.screen)
-        assert query(h, "$motor", header) == ["g_motor"]
+        assert set(query(h, "$motor", header)) == {"g_motor", "Motor.v"}
     print("PASS: reader filters, regex, type, pinned graph, Enter, live outline, isolated cache and v3 migration", locale)
 
 

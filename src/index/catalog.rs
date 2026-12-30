@@ -57,6 +57,7 @@ impl Names {
 }
 
 pub(super) struct File {
+    pub stamp: Option<(u64, u64)>,
     path: Range<usize>,
     normalized: Range<usize>,
     pub functions: Range<usize>,
@@ -122,6 +123,7 @@ impl Lookup {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub scope: Vec<String>,
+    pub reused: usize,
     pub files: Vec<File>,
     pub functions: Vec<Entry>,
     pub calls: Vec<Site>,
@@ -238,6 +240,7 @@ impl Catalog {
             });
         }
         self.files.push(File {
+            stamp: None,
             path,
             normalized: lookup,
             functions: start_f..self.functions.len(),
@@ -262,6 +265,53 @@ impl Catalog {
         self.calls.shrink_to_fit();
         self.macros.shrink_to_fit();
         self.declarations.shrink_to_fit();
+    }
+    pub fn reuse(&self, path: &str, stamp: (u64, u64), out: &mut Self) -> Option<()> {
+        let f = &self.files[self.file_id(&key(path))?.0 as usize];
+        if f.stamp != Some(stamp) || self.file_path(f) != path {
+            return None;
+        }
+        let unpack = |s: Site| Place {
+            path: String::new(),
+            name: self.names.get(s.name).to_owned(),
+            line: s.line as usize,
+            column: s.column as usize,
+        };
+        let functions = self.functions[f.functions.clone()]
+            .iter()
+            .map(|e| Function {
+                place: unpack(e.at),
+                file_local: e.file_local,
+                start: e.start as usize,
+                end: e.end as usize,
+                calls: self.calls_of(e).iter().copied().map(unpack).collect(),
+            })
+            .collect();
+        let macros = self.macros[f.macros.clone()]
+            .iter()
+            .copied()
+            .map(unpack)
+            .collect();
+        let decls = self.declarations[f.declarations.clone()]
+            .iter()
+            .map(|d| Declaration {
+                place: unpack(d.at),
+                file_local: d.file_local,
+            })
+            .collect();
+        let extras = self.extras[f.extras.clone()]
+            .iter()
+            .map(|x| Extra {
+                place: unpack(x.at),
+                kind: x.kind,
+                file_local: x.file_local,
+                ty: self.type_of(x).map(str::to_owned),
+            })
+            .collect();
+        out.insert(path.to_owned(), functions, macros, decls, extras)?;
+        out.files.last_mut()?.stamp = Some(stamp);
+        out.reused += 1;
+        Some(())
     }
     pub fn type_of(&self, x: &ExtraSite) -> Option<&str> {
         x.ty.map(|id| self.names.get(id))

@@ -1659,6 +1659,7 @@ fn reader_outline_covers_types_constants_locals_and_length() {
         items,
         vec![
             ("START", Macro),
+            ("Mode.enabled", Variable),
             ("Mode", Type),
             ("State", Type),
             ("Off", Constant),

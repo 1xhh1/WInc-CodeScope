@@ -392,7 +392,7 @@ mod tests {
             ("cycle power(", 2),
             ("#pow", 1),
             ("@power", 1),
-            ("$power", 1),
+            ("$power", 2),
             ("?^cycle.*er$", 1),
             ("DRIVE.h", 1),
             ("missing", 0),

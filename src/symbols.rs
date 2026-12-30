@@ -96,7 +96,26 @@ pub fn collect(d: &mut Doc, node: Node, editor: bool, inside: bool, masked: Opti
         if name.is_missing() || !(1..=1024).contains(&name.byte_range().len()) {
             return;
         }
-        let place = d.place(name, editor);
+        let mut place = d.place(name, editor);
+        if node.kind() == "field_declaration" {
+            let Some(owner) = node.parent().and_then(|n| n.parent()) else {
+                return;
+            };
+            let Some(id) = owner
+                .child_by_field_name("name")
+                .or_else(|| owner.parent()?.child_by_field_name("declarator"))
+            else {
+                return;
+            };
+            let Some(ty) = d
+                .text
+                .get(id.byte_range())
+                .filter(|t| t.len() <= 160 && !t.contains(['\n', '\r']))
+            else {
+                return;
+            };
+            place.name = format!("{ty}.{}", place.name);
+        }
         let ty = if matches!(k, Kind::Variable | Kind::Constant) {
             type_name(d, node).map(str::to_owned)
         } else {
@@ -140,6 +159,7 @@ pub fn collect(d: &mut Doc, node: Node, editor: bool, inside: bool, masked: Opti
         }
         "type_definition"
         | "declaration"
+        | "field_declaration"
         | "parameter_declaration"
         | "optional_parameter_declaration"
             if !rust =>

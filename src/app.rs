@@ -231,6 +231,7 @@ impl App {
             .deadline
             .into_iter()
             .chain(self.index.due)
+            .chain(self.index.save_due)
             .chain(self.reader.due)
             .chain(self.semantic_deadline)
             .min();
@@ -259,6 +260,9 @@ impl App {
                 json!({"message":self.lang.text("Language server timed out. Showing local results.", "语言服务响应超时，继续显示本地结果")}),
             );
             self.render();
+        }
+        if self.index.save_due.is_some_and(|due| due <= now) {
+            self.index.flush_saves();
         }
         if self.index.due.is_some_and(|due| due <= now) {
             if self.index.poll() {
@@ -435,6 +439,11 @@ impl App {
                     })
                 }) {
                     self.snapshot_needed = false;
+                }
+            }
+            "winc/documentSaved" if p["remote"].is_null() => {
+                if let Some(path) = p["path"].as_str() {
+                    self.index.saved(path);
                 }
             }
             "winc/documentChanged" => {
@@ -1715,6 +1724,14 @@ impl App {
                 if self.folders.is_none() {
                     self.send("winc/notify", json!({"message":self.lang.text("Cannot list workspace folders. Check access and try again.", "无法列出工作区目录，请检查权限后重试。")}));
                 }
+                self.render();
+            }
+            "sync-index" if self.index.authorized && !self.index.busy() => {
+                self.index.incremental();
+                self.render();
+            }
+            "auto-index" if self.index.authorized && self.index.complete => {
+                self.index.on_save ^= true;
                 self.render();
             }
             "reindex" if self.index.authorized && !self.index.busy() => {

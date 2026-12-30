@@ -643,6 +643,27 @@ fn index_tools(app: &App, items: &mut Vec<Value>) {
             &tip,
             !i.complete || i.scope_changed() || i.failed,
         ));
+        if i.complete {
+            items.push(action(
+                "sync-index",
+                l.text("Update changed files", "增量更新"),
+                "icons/sync.svg",
+                l.text(
+                    "Check dates and sizes and detect new or deleted files.",
+                    "核对日期和大小，发现新增或删除的文件。",
+                ),
+            ));
+            items.push(tool(
+                "auto-index",
+                l.text("Index on save", "保存后更新索引"),
+                "icons/apply.svg",
+                l.text(
+                    "Only saved files while CodeScope runs.",
+                    "插件运行期间仅解析刚保存的文件。",
+                ),
+                i.on_save,
+            ));
+        }
         let scope = if i.scope.is_empty() {
             i.root
                 .as_ref()

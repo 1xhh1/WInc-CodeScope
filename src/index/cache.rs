@@ -17,6 +17,8 @@ struct Symbol(Site, bool, usize, usize, Vec<Site>);
 #[derive(Deserialize)]
 struct Snapshot<'a> {
     format: u32,
+    #[serde(default)]
+    stamps: BTreeMap<String, (u64, u64)>,
     root: String,
     scope: Vec<String>,
     skipped: usize,
@@ -188,6 +190,9 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         table
             .insert(path.to_owned(), functions, macros, declarations, extras)
             .ok_or_else(invalid)?;
+        if saved.format == FORMAT {
+            table.files.last_mut().unwrap().stamp = saved.stamps.remove(&relative);
+        }
     }
     if !saved.macros.is_empty() || !saved.declarations.is_empty() || !saved.symbols.is_empty() {
         return Err(invalid());
@@ -220,6 +225,7 @@ struct Output<'a> {
     root: String,
     scope: &'a [String],
     skipped: usize,
+    stamps: BTreeMap<&'a str, (u64, u64)>,
     files: Files<'a>,
     macros: BTreeMap<&'a str, Sites<'a>>,
     declarations: BTreeMap<&'a str, Prototypes<'a>>,
@@ -299,6 +305,7 @@ impl<W: Write> Write for Limited<'_, W> {
 
 pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Result<Pending> {
     let root_key = key(&root.to_string_lossy());
+    let mut stamps = BTreeMap::new();
     let mut names = Vec::with_capacity(table.files.len());
     let mut macros = BTreeMap::new();
     let mut declarations = BTreeMap::new();
@@ -313,6 +320,9 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
             .and_then(Path::to_str)
             .ok_or_else(invalid)?;
         names.push(name);
+        if let Some(s) = file.stamp {
+            stamps.insert(name, s);
+        }
         if !file.extras.is_empty() {
             symbols.insert(name, Extras(table, &table.extras[file.extras.clone()]));
         }
@@ -331,6 +341,7 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
         root: root_key,
         scope: &table.scope,
         skipped: table.skipped,
+        stamps,
         files: Files(table, names),
         macros,
         declarations,
