@@ -546,6 +546,11 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     if app.panel == Panel::Graph {
         tools.push(automatic(app));
     }
+    tools.push(icon(
+        "references",
+        lang.text("Find references at cursor", "查找光标符号的引用"),
+        "icons/line.svg",
+    ));
     let f = &app.options;
     tools.push(tool(
         "graph-options",
@@ -1146,6 +1151,9 @@ pub fn render(app: &App) -> Vec<Value> {
     if let Some(folders) = &app.folders {
         return folder_picker(app, folders);
     }
+    if !app.research.title.is_empty() {
+        return report(app);
+    }
     if let Some(file) = app.reader.mode {
         return symbol_browser(app, file == View::Outline);
     }
@@ -1663,4 +1671,57 @@ fn preprocessor(app: &App, out: &mut Vec<Value>) {
             json!({"type":"text","muted":*state==State::Off,"mono":true,"text":format!("{tag} {short}")})]));
     }
     out.push(json!({"type":"box","id":"branches-view","style":"flush","maxHeight":270,"gap":3,"children":items}));
+}
+
+fn report(app: &App) -> Vec<Value> {
+    use crate::index::references::Access::*;
+    let r = &app.research;
+    let l = app.lang;
+    let mut buttons = vec![icon(
+        "report-close",
+        l.text("Close", "关闭"),
+        "icons/close.svg",
+    )];
+    let count = r.result.rows.len();
+    if r.page > 0 {
+        buttons.push(icon(
+            "report-prev",
+            l.text("Previous", "上一页"),
+            "icons/prev.svg",
+        ));
+    }
+    if (r.page + 1) * 32 < count {
+        buttons.push(icon(
+            "report-next",
+            l.text("Next", "下一页"),
+            "icons/next.svg",
+        ));
+    }
+    let title = fit(&r.title, app.width.saturating_sub(110).max(120) / 8);
+    buttons.push(json!({"type":"text","spans":[{"text":title,"bold":true}]}));
+    let mut out = vec![strip(buttons)];
+    if r.due.is_some() {
+        out.push(hint(l.text("Looking up references…", "正在查找引用…")));
+        return out;
+    }
+    let files = r.result.examined;
+    out.push(hint(localized!(
+        l,
+        "{count} locations · {files} files checked",
+        "{count} 处位置 · 已检查 {files} 个文件"
+    )));
+    if r.result.partial {
+        out.push(hint(l.text(
+            "Partial results · check scope, index or result limit",
+            "结果不完整，请检查范围、索引或数量上限",
+        )));
+    }
+    let items:Vec<_>=r.result.rows.iter().enumerate().skip(r.page*32).take(32).map(|(i,(p,k))|{
+        let label=match k{Definition=>l.text("Definition","定义"),Read=>l.text("Read","读"),Write=>l.text("Write","写"),Both=>l.text("Read + write","读写"),Candidate=>l.text("Candidate","待确认")};
+        json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
+    }).collect();
+    if !items.is_empty() {
+        out.push(json!({"type":"tree","id":"report-tree","items":items}));
+    }
+    out
 }

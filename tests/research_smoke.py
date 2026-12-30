@@ -1,0 +1,30 @@
+"""Exercise reference results with the real process and a temporary workspace."""
+from pathlib import Path
+import sys
+import tempfile
+from index_smoke import put,snapshot,at
+from manual_smoke import session,panel
+from reader_smoke import node
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    root = base/"src"
+    main = put(root,"main.c","int rpm;\nvoid Run(){rpm++; Sample();}\n")
+    remote = put(root,"port.c","void Sample(){rpm=3; Done();}\nvoid Done(){}")
+    put(root,"shadow.c","static int rpm; void Other(){rpm=7;}")
+    state = snapshot(1,main,"Run")
+    with session(Path(sys.argv[1]).resolve(),base,root) as h:
+        panel(h,state,"建立工程索引")
+        h.rebuild()
+        h.see({"Run","Sample"})
+        h.click("references")
+        req=h.take("winc/getEditor")
+        h.send(id=req["id"],result=snapshot(1,main,"rpm"))
+        h.take("winc/render", lambda _: node(h,"report-tree"))
+        rows=node(h,"report-tree")["items"]
+        assert len(rows)==3 and [i["text"].split()[0] for i in rows]==["定义","读写","写"],rows
+        h.send("winc/click",dict(page="explore",id="report-tree",item=rows[-1]["id"]))
+        h.jump(at(remote,1,15))
+        h.click("report-close")
+        h.take("winc/render",lambda _:h.graph)
+        print("PASS scope, cross-file read/write and reference navigation")

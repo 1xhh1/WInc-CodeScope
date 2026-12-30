@@ -1763,10 +1763,9 @@ fn reader_automatic_context_prefers_lexical_scope_and_respects_pin() {
     assert_eq!(a.preview.as_ref().unwrap().hit.place.line, 1);
     a.active = Some((1, 8, 26));
     a.refresh();
-    assert!(
-        a.preview.is_none(),
-        "member must not resolve to global variable"
-    );
+    let member = &a.preview.as_ref().unwrap().hit.place;
+    assert_eq!(member.name, "State.state");
+    assert_eq!(member.line, 1, "member must not resolve to global variable");
     click(&mut a, "auto-preview");
     assert!(!a.live);
 }

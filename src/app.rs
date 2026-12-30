@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 mod navigation;
 mod reader;
+mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
+pub use research::Research;
 
 enum Fallback {
     Empty,
@@ -31,6 +33,7 @@ enum Waiting {
     Defines,
     Editor,
     Mark,
+    References,
     Definition { start: Instant, full: bool },
     Pick(Vec<Place>),
     Servers(Query),
@@ -88,6 +91,7 @@ pub struct App {
     semantic_deadline: Option<Instant>,
     semantic_results: [Option<Value>; 2],
     pub trail: Trail,
+    pub research: Research,
     pub options: GraphOptions,
     pub graph: Graph,
     pub preview: Option<Preview>,
@@ -186,6 +190,7 @@ impl App {
     }
     fn workspace(&mut self, p: &Value) {
         self.panel = Panel::Split;
+        self.research = Research::default();
         self.reader.reset();
         self.observed_at = None;
         self.folders = None;
@@ -233,6 +238,7 @@ impl App {
             .chain(self.index.due)
             .chain(self.index.save_due)
             .chain(self.reader.due)
+            .chain(self.research.due)
             .chain(self.semantic_deadline)
             .min();
         #[cfg(windows)]
@@ -273,6 +279,9 @@ impl App {
         }
         if self.deadline.is_some_and(|at| at <= now) {
             self.refresh();
+        }
+        if self.research.due.is_some_and(|t| t <= now) {
+            self.poll_research();
         }
         if self.reader.due.is_some_and(|at| at <= now) {
             self.reader_tick();
@@ -500,6 +509,7 @@ impl App {
             }
             "winc/pageClosed" if self.opened => {
                 self.opened = false;
+                self.research = Research::default();
                 self.reader.reset();
                 self.folders = None;
                 self.clear_tint();
@@ -517,8 +527,9 @@ impl App {
                 self.active = None;
                 self.selection_revision = None;
                 self.snapshot_needed = false;
-                self.pending
-                    .retain(|_, w| !matches!(w, Waiting::Editor | Waiting::Defines));
+                self.pending.retain(|_, w| {
+                    !matches!(w, Waiting::Editor | Waiting::Defines | Waiting::References)
+                });
                 self.stop_semantic();
                 self.cancel(false);
             }
@@ -996,6 +1007,20 @@ impl App {
                     } else {
                         self.send("winc/notify",json!({"message":self.lang.text("Use NAME, NAME=number or -UNAME. Separate entries with spaces or semicolons.","请输入 NAME、NAME=数值 或 -UNAME，用空格或分号分隔。")}));
                     }
+                }
+                return;
+            }
+            Waiting::References => {
+                if let Some(id) = r["document"].as_u64()
+                    && let Some((l, c)) = coords(&r["selections"][0]["start"])
+                    && let Some(mut doc) = Doc::from(r)
+                    && self.index.includes(&doc.path)
+                {
+                    doc.parse();
+                    self.docs.insert(id, doc);
+                    self.start_references((id, l, c));
+                } else {
+                    self.no_symbol();
                 }
                 return;
             }
@@ -1577,7 +1602,7 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.navigation_click(id) || self.reader_click(id, p) {
+        if self.research_click(id, p) || self.navigation_click(id) || self.reader_click(id, p) {
             return;
         }
         if self.macro_click(id) {

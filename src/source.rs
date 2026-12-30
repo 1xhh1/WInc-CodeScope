@@ -55,9 +55,10 @@ pub struct Doc {
     pub locals: Vec<crate::symbols::Local>,
     fields: Vec<usize>,
     guards: Vec<(usize, i32)>,
-    lines: Vec<usize>,
+    pub(crate) lines: Vec<usize>,
     // UTF-8 byte ranges into the current snapshot.
-    names: Vec<(usize, usize)>,
+    pub(crate) writes: BTreeMap<usize, crate::index::references::Access>,
+    pub(crate) names: Vec<(usize, usize)>,
     pub dirty: bool,
 }
 pub const MAX_TEXT: usize = 2 * 1024 * 1024;
@@ -203,6 +204,7 @@ impl Doc {
             fields: vec![],
             guards: vec![],
             names: vec![],
+            writes: BTreeMap::new(),
             dirty: true,
         }
     }
@@ -250,6 +252,7 @@ impl Doc {
         self.revision = p["revision"].as_u64()?;
         self.dirty = true;
         self.names.clear();
+        self.writes.clear();
         self.functions.clear();
         self.macros.clear();
         self.declarations.clear();
@@ -430,6 +433,9 @@ impl Doc {
                             self.fields.push(node.start_byte());
                         }
                         self.names.push((node.start_byte(), node.end_byte()));
+                        if let Some(access) = write_access(node, &self.text) {
+                            self.writes.insert(node.start_byte(), access);
+                        }
                     }
                     _ => (),
                 }
@@ -621,4 +627,29 @@ pub fn syntax_calls(docs: &Docs, center: &Place, incoming: bool) -> Vec<Place> {
         .into_iter()
         .map(|r| r.place)
         .collect()
+}
+
+fn write_access(mut n: Node, text: &str) -> Option<crate::index::references::Access> {
+    use crate::index::references::Access;
+    for _ in 0..10 {
+        let parent = n.parent()?;
+        match parent.kind() {
+            "parenthesized_expression" => n = parent,
+            "field_expression" if parent.child_by_field_name("field") == Some(n) => n = parent,
+            "assignment_expression" | "compound_assignment_expr"
+                if parent.child_by_field_name("left") == Some(n) =>
+            {
+                let rhs = parent.child_by_field_name("right")?;
+                return Some(if text.get(n.end_byte()..rhs.start_byte())?.trim() == "=" {
+                    Access::Write
+                } else {
+                    Access::Both
+                });
+            }
+            "update_expression" => return Some(Access::Both),
+            "pointer_expression" | "reference_expression" => return Some(Access::Candidate),
+            _ => return None,
+        }
+    }
+    None
 }

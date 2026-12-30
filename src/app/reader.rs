@@ -420,6 +420,14 @@ impl App {
             return;
         }
         let mut candidates = Vec::new();
+        if let Some(member) = doc.member_key(name, start) {
+            candidates.extend(
+                search
+                    .extra_named(&doc.path, &member, false)
+                    .into_iter()
+                    .map(|x| (x.place, x.ty)),
+            );
+        }
         if !doc.is_field(start) {
             for types in [false, true] {
                 candidates.extend(

@@ -1,0 +1,286 @@
+//! Explicit, cancellable reference queries over the current index.
+//! Never cache source lines or keep parsed trees after scanning a file.
+use super::*;
+use crate::symbols::Extra;
+use std::sync::mpsc::TryRecvError;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    Read,
+    Write,
+    Both,
+    Definition,
+    Candidate,
+}
+pub type Row = (Place, Access);
+#[derive(Default)]
+pub struct Report {
+    pub rows: Vec<Row>,
+    pub partial: bool,
+    pub examined: usize,
+}
+pub struct Job {
+    stop: Arc<AtomicBool>,
+    pub rx: Receiver<Report>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+impl Job {
+    pub fn poll(&self) -> Option<Report> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(_) => Some(Report {
+                partial: true,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+impl Doc {
+    fn binding(&self, name: &str, offset: usize) -> Option<&Extra> {
+        self.locals
+            .iter()
+            .filter(|l| l.scope.contains(&offset) && l.symbol.place.name == name)
+            .max_by_key(|l| l.scope.start)
+            .map(|l| &l.symbol)
+    }
+    fn private_name(&self, name: &str) -> bool {
+        self.functions
+            .iter()
+            .any(|f| f.file_local && f.place.name == name)
+            || self
+                .symbols
+                .iter()
+                .any(|x| x.file_local && x.place.name == name)
+            || self
+                .declarations
+                .iter()
+                .any(|x| x.file_local && x.place.name == name)
+    }
+    pub fn member_key(&self, name: &str, offset: usize) -> Option<String> {
+        if !self.is_field(offset) {
+            return None;
+        }
+        if let Some(field) = self.symbols.iter().find(|x| {
+            x.place.name.ends_with(&format!(".{name}"))
+                && self.offset(x.place.line, x.place.column) == Some(offset)
+        }) {
+            return Some(field.place.name.clone());
+        }
+        let left = self.text[..offset].trim_end();
+        let object = left
+            .strip_suffix('.')
+            .or_else(|| left.strip_suffix("->"))?
+            .trim_end()
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()?;
+        let ty = self
+            .binding(object, offset)
+            .or_else(|| self.symbols.iter().find(|s| s.place.name == object))?
+            .ty
+            .as_ref()?;
+        Some(format!("{ty}.{name}"))
+    }
+}
+struct Target {
+    path: String,
+    name: String,
+    local: Option<Place>,
+    private: bool,
+    field: bool,
+    owner: Option<String>,
+    ambiguous: bool,
+}
+impl Target {
+    fn at(d: &Doc, line: usize, col: usize) -> Option<Self> {
+        let (word, offset) = d.word_offset(line, col)?;
+        let field = d.is_field(offset);
+        let local = (!field)
+            .then(|| d.binding(word, offset))
+            .flatten()
+            .map(|s| s.place.clone());
+        Some(Self {
+            path: d.path.clone(),
+            name: word.into(),
+            local,
+            private: !field && d.private_name(word),
+            field,
+            owner: d.member_key(word, offset),
+            ambiguous: false,
+        })
+    }
+    fn accepts(&self, path: &str) -> bool {
+        same_path(&self.path, path)
+            || (self.local.is_none()
+                && !self.private
+                && (language(Path::new(&self.path)) == Some("rust"))
+                    == (language(Path::new(path)) == Some("rust")))
+    }
+    fn collect(&self, d: &Doc, report: &mut Report) {
+        if !self.accepts(&d.path)
+            || (!same_path(&self.path, &d.path) && !self.field && d.private_name(&self.name))
+        {
+            return;
+        }
+        let defs: HashSet<_> = d
+            .symbols
+            .iter()
+            .map(|x| &x.place)
+            .chain(d.macros.iter())
+            .chain(d.functions.iter().map(|x| &x.place))
+            .chain(d.declarations.iter().map(|x| &x.place))
+            .map(|p| (p.line, p.column))
+            .collect();
+        for &(a, b) in &d.names {
+            if d.text[a..b] != self.name || self.field != d.is_field(a) {
+                continue;
+            }
+            let mut uncertain = self.ambiguous;
+            let local = if self.field {
+                let key = d.member_key(&self.name, a);
+                if key.is_some() && self.owner.is_some() && key != self.owner {
+                    continue;
+                }
+                uncertain |= key.is_none() || self.owner.is_none();
+                None
+            } else {
+                d.binding(&self.name, a)
+            };
+            if self.local.as_ref() != local.map(|x| &x.place) {
+                continue;
+            }
+            let line = d.line_number(a);
+            let column = d.text[d.lines[line - 1]..a].chars().count() + 1;
+            let p = Place {
+                path: d.path.clone(),
+                name: self.name.clone(),
+                line,
+                column,
+            };
+            let kind = if uncertain || d.condition_depth(line) > 0 {
+                Access::Candidate
+            } else if local.is_some_and(|s| s.place.same(&p)) || defs.contains(&(line, column)) {
+                Access::Definition
+            } else {
+                d.writes.get(&a).copied().unwrap_or(Access::Read)
+            };
+            report.rows.push((p, kind));
+            if report.rows.len() >= 2048 {
+                report.partial = true;
+                return;
+            }
+        }
+    }
+}
+impl Index {
+    pub fn references(&self, docs: &Docs, at: (u64, usize, usize)) -> Option<(String, Job)> {
+        let doc = docs.get(&at.0)?;
+        let mut target = Target::at(doc, at.1, at.2)?;
+        if target.local.is_none() && !target.field {
+            let search = self.search(docs);
+            let p = Place {
+                name: target.name.clone(),
+                path: doc.path.clone(),
+                line: at.1,
+                column: at.2,
+            };
+            target.ambiguous = search.definitions(&p).len() > 1
+                || search.extra_named(&doc.path, &target.name, false).len() > 1;
+        }
+        let name = target.owner.clone().unwrap_or_else(|| target.name.clone());
+        let opened: Vec<_> = docs
+            .values()
+            .filter(|d| target.accepts(&d.path))
+            .map(|d| (d.path.clone(), d.lang.clone(), d.text.clone()))
+            .collect();
+        let table = self.table.clone();
+        let root = self
+            .root
+            .clone()
+            .filter(|_| self.authorized && self.complete);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let job = Job {
+            rx,
+            stop: stop.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut report = Report::default();
+            let mut shadow = HashSet::new();
+            for (path, lang, text) in opened {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                shadow.insert(key(&path));
+                let mut d = Doc::new(&path, &lang, text, 0);
+                d.parse();
+                target.collect(&d, &mut report);
+                report.examined += 1;
+                if report.partial {
+                    break;
+                }
+            }
+            if let Some(real) = root.and_then(|r| r.canonicalize().ok()) {
+                for file in &table.files {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if report.rows.len() >= 2048 {
+                        break;
+                    }
+                    let path = table.file_path(file);
+                    if shadow.contains(table.normalized_path(file)) || !target.accepts(path) {
+                        continue;
+                    }
+                    let p = Path::new(path);
+                    let Some(text) = read_source(p, &real) else {
+                        report.partial = true;
+                        continue;
+                    };
+                    report.examined += 1;
+                    if text.contains(&target.name) {
+                        let mut d = Doc::new(path, language(p).unwrap_or("c"), text, 0);
+                        d.parse();
+                        if d.dirty {
+                            report.partial = true;
+                        } else {
+                            target.collect(&d, &mut report);
+                        }
+                    }
+                }
+                report.partial |= table.skipped != 0;
+            } else if target.local.is_none() && !target.private {
+                report.partial = true;
+            }
+            let _ = tx.send(report);
+        });
+        Some((name, job))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn refs(text: &str, line: usize, col: usize) -> Vec<Access> {
+        let mut d = Doc::new("D:/x.c", "c", text.into(), 0);
+        d.parse();
+        let target = Target::at(&d, line, col).unwrap();
+        let mut r = Report::default();
+        target.collect(&d, &mut r);
+        r.rows.into_iter().map(|(_, k)| k).collect()
+    }
+    #[test]
+    fn lexical_writes_and_fields() {
+        use Access::*;
+        let s =
+            "int v;\nvoid x(int v){ v=2; { int v; v++; } v+=1; f(v); /* v */ }\nvoid z(){ v++; }";
+        assert_eq!(refs(s, 2, 12), [Definition, Write, Both, Read]);
+        assert_eq!(refs(s, 1, 5), [Definition, Both]);
+        let m = "typedef struct {int n;} A;\ntypedef struct {int n;} B;\nA a; B b;\nvoid f(){a.n=1;b.n=2;a.n++;}";
+        assert_eq!(refs(m, 4, 12), [Definition, Write, Both]);
+    }
+}

@@ -102,6 +102,8 @@ try {
     Assert-CodeScopeSuccess 'project search, live outline and context preview'
     python .\tests\incremental_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'incremental indexing'
+    python .\tests\research_smoke.py "$unpacked\codescope.exe"
+    Assert-CodeScopeSuccess 'references and paths'
     if ($Analyzer) {
         # The standalone Windows component depends on the toolchain's rustc_driver DLL.
         $previousPath = $env:Path

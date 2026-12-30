@@ -3,6 +3,7 @@
 pub(crate) mod browse;
 mod cache;
 mod catalog;
+pub mod references;
 use crate::source::*;
 use catalog::{Catalog, FunctionView};
 use serde_json::Value;
@@ -99,7 +100,11 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc> {
+fn read_source(path: &Path, real_root: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    read_text(path, real_root, &meta)
+}
+fn read_text(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<String> {
     if linked(meta) || !meta.is_file() || meta.len() > MAX_TEXT as u64 {
         return None;
     }
@@ -113,7 +118,10 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
         .take(MAX_TEXT as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    let text = source_text(bytes, is_header(path.to_str()?))?;
+    source_text(bytes, is_header(path.to_str()?))
+}
+fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc> {
+    let text = read_text(path, real_root, meta)?;
     let mut doc = Doc::new(path.to_str()?, language(path)?, text, 0);
     doc.parse_index();
     (!doc.dirty).then_some(doc)
