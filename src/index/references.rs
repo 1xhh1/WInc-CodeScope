@@ -288,7 +288,13 @@ mod tests {
 }
 
 impl Index {
-    pub fn paths(&self, docs: &Docs, origin: Place, goal: String) -> Job {
+    pub fn paths(
+        &self,
+        docs: &Docs,
+        origin: Place,
+        goal: String,
+        conditions: Option<Arc<conditions::Conditions>>,
+    ) -> Job {
         let table = self.table.clone();
         let mut view = Docs::new();
         for (id, d) in docs {
@@ -306,14 +312,20 @@ impl Index {
                 table: &table,
                 docs: &view,
             };
-            let mut result = trace(&search, origin, &goal, &cancel);
+            let mut result = trace(&search, origin, &goal, &cancel, conditions.as_deref());
             result.partial |= partial;
             let _ = tx.send(result);
         });
         Job { stop, rx }
     }
 }
-fn trace(search: &Search, origin: Place, goal: &str, cancel: &AtomicBool) -> Report {
+fn trace(
+    search: &Search,
+    origin: Place,
+    goal: &str,
+    cancel: &AtomicBool,
+    conditions: Option<&conditions::Conditions>,
+) -> Report {
     let incoming = goal.is_empty();
     let mut seen = HashSet::new();
     let mut result = Report::default();
@@ -333,7 +345,10 @@ fn trace(search: &Search, origin: Place, goal: &str, cancel: &AtomicBool) -> Rep
             }
             break;
         }
-        let edges = search.calls(&p, incoming);
+        let mut edges = search.calls(&p, incoming);
+        if let Some(map) = conditions {
+            result.partial |= map.filter(&mut edges);
+        }
         if incoming && edges.is_empty() {
             for (i, step) in route.into_iter().rev().enumerate() {
                 result.rows.push((
@@ -386,11 +401,11 @@ fn shortest_path_and_entries_survive_a_cycle() {
     let index = Index::default();
     let search = index.search(&docs);
     let cancel = AtomicBool::new(false);
-    let path = trace(&search, p.clone(), "D", &cancel);
+    let path = trace(&search, p.clone(), "D", &cancel, None);
     assert_eq!(path.rows.len(), 3);
     assert_eq!(path.rows[2].0.name, "D");
-    let entry = trace(&search, p.clone(), "", &cancel);
+    let entry = trace(&search, p.clone(), "", &cancel, None);
     assert_eq!(entry.rows[0].0.name, "Start");
     assert_eq!(entry.rows[1].0.name, "A");
-    assert!(trace(&search, p, "Missing", &cancel).rows.is_empty());
+    assert!(trace(&search, p, "Missing", &cancel, None).rows.is_empty());
 }

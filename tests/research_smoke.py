@@ -41,3 +41,26 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "可能入口" in h.screen
         print("PASS shortest path and entry points")
         print("PASS scope, cross-file read/write and reference navigation")
+
+    code = "void Switch(){\n#if BOARD==1\n Fast();\n#else\n Slow();\n#endif\n}\n"
+    main = put(root,"main.c",code)
+    src = put(root,"caller.c","void Caller(){\n#if BOARD==2\nSwitch();\n#endif\n}")
+    with session(Path(sys.argv[1]).resolve(),base,root) as h:
+        panel(h,snapshot(1,main,"Switch"),"已读取本地索引")
+        h.rebuild()
+        h.see({"Switch","Fast","Slow","Caller"})
+        def flags(value):
+            h.click("defines")
+            req=h.take("winc/showInput")
+            h.send(id=req["id"],result={"value":value})
+            h.take("winc/render",lambda _:value in h.screen)
+        flags("BOARD=1")
+        h.click("profile-link")
+        h.see({"Switch","Fast"})
+        h.click("profile-b")
+        h.see({"Switch","Fast","Slow","Caller"},"不确定分支")
+        flags("BOARD=2")
+        h.see({"Switch","Slow","Caller"})
+        h.click("profile-a")
+        h.see({"Switch","Fast"})
+        print("PASS two profiles, unknown guards, incoming and outgoing call filtering")

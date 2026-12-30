@@ -3,6 +3,7 @@
 pub(crate) mod browse;
 mod cache;
 mod catalog;
+pub mod conditions;
 pub mod references;
 use crate::source::*;
 use catalog::{Catalog, FunctionView};

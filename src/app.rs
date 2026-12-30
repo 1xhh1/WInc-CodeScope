@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 mod navigation;
+mod profiles;
 mod reader;
+pub use profiles::Profiles;
 mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
@@ -65,6 +67,7 @@ pub struct App {
     pub branches: Option<Branches>,
     branch_version: Option<(u64, u64)>,
     pub defines: String,
+    pub profiles: Profiles,
     pub show_branches: bool,
     pub editor_colors: bool,
     pub tint: bool,
@@ -198,6 +201,7 @@ impl App {
         self.index.set_root(local_root(p));
         self.index.lang = self.lang;
         self.defines.clear();
+        self.profiles = Profiles::default();
         self.inspector = None;
         self.inspected_at = None;
         self.branches = None;
@@ -240,6 +244,7 @@ impl App {
             .chain(self.index.save_due)
             .chain(self.reader.due)
             .chain(self.research.due)
+            .chain(self.profiles.due)
             .chain(self.semantic_deadline)
             .min();
         #[cfg(windows)]
@@ -281,6 +286,9 @@ impl App {
         if self.deadline.is_some_and(|at| at <= now) {
             self.refresh();
         }
+        if self.profiles.due.is_some_and(|t| t <= now) {
+            self.poll_conditions();
+        }
         if self.research.due.is_some_and(|t| t <= now) {
             self.poll_research();
         }
@@ -289,6 +297,7 @@ impl App {
         }
     }
     fn index_updated(&mut self) {
+        self.update_conditions();
         self.reader.invalidate();
         if self.opened
             && (self.graph.center.is_some() || self.active.is_some() && !self.snapshot_needed)
@@ -510,6 +519,7 @@ impl App {
             }
             "winc/pageClosed" if self.opened => {
                 self.opened = false;
+                self.update_conditions();
                 self.research = Research::default();
                 self.reader.reset();
                 self.folders = None;
@@ -590,6 +600,7 @@ impl App {
         self.semantic_results = [None, None];
         self.index_refresh_pending = false;
         self.epoch += 1;
+        self.profiles.unknown = false;
         self.graph = Graph {
             center,
             ..Graph::default()
@@ -603,6 +614,9 @@ impl App {
     }
 
     fn parse_dirty(&mut self) {
+        if self.profiles.linked && self.docs.values().any(|d| d.dirty) {
+            self.update_conditions();
+        }
         let marked = self.marks.iter().any(|s| !s.is_empty());
         for (&id, d) in &mut self.docs {
             if d.dirty {
@@ -876,6 +890,9 @@ impl App {
             .index
             .search(&self.docs)
             .calls(&q.target, dir == Direction::In);
+        if let Some(map) = &self.profiles.map {
+            self.profiles.unknown |= map.filter(&mut relations);
+        }
         relations.retain(|r| self.accept_call(&r.place, r.is_macro, r.unresolved));
         // Respect an empty server answer unless we have local evidence.
         if matches!(reason, Fallback::Empty) && relations.is_empty() {
@@ -1000,6 +1017,8 @@ impl App {
                     if crate::preproc::flags(input).is_some() {
                         if self.defines != input.trim() {
                             self.defines = input.trim().to_owned();
+                            self.profiles.values[self.profiles.selected].clone_from(&self.defines);
+                            self.update_conditions();
                             self.branch_version = None;
                         }
                         self.show_branches = true;
@@ -1952,6 +1971,20 @@ impl App {
     }
     fn macro_click(&mut self, id: &str) -> bool {
         match id {
+            "profile-a" | "profile-b" | "profile-c" => {
+                self.switch_profile(match id {
+                    "profile-b" => 1,
+                    "profile-c" => 2,
+                    _ => 0,
+                });
+                return true;
+            }
+            "profile-link" => {
+                self.profiles.linked ^= true;
+                self.update_conditions();
+                self.rebuild_graph();
+                return true;
+            }
             "defines" => {
                 self.ask("winc/showInput",json!({"title":self.lang.text("Build flags for this workspace session · -DNAME=1 or -UNAME","本工程会话的条件编译配置 · -DNAME=1 或 -UNAME"),
                     "value":self.defines,"placeholder":"DEBUG=1; BOARD=3; -USIMULATOR"}),Waiting::Defines);

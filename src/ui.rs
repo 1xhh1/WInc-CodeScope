@@ -1165,6 +1165,21 @@ pub fn render(app: &App) -> Vec<Value> {
     let details = app.panel != Panel::Graph;
     if graph {
         graph_controls(app, &mut out);
+        if app.profiles.linked {
+            let l = app.lang;
+            let state = if app.profiles.due.is_some() {
+                l.text("Checking conditions…", "正在检查条件…")
+            } else if app.profiles.unknown {
+                l.text("Unknown branches kept", "已保留不确定分支")
+            } else {
+                l.text("Conditional calls", "按条件过滤调用")
+            };
+            out.push(hint(format!(
+                "{} · {}",
+                ["A", "B", "C"][app.profiles.selected],
+                state
+            )));
+        }
         out.push(json!({"type":"separator"}));
     }
     // Winc reports the content column after page padding. Each compact row
@@ -1381,8 +1396,8 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
                 "2. 对照定义和展开预览。同名时点眼睛逐个比较，点路径或按 Ctrl+Alt+D 跳转。")),
             hint(l.text("3. Open Defines and enter BOARD=2; -UDEBUG. In #if branches, ✓ means active, − inactive and ? unknown.",
                 "3. 在宏配置里输入 BOARD=2; -UDEBUG。打开 #if 分支，✓ 表示有效，− 表示无效，? 表示条件未知。")),
-            hint(l.text("Flags affect branch analysis only. Check the compiler for the final result.",
-                "配置仅用于条件分支分析。宏展开和实际构建结果请以编译器为准。"))
+            hint(l.text("Select A, B or C and link the graph to hide inactive calls. Verify with your compiler.",
+                "选择 A、B 或 C 配置并联动调用图，可隐藏无效调用。最终结果请以编译器为准。"))
         ]));
     }
     if app.show_help && !needs_setup {
@@ -1613,6 +1628,15 @@ fn preprocessor(app: &App, out: &mut Vec<Value>) {
     let Some(b) = &app.branches else {
         return;
     };
+    let mut profiles:Vec<_>=["A","B","C"].iter().enumerate().map(|(i,n)|json!({"type":"button","id":(["profile-a","profile-b","profile-c"][i]),"text":n,"subtle":app.profiles.selected!=i,"tooltip":format!("{}  {}",n,app.profiles.values[i]).chars().take(450).collect::<String>()})).collect();
+    profiles.push(tool(
+        "profile-link",
+        lang.text("Apply to call graph", "联动调用图"),
+        "icons/graph.svg",
+        lang.text("Keep unknown branches visible.", "保留无法确定的分支。"),
+        app.profiles.linked,
+    ));
+    out.push(strip(profiles));
     if !app.defines.is_empty() {
         out.push(hint(&app.defines));
     }

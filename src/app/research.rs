@@ -36,7 +36,10 @@ impl App {
         self.research = Research {
             title,
             path: true,
-            job: Some(self.index.paths(&self.docs, origin, goal)),
+            job: Some(
+                self.index
+                    .paths(&self.docs, origin, goal, self.profiles.map.clone()),
+            ),
             due: Some(Instant::now() + Duration::from_millis(40)),
             ..Default::default()
         };
