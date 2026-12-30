@@ -583,7 +583,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     let f = &app.options;
     tools.push(tool(
         "graph-options",
-        lang.text("Filter and expand", "过滤与展开"),
+        lang.text("Display, filter and expand", "显示、过滤与展开"),
         "icons/filter.svg",
         "",
         f.active() || f.visible,
@@ -594,6 +594,20 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         analysis_entries(app, out);
     }
     if f.visible {
+        let file_toggle = json!({"type":"button","id":"graph-file","icon":"icons/outline.svg",
+            "text":if f.hide_center_file {lang.text("Show source file","显示所属文件")} else {lang.text("✓ Show source file","✓ 显示所属文件")},
+            "subtle":f.hide_center_file,
+            "tooltip":lang.text("Show the center function’s file and line above the graph.", "在图上方显示中心函数的定义文件和行号。")});
+        let mut display = vec![];
+        if center.is_some() {
+            display.push(json!({"type":"button","id":"collapse-all","text":lang.text("Collapse all","全部折叠"),"tooltip":lang.text("Keep the center and hide all branches.","保留中心函数，收起所有分支。")}));
+            display.push(json!({"type":"button","id":"expand-all","text":lang.text("Expand all","全部展开"),"tooltip":lang.text("Expand the selected directions to the configured level.","按当前方向、过滤条件和层数展开。")}));
+            if app.width != 0 && app.width < 410 {
+                out.push(strip(std::mem::take(&mut display)));
+            }
+        }
+        display.push(file_toggle);
+        out.push(strip(display));
         out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
         let depth = f.levels + 1;
         let controls = vec![
@@ -628,10 +642,15 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         ];
         toolbar(app, controls, out);
         if center.is_some() && app.panel == Panel::Graph {
-            out.push(strip(vec![
+            let mut items = vec![
+                json!({"type":"button","id":"call-sites","text":lang.text("Call sites","调用明细")}),
                 json!({"type":"button","id":"call-path","text":lang.text("Find path","调用路径")}),
                 json!({"type":"button","id":"entry-points","text":lang.text("Entry points","入口追踪")}),
-            ]));
+            ];
+            if app.width != 0 && app.width < 330 {
+                out.push(strip(items.drain(..2).collect()));
+            }
+            out.push(strip(items));
         }
     }
 }
@@ -657,10 +676,18 @@ fn analysis_entries(app: &App, out: &mut Vec<Value>) {
     let l = app.lang;
     let entries = vec![
         reference_button(app, false),
+        json!({"type":"button","id":"call-sites","text":l.text("Call sites","调用明细"),"icon":"icons/callees.svg","tooltip":l.text("Inspect each direct call in source order.","按源码行列查看中心函数的每一处直接调用。")}),
         json!({"type":"button","id":"call-path","text":l.text("Call path","调用路径"),"icon":"icons/next.svg","tooltip":l.text("Find the shortest static call path to a function.","查找到达目标函数的最短静态调用路径。")}),
         json!({"type":"button","id":"entry-points","text":l.text("Entry points","入口追踪"),"icon":"icons/callers.svg","tooltip":l.text("Trace callers back to candidate entry functions.","反向追踪没有上游调用者的候选入口。")}),
     ];
-    if app.width == 0 || app.width >= 320 {
+    if app.width == 0
+        || app.width
+            >= if l == crate::locale::Lang::En {
+                470
+            } else {
+                425
+            }
+    {
         out.push(strip(entries));
     } else {
         out.push(strip(entries[..2].to_vec()));
@@ -814,6 +841,7 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
     let i = &app.index;
     let mut tools = vec![];
     index_tools(app, &mut tools);
+    let auto_index = tools.len();
     tools.push(automatic(app));
     if app.panel == Panel::Details {
         reader_tools(app, &mut tools);
@@ -922,6 +950,16 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
         app.show_help,
     ));
     tools.push(maximize(app, Panel::Details));
+    let button_extra = if l == crate::locale::Lang::En {
+        100
+    } else {
+        78
+    };
+    let mut tools_width = tools.len() * 31;
+    if app.width >= tools_width + button_extra {
+        tools[auto_index]["compact"] = json!(false);
+        tools_width += button_extra;
+    }
     let (files, skipped) = i.file_counts();
     if i.complete && !i.busy() && !i.failed {
         let scope = if i.scope.is_empty() {
@@ -946,7 +984,7 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
             l.text("Index", "索引")
         };
         let stats = format!("{via} · {stats}");
-        let available = app.width.saturating_sub(tools.len() * 31);
+        let available = app.width.saturating_sub(tools_width);
         let room = if available >= 207 {
             available
         } else {
@@ -970,7 +1008,7 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
 fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
     use crate::{
         app::FILTERS,
-        index::browse::{LIMIT, PAGE},
+        index::browse::{LIMIT, Matching, PAGE},
         symbols::Kind,
     };
     let l = app.lang;
@@ -1029,13 +1067,15 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
     }
     out.push(section(header));
     candidates(app, &mut out);
-    let placeholder = if file {
-        l.text("Filter this file", "筛选当前文件")
-    } else {
-        l.text(
-            "Name, file, #macro, @type, $var, ?regex",
-            "名称片段、文件、#宏、@类型、$变量、?正则",
-        )
+    let (effective_kind, body) = f.expression();
+    let regex = body.starts_with('?');
+    let placeholder = match f.matching {
+        Matching::Exact => l.text("Exact name · case sensitive", "输入完整名称，区分大小写"),
+        Matching::Prefix => l.text("Starts with · case sensitive", "输入名称开头，区分大小写"),
+        Matching::Contains => l.text(
+            "Name fragments · ignore case",
+            "输入名称片段，空格分词，忽略大小写",
+        ),
     };
     let input = json!({"type":"input","id":s.query_id(),"value":f.text,"placeholder":placeholder,"keys":["up","down","escape"]});
     let label = |kind| match kind {
@@ -1053,23 +1093,60 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         .map(|k| k.map_or(l.text("All kinds", "全部符号"), label))
         .collect();
     let mut controls = vec![
-        json!({"type":"select","id":"symbol-filter","compact":true,"icon":"icons/filter.svg","options":filters,"value":FILTERS.iter().position(|k|*k==f.kind).unwrap_or_default()}),
+        json!({"type":"select","id":"symbol-filter","compact":true,"icon":"icons/filter.svg","options":filters,"value":FILTERS.iter().position(|k|*k==effective_kind).unwrap_or_default()}),
     ];
     if file {
         controls.push(json!({"type":"select","id":"symbol-sort","compact":true,"options":[l.text("By line","按行号"),l.text("By name","按名称"),l.text("By length","按长度"),l.text("By kind","按分类")],"value":f.sort}));
     }
-    // Keep the full picker for all kinds. Use spare width for the most
-    // frequent filters without wrapping the toolbar or changing its height.
-    if width >= 300
-        && f.text.trim().is_empty()
+    let en = l == crate::locale::Lang::En;
+    let used = (if file { 175 } else { 105 }) + usize::from(en) * 40;
+    let options = [
+        l.text("Exact", "精确"),
+        l.text("Prefix", "前缀"),
+        l.text("Contains", "包含"),
+    ];
+    let mode_width = if en { 250 } else { 200 };
+    let mut room = width.saturating_sub(used);
+    let mut lines = vec![input];
+    if regex {
+        controls.push(hint(l.text("Regex", "正则")));
+        room = room.saturating_sub(60);
+    } else if room >= mode_width {
+        for ((mode, name), (id, tip)) in Matching::ALL.into_iter().zip(options).zip([
+            (
+                "symbol-exact",
+                l.text("Full name, case sensitive", "完整名称，区分大小写"),
+            ),
+            (
+                "symbol-prefix",
+                l.text("Starts with, case sensitive", "名称开头，区分大小写"),
+            ),
+            (
+                "symbol-contains",
+                l.text("All words, ignore case", "包含所有关键词，忽略大小写"),
+            ),
+        ]) {
+            let active = mode == f.matching;
+            controls.push(json!({"type":"button","id":id,"text":if active {format!("✓ {name}")} else {name.to_owned()},"subtle":!active,"tooltip":tip}));
+        }
+        room -= mode_width;
+    } else {
+        let picker = json!({"type":"select","compact":true,"id":"symbol-match","options":options,"value":Matching::ALL.iter().position(|&m|m==f.matching).unwrap()});
+        if room < (if en { 105 } else { 74 }) {
+            lines.push(strip(std::mem::take(&mut controls)));
+            room = width;
+        }
+        controls.push(picker);
+        room = room.saturating_sub(if en { 105 } else { 74 });
+    }
+    let show_refs =
+        app.preview.is_none() && room >= if f.text.trim().is_empty() { 260 } else { 116 };
+    if show_refs {
+        room -= 116;
+    }
+    if f.text.trim().is_empty()
         && let Some(doc) = doc
     {
-        let en = l == crate::locale::Lang::En;
-        let mut room = width.saturating_sub(
-            (if file { 175 } else { 110 })
-                + usize::from(app.preview.is_none()) * 110
-                + usize::from(en) * 24,
-        );
         let variables = doc
             .symbols
             .iter()
@@ -1115,10 +1192,15 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
             controls.push(json!({"type":"button","id":id,"text":name,"subtle":!active,"icon":glyph,"tooltip":tip}));
         }
     }
-    if app.preview.is_none() {
+    if show_refs {
         controls.push(reference_button(app, false));
+    } else if app.preview.is_none() && room >= 32 {
+        let mut refs = reference_button(app, false);
+        refs["compact"] = json!(true);
+        controls.push(refs);
     }
-    out.push(section(vec![input, strip(controls)]));
+    lines.push(strip(controls));
+    out.push(section(lines));
     if s.auto {
         out.push(hint(l.text("✓ Auto preview is on", "✓ 自动预览已开启")));
     }
@@ -1164,6 +1246,11 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
                 "Open a C, C++ or Rust file and refresh.",
                 "请打开 C、C++ 或 Rust 文件并刷新。",
             )
+        } else if !regex && !body.is_empty() && f.matching == Matching::Exact {
+            l.text(
+                "No exact match. Check case or choose Prefix or Contains.",
+                "没有同名符号。请检查大小写，或切换到「前缀」「包含」。",
+            )
         } else {
             l.text("No matching symbols", "没有匹配的符号")
         }));
@@ -1206,7 +1293,10 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
                     r.ty.clone().unwrap_or_else(|| label(r.kind).to_owned())
                 }
             } else {
-                relative.to_owned()
+                fit(
+                    relative,
+                    (width / 8).saturating_sub(text_units(&p.name) + 10).max(10),
+                )
             };
             if current && let Some(doc) = doc {
                 let depth = doc.condition_depth(p.line);
@@ -1479,6 +1569,9 @@ pub fn render(app: &App) -> Vec<Value> {
         if app.loading || app.graph.clipped {
             used += 40;
         }
+        if app.graph_preview && app.reader.ambiguous.is_some() {
+            used += 166;
+        }
         if app.graph_preview && app.preview.is_some() {
             used += preview_limit(app) + 12;
         }
@@ -1516,9 +1609,45 @@ pub fn render(app: &App) -> Vec<Value> {
 
 fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
     if let Some(place) = &app.graph.center {
+        let viewport = if app.options.hide_center_file {
+            viewport
+        } else {
+            let width = if app.width == 0 { 640 } else { app.width };
+            let label = app.lang.text("Defined in", "定义文件");
+            let line = format!("  ·  L{}", place.line);
+            let budget = (width / 8).saturating_sub(text_units(&line) + 2);
+            let show_label = budget >= text_units(label) + 16;
+            let prefix = if show_label {
+                format!("{label}   ")
+            } else {
+                String::new()
+            };
+            let file = fit(
+                place.file(),
+                budget.saturating_sub(text_units(&prefix)).max(7),
+            );
+            let target = format!("loc-{}-root", app.epoch);
+            out.push(json!({"type":"text","id":"center-file","tooltip":format!("{}:{}",place.path,place.line),
+                "spans":[{"text":prefix,"dim":true},
+                    {"text":file,"bold":true,"fg":"ansi:cyan","link":target},
+                    {"text":line,"bold":true,"link":target}]}));
+            viewport.map(|h| h - 32)
+        };
+        if app.graph.collapsed && app.show_list {
+            let width = if app.width == 0 { 640 } else { app.width };
+            let name = fit(&place.name, (width.saturating_sub(123) / 9).max(7));
+            out.push(json!({"type":"box","style":"surface","direction":"row","align":"center","gap":8,"children":[
+                {"type":"link","text":name,"id":format!("go-{}-root",app.epoch),"tooltip":place.name},
+                {"type":"button","id":"reopen-graph","text":app.lang.text("Expand all","全部展开"),"tooltip":app.lang.text("Restore the configured levels","恢复设定层数")}
+            ]}));
+            return;
+        }
+        if app.graph.expanding.is_some() {
+            out.push(hint(app.lang.text("Expanding…", "正在展开…")));
+        }
         if app.show_list {
             let title = fit(&place.name, (app.width.saturating_sub(48) / 8).max(8));
-            let mut header = vec![
+            let header = vec![
                 json!({"type":"link","text":title,"id":format!("go-{}-root",app.epoch)}),
                 action(
                     &format!("peek-{}-root", app.epoch),
@@ -1527,16 +1656,7 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                     &format!("{} · {}:{}", place.name, place.path, place.line),
                 ),
             ];
-            let detail = place.detail();
-            let separate =
-                app.width < 460 || (text_units(&title) + text_units(&detail)) * 8 + 56 > app.width;
-            if !separate {
-                header.push(hint(&detail));
-            }
             out.push(strip(header));
-            if separate {
-                out.push(hint(detail));
-            }
             let mut items = vec![];
             for dir in BOTH {
                 if app.focus.is_some_and(|d| d != dir) {
@@ -1550,8 +1670,7 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 }
                 branches(app, roots, &mut items);
             }
-            let max_height =
-                viewport.map_or(520, |h| (h - if separate { 80 } else { 40 }).max(128));
+            let max_height = viewport.map_or(520, |h| (h - 40).max(128));
             out.push(json!({"type":"box","id":"calls","style":"flush","gap":3,"maxHeight":max_height,"children":items}));
         } else {
             out.push(crate::diagram::render(app, place, viewport));
@@ -1670,7 +1789,7 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
 
 fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
     if app.show_help {
-        out.push(hint(app.lang.text("Project symbols: try motor init, Init(, #macro, @type, $var or ?^Read. Use ↑ ↓ and Enter in the search box. File outline follows edits while open. Auto preview follows the cursor without moving a locked graph.","点放大镜搜索工程符号。试试 motor init、Init(、#宏、@类型、$变量 或 ?^Read。搜索框内用上下键预览，按回车打开。文件大纲跟随当前编辑器，自动预览保留已锁定的调用图。")));
+        out.push(hint(app.lang.text("Exact names are case sensitive. Try Contains for motor init, or use Init(, #macro, @type, $var or ?^Read. Use ↑ ↓ and Enter in the search box. File outline follows edits while open. Auto preview follows the cursor without moving a locked graph.","工程符号默认精确匹配并区分大小写。选「包含」可搜 motor init。也可用 Init(、#宏、@类型、$变量 或 ?^Read。搜索框内用上下键预览，按回车打开。文件大纲跟随当前编辑器，自动预览保留已锁定的调用图。")));
     }
     if app.show_help && is_native(app) {
         let l = app.lang;
@@ -1707,6 +1826,7 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
         && !app.show_trail
         && app.inspector.is_none()
         && app.preview.is_none()
+        && app.reader.ambiguous.is_none()
         && !app.show_branches
         && !app.show_help
         && !app.show_marks
@@ -1833,12 +1953,41 @@ fn kind_label(l: crate::locale::Lang, kind: &str) -> &'static str {
 }
 
 fn preview(app: &App, out: &mut Vec<Value>) {
-    if let Some(name) = &app.reader.ambiguous {
-        out.push(hint(localized!(
-            app.lang,
-            "Multiple matches for {name}. Choose in Project symbols.",
-            "{name} 有多个候选，请在工程符号中选择。"
-        )));
+    if let Some(choices) = &app.reader.ambiguous {
+        let l = app.lang;
+        let width = if app.width == 0 { 640 } else { app.width };
+        let n = choices.targets.len();
+        let title = fit(&choices.name, (width / 9).saturating_sub(16).max(8));
+        let mut header = vec![json!({"type":"text","spans":[{"text":title,"bold":true},
+            {"text":localized!(l,"   {n} matches","   {n} 处候选"),"fg":"ansi:cyan"}]})];
+        if app.preview.is_none() {
+            header.push(icon(
+                "close",
+                l.text("Dismiss", "关闭候选"),
+                "icons/close.svg",
+            ));
+        }
+        let items:Vec<_>=choices.targets.iter().take(crate::index::browse::PAGE).enumerate().map(|(i,(p,_))|{
+            let relative=app.index.root.as_ref().and_then(|root|std::path::Path::new(&p.path).strip_prefix(root).ok()).and_then(|s|s.to_str()).unwrap_or(&p.path);
+            json!({"id":format!("{}-{i}",choices.stamp),"text":fit(relative,(width/8).saturating_sub(13).max(10)),"detail":format!("L{}:{}",p.line,p.column),
+                "tooltip":format!("{}:{}:{}",p.path,p.line,p.column),"file":p.file()})
+        }).collect();
+        let mut card = vec![
+            strip(header),
+            hint(l.text(
+                "Choose a file to preview without jumping.",
+                "点选文件对照预览，编辑器保持原位。",
+            )),
+            json!({"type":"box","maxHeight":96,"id":format!("preview-list-{}",choices.stamp),"children":[
+                {"type":"tree","id":"preview-choices","items":items,"selected":choices.selected.map(|i|format!("{}-{i}",choices.stamp))}]}),
+        ];
+        if n > crate::index::browse::PAGE {
+            card.push(hint(l.text(
+                "First 100 shown. Use Project symbols for more.",
+                "仅列前 100 项，更多位置可在工程符号中查找。",
+            )));
+        }
+        out.push(json!({"type":"box","style":"surface","gap":6,"children":card}));
     }
     let Some(view) = &app.preview else { return };
     let p = &view.hit.place;
@@ -2136,7 +2285,18 @@ fn report(app: &App) -> Vec<Value> {
         return out;
     }
     let files = r.result.examined;
-    if r.path {
+    if r.sites {
+        let mut meta = vec![
+            json!({"text":l.text("Call sites","调用明细"),"bold":true,"fg":"ansi:cyan"}),
+            json!({"text":localized!(l,"    {count} sites · source order","    {count} 处 · 按源码顺序")}),
+        ];
+        if count > 32 {
+            meta.push(
+                json!({"text":format!("    {} / {}",r.page+1,count.div_ceil(32)),"dim":true}),
+            );
+        }
+        out.push(json!({"type":"text","spans":meta}));
+    } else if r.path {
         out.push(hint(localized!(
             l,
             "{files} functions · inferred static paths",
@@ -2201,7 +2361,9 @@ fn report(app: &App) -> Vec<Value> {
             buttons.chunks(cols).map(|b| strip(b.to_vec())).collect(),
         ));
     }
-    if r.result.partial {
+    if r.result.partial && r.sites {
+        out.push(hint(l.text("Some sites or source lines are unavailable. Refresh the local graph. Limit 1,024 sites.","部分位置或源码不可用，可刷新本地调用图。最多列出 1024 处。")));
+    } else if r.result.partial {
         out.push(hint(l.text(
             "Partial results · check scope, index or result limit",
             "结果不完整，请检查范围、索引或数量上限",
@@ -2228,9 +2390,14 @@ fn report(app: &App) -> Vec<Value> {
             out.push(json!({"type":"tree","id":"report-tree","items":items}));
         }
     } else if visible == 0 {
-        out.push(hint(
-            l.text("No locations in this category.", "该分类下没有位置。"),
-        ));
+        out.push(hint(if r.sites {
+            l.text(
+                "No direct call sites under the current filters.",
+                "当前筛选下没有直接调用位置。",
+            )
+        } else {
+            l.text("No locations in this category.", "该分类下没有位置。")
+        }));
     } else {
         let mut groups = vec![];
         let mut current: Option<&str> = None;
@@ -2254,6 +2421,9 @@ fn report(app: &App) -> Vec<Value> {
                 items.push(json!({"type":"separator"}));
             }
             let (label, color) = match row.access {
+                Call => (l.text("Call", "调用"), "ansi:cyan"),
+                Macro => (l.text("Macro", "宏"), "ansi:magenta"),
+                Unresolved => (l.text("Check", "待确认"), "ansi:yellow"),
                 Definition => (l.text("Definition", "定义"), "ansi:cyan"),
                 Read => (l.text("Read", "读取"), "ansi:blue"),
                 Write => (l.text("Write", "写入"), "ansi:yellow"),
@@ -2261,6 +2431,9 @@ fn report(app: &App) -> Vec<Value> {
                 _ => (l.text("Check", "待确认"), "ansi:red"),
             };
             let mut meta = vec![json!({"text":label,"fg":color,"bold":true})];
+            if r.sites {
+                meta.push(json!({"text":format!("    {}",fit(&p.name,(width/8).saturating_sub(19).max(8))),"bold":true}));
+            }
             if let Some(name) = &row.function {
                 meta.push(json!({"text":format!("    {name}()")}));
             }

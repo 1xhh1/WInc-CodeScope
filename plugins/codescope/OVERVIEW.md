@@ -1,4 +1,4 @@
-# CodeScope 1.3.0
+# CodeScope 1.4.0
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust identifier and click the **CodeScope icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
@@ -14,11 +14,11 @@ Version 0.3.8 shares indexed names and paths, streams cache writes and limits co
 
 **After upgrading from 0.3.x, rebuild each workspace index once** to include types, variables and constants. Functions in the old index remain searchable. You can use the file outline immediately. Searching, opening the panel and saving a file never trigger a workspace scan.
 
-1. Click **Project symbols** (magnifier). With an empty query it first lists symbols in the current file; type to search the whole project. Try `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the graph. Selecting a function definition updates the graph unless you have locked its center.
+1. Click **Project symbols** (magnifier). With an empty query it first lists symbols in the current file; type to search the whole project. Choose **Contains** and enter `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the graph. Selecting a function definition updates the graph unless you have locked its center.
 2. **File outline** follows the active buffer, including unsaved edits. Sort by line, name, function length or kind. Collapse groups in the kind view. `#if ×2` indicates two nested conditions. The outline and project search keep separate filters.
-3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Click the underlined type name if the type has a unique match. For multiple matches, choose by path and line in **Project symbols**. While project search is open, the selected result takes priority over cursor previews.
+3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Click the underlined type name if the type has a unique match. The eye inside the four corners toggles automatic previews. Choose a path and line in the preview to compare multiple matches without jumping. While project search is open, the selected result takes priority over cursor previews.
 
-Space-separated fragments match in any order, ignoring case. Use `Power(` for function definitions and prototypes, `#MAX` for macros, `@Motor` for types, `$config` for file-level variables and `?^Read.*Temp$` for a regular expression. Select **Files** to search by filename. Queries allow up to 512 bytes. Project search lists up to 500 matches in pages of 100.
+Project symbols and the outline default to **Exact**. Exact and **Prefix** are case sensitive. A miss stays empty. **Contains** matches space-separated fragments in any order, ignoring case. Use the drop-down on narrow panels. A leading question mark switches to a case-insensitive regular expression. Use `Power(` for function definitions and prototypes, `#MAX` for macros, `@Motor` for types, `$config` for file-level variables and `?^Read.*Temp$` for a regular expression. Select **Files** to search by filename. Queries allow up to 512 bytes. Project search lists up to 500 matches in pages of 100.
 
 Local variables stay in memory for the active editor. Type links rely on explicit declarations. Complex member access, overloads and conditional code may need manual verification.
 
@@ -46,7 +46,13 @@ Place the caret on a C/C++ function, macro, global or local variable, struct/typ
 
 ## Trace calls and references
 
-Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. The labeled **Read/write**, **Call path** and **Entry points** buttons sit below the graph and are also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
+The file and line above the graph link to the center definition. Locking the graph keeps this location stable. Use the funnel button and toggle **Show source file** to change the workspace preference.
+
+**Collapse all** keeps only the center. **Expand all** restores the selected directions and filters to the chosen depth of 1–4 levels. The default is one direct level. Local expansion stops at recursion, with at most 80 entries per group and 420 branches overall. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
+
+**Call sites** lists direct calls in source order, including repeated calls. Click a snippet to jump to the original line and column. Close the report to return to the graph.
+
+Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. The labeled **Read/write**, **Call path** and **Entry points** buttons sit above the graph. Read/write is also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
 
 Open History to bookmark a function. Each authorized workspace keeps up to 100 bookmarks, 160 visits, graph preferences and three profiles locally.
 

@@ -1,0 +1,156 @@
+--- a/crates/winc-app/src/app/plugins/pages/media.rs
++++ b/crates/winc-app/src/app/plugins/pages/media.rs
+@@ -96,4 +96,6 @@
+     /// 点击时发回插件的标识。
+     pub id: Option<Arc<str>>,
++    /// 也在本图右键菜单中提供该热点。菜单文字使用提示。
++    pub context_menu: bool,
+ }
+
+--- a/crates/winc-app/src/app/plugins/code/nodes/media.rs
++++ b/crates/winc-app/src/app/plugins/code/nodes/media.rs
+@@ -139,4 +139,5 @@
+         }
+         kept.push(Hotspot {
++            context_menu: flag(spot, "contextMenu"),
+             x,
+             y,
+--- a/crates/winc-app/src/app/plugins/page_input.rs
++++ b/crates/winc-app/src/app/plugins/page_input.rs
+@@ -108,4 +108,13 @@
+ }
+
++/// 图片右键菜单只使用当前帧绘制的热点。
++pub(crate) struct MediaHit {
++    pub clip: Rect,
++    pub doc: DocumentId,
++    pub source: super::pages::MediaSource,
++    pub stamp: (u64, u64, u64, u32),
++    pub spots: Arc<[super::pages::Hotspot]>,
++}
++
+ impl App {
+     /// 当前页面的命中版本，内容、显示状态或滚动位置变化后与旧命中范围的版本不同。
+@@ -514,5 +523,5 @@
+
+     /// 把页面 `doc` 上按钮 `id` 的点击交给页面所属的插件，输入框尚未发出的改动先发出。
+-    fn send_page_click(&mut self, doc: DocumentId, id: String) {
++    pub(in crate::app) fn send_page_click(&mut self, doc: DocumentId, id: String) {
+         self.send_page_event(doc, PageEvent::Click(id));
+     }
+--- a/crates/winc-app/src/app/hits.rs
++++ b/crates/winc-app/src/app/hits.rs
+@@ -111,5 +111,5 @@
+     pub(crate) page_images: Vec<crate::app::plugins::page_input::ImageHit>,
+     /// 插件页面中本帧绘制的可见图片区域，右键菜单据此提供「复制图片」。
+-    pub(crate) page_media: Vec<(Rect, DocumentId, crate::app::plugins::pages::MediaSource)>,
++    pub(crate) page_media: Vec<crate::app::plugins::page_input::MediaHit>,
+     /// 插件页面的树形列表中本帧绘制的各行：所示的项的标识，文字是否没有完整显示。
+     pub(crate) page_items: Vec<(std::sync::Arc<str>, bool)>,
+--- a/crates/winc-app/src/view/plugin_page/media.rs
++++ b/crates/winc-app/src/view/plugin_page/media.rs
+@@ -90,7 +90,11 @@
+         }
+     }
+-    app.hits
+-        .page_media
+-        .push((clip, paint.doc, media.source.clone()));
++    app.hits.page_media.push(crate::app::plugins::page_input::MediaHit {
++        clip,
++        doc: paint.doc,
++        source: media.source.clone(),
++        stamp: paint.stamp,
++        spots: media.hotspots.clone(),
++    });
+     if !media.hotspots.is_empty() {
+         let index = app.hits.page_images.len();
+--- a/crates/winc-app/src/app/plugins/page_images.rs
++++ b/crates/winc-app/src/app/plugins/page_images.rs
+@@ -568,7 +568,24 @@
+             .iter()
+             .rev()
+-            .find(|(rect, d, _)| *d == doc && rect.contains(x, y))
+-            .map(|(_, _, source)| {
+-                crate::app::input::context_menu::MenuTarget::PageImage(doc, source.clone())
++            .find(|hit| hit.doc == doc && hit.clip.contains(x, y))
++            .map(|hit| {
++                let mut options = Vec::new();
++                if self.page_hit_stamp(doc) == hit.stamp {
++                    for spot in hit.spots.iter().filter(|s| s.context_menu) {
++                        let (Some(id), Some(title)) = (&spot.id, &spot.tip) else {
++                            continue;
++                        };
++                        if title.len() > 128 || title.chars().any(char::is_control) {
++                            continue;
++                        }
++                        options.push((id.clone(), title.clone()));
++                        if options.len() == 8 {
++                            break;
++                        }
++                    }
++                }
++                crate::app::input::context_menu::MenuTarget::PageImage(
++                    doc, hit.source.clone(), hit.stamp, options.into(),
++                )
+             })
+     }
+--- a/crates/winc-app/src/app/input/context_menu/target.rs
++++ b/crates/winc-app/src/app/input/context_menu/target.rs
+@@ -15,5 +15,10 @@
+     PageCopy(DocumentId, Option<u64>),
+     /// 插件页面上右键点中的图片。
+-    PageImage(DocumentId, crate::app::plugins::pages::MediaSource),
++    PageImage(
++        DocumentId,
++        crate::app::plugins::pages::MediaSource,
++        (u64, u64, u64, u32),
++        std::sync::Arc<[(std::sync::Arc<str>, std::sync::Arc<str>)]>,
++    ),
+     /// 插件页面下拉菜单的标签、标识、打开时的选项、可选分组名和选中项。
+     PageSelect(
+--- a/crates/winc-app/src/app/input/context_menu/present.rs
++++ b/crates/winc-app/src/app/input/context_menu/present.rs
+@@ -227,5 +227,12 @@
+         let entries = match &target {
+             MenuTarget::PageCopy(..) => vec![MenuEntry::Item(MenuCommand::Copy, true)],
+-            MenuTarget::PageImage(..) => vec![MenuEntry::Item(MenuCommand::CopyImage, true)],
++            MenuTarget::PageImage(_, _, _, options) => {
++                let mut entries = vec![MenuEntry::Item(MenuCommand::CopyImage, true)];
++                if !options.is_empty() {
++                    entries.push(MenuEntry::Separator);
++                    entries.extend(targets::page_options(options.len()));
++                }
++                entries
++            }
+             MenuTarget::PreviewProviders(_, options, _) => targets::page_options(options.len()),
+             MenuTarget::PageSelect(_, _, options, groups, _) => {
+--- a/crates/winc-app/src/app/input/context_menu/labels.rs
++++ b/crates/winc-app/src/app/input/context_menu/labels.rs
+@@ -28,4 +28,7 @@
+                 let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
+                 match target {
++                    Some(MenuTarget::PageImage(_, _, _, options)) => {
++                        MenuLabel::plain(options.get(i).map_or("", |(_, s)| s.as_ref()))
++                    }
+                     Some(MenuTarget::PreviewProviders(_, options, _)) => {
+                         MenuLabel::plain(options.get(i).map_or("", |(_, s)| s.as_str()))
+--- a/crates/winc-app/src/app/input/context_menu/run.rs
++++ b/crates/winc-app/src/app/input/context_menu/run.rs
+@@ -67,7 +67,15 @@
+                 }
+             }
+-            MenuTarget::PageImage(doc, source) => {
+-                if command == MenuCommand::CopyImage && self.page_visible(doc) {
++            MenuTarget::PageImage(doc, source, stamp, options) => {
++                if !self.page_visible(doc) {
++                    return;
++                }
++                if command == MenuCommand::CopyImage {
+                     self.copy_page_image(doc, &source);
++                } else if let MenuCommand::PageOption(i) = command
++                    && self.page_hit_stamp(doc) == stamp
++                    && let Some((id, _)) = options.get(i)
++                {
++                    self.send_page_click(doc, id.to_string());
+                 }
+             }

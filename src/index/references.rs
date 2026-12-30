@@ -11,6 +11,9 @@ pub enum Access {
     Both,
     Definition,
     Candidate,
+    Call,
+    Macro,
+    Unresolved,
     Step(usize),
     Entry,
 }

@@ -100,6 +100,7 @@ def exercise(exe,base,editor):
         assert (exe.parent/tab['icon']).is_file()
         panel, = [m for m in ui['menus'] if m['command'] == tab['command']]
         assert set(panel['where']) == {'editor', 'selection'} and panel['icon'] == 'winc:layers'
+        assert not any(m['command'].endswith(('.collapse-all', '.expand-all')) for m in ui['menus'])
         keys = {k['key']: k['command'] for k in ui['keybindings']}
         assert keys['ctrl+alt+g'] == keys['ctrl+f9'] == tab['command']
         assert keys['ctrl+alt+d'] == 'main:lh.codescope.definition'

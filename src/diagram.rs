@@ -11,7 +11,7 @@ use std::fmt::Write;
 const NODE: i32 = 60;
 const STEP: i32 = NODE + 12;
 const NAME_H: i32 = 32;
-const MIN_STEP: i32 = NODE + 8;
+const MIN_STEP: i32 = NODE + 6;
 const MIN_COLUMN: i32 = 128;
 const MIN_GAP: i32 = 22;
 const PEEK_W: i32 = 27;
@@ -225,6 +225,51 @@ impl Drawing {
         write!(self.svg,r#"<text x="{x}" y="{y}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="13" font-weight="600" fill="{color}" fill-opacity="0.96">{title}</text>"#).unwrap();
     }
 
+    // Keep both actions on the image even when the graph is folded. Stock
+    // Winc treats them as ordinary hotspots. Hosts supporting contextMenu
+    // can also expose these same clicks next to Copy Image.
+    fn graph_actions(&mut self, app: &App, center: Rect, baseline: i32) {
+        let labeled = app.lang.text("Collapse all", "全部折叠");
+        let labeled_width = 32 + 7 * text_units(labeled) as i32;
+        let button = if center.w >= 76 + 2 * labeled_width {
+            labeled_width
+        } else {
+            27
+        };
+        for (i, id, title) in [
+            (2, "close-graph", labeled),
+            (1, "reopen-graph", app.lang.text("Expand all", "全部展开")),
+        ] {
+            let x = center.x + center.w - i * button;
+            let y = baseline - 5;
+            let sign = if i == 2 { 1 } else { -1 };
+            let tint = if app.graph.collapsed && i == 1 {
+                ACCENT
+            } else {
+                INK
+            };
+            write!(self.svg,r#"<rect x="{}" y="{}" width="{}" height="22" rx="5" fill="{tint}" fill-opacity="0.08"/>"#, x+2, y-11, button-4).unwrap();
+            for dir in [-1, 1] {
+                self.line(
+                    &format!(
+                        "M{} {}l5 {}l5 {}",
+                        x + 8,
+                        y + dir * (4 + sign),
+                        -dir * 3 * sign,
+                        dir * 3 * sign
+                    ),
+                    tint,
+                );
+            }
+            if button > 27 {
+                self.label(x + 24, y + 4, 11, INK, title);
+            }
+            self.spots
+                .push(json!({"id":id,"x":x,"y":y-12,"w":button,"h":24,
+                "tooltip":title,"contextMenu":true}));
+        }
+    }
+
     fn card(&mut self, app: &App, rect: Rect, idx: Option<usize>, place: &Place) {
         let Rect { x, y, w } = rect;
         let b = idx.map(|i| &app.graph.nodes[i]);
@@ -282,7 +327,9 @@ impl Drawing {
         }
         let note = b.map_or("", |n| n.note(&app.docs, app.lang));
         let sites = b.map_or(&[][..], |n| n.sites.as_slice());
-        let detail = if let Some(site) = sites.first() {
+        let detail = if root {
+            app.lang.text("Go to definition", "转到定义").to_owned()
+        } else if let Some(site) = sites.first() {
             if b.is_some_and(|n| n.is_macro) {
                 format!("#define · L{}", site.line)
             } else if sites.len() > 1 {
@@ -897,6 +944,54 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
         app.width as i32
     };
     let full = viewport.is_some();
+    let pad = 4;
+    let w = width - 2 * pad;
+    let (mut d, center, baseline, h) = if app.graph.collapsed {
+        let h = 100;
+        (
+            Drawing {
+                svg: svg_start(width, h),
+                spots: vec![],
+                epoch: app.epoch,
+                full,
+                step: STEP,
+                top: 4,
+            },
+            Rect { x: pad, y: 34, w },
+            21,
+            h,
+        )
+    } else {
+        branches(app, place, width, viewport)
+    };
+    d.graph_actions(app, center, baseline);
+    if app.locked {
+        let (px, py) = (center.x + 2, baseline - 11);
+        write!(d.svg, r#"<path d="M{px} {py}h8m-7 0v5l-3 3h12l-3 -3v-5m-3 8v4" fill="none" stroke="{PINNED}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"#).unwrap();
+    }
+    d.heading(
+        center.x + if app.locked { 18 } else { 0 },
+        baseline,
+        INK,
+        if app.locked {
+            app.lang.text("Locked", "已锁定")
+        } else {
+            app.lang.text("Current", "当前函数")
+        },
+    );
+    d.card(app, center, None, place);
+    d.svg.push_str("</svg>");
+    json!({"type":"svg","id":"relationships","width":width,"height":h,"source":d.svg,
+        "hotspots":d.spots,"alt":localized!(app.lang, "Calls for {} · List view available", "{} 的调用关系 · 可切换到列表",place.name)})
+}
+
+fn branches(
+    app: &App,
+    place: &Place,
+    width: i32,
+    viewport: Option<i32>,
+) -> (Drawing, Rect, i32, i32) {
+    let full = viewport.is_some();
     let wide = width >= 568 || (app.focus.is_some() && width >= 392);
     let pad = 4;
     let w = width - 2 * pad;
@@ -1009,24 +1104,7 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
         right.paint(&mut d, app, b, center, wide);
     }
     let baseline = if wide { top + 17 } else { center.y - 13 };
-    if app.locked {
-        let (px, py) = (center.x + 2, baseline - 11);
-        write!(d.svg, r#"<path d="M{px} {py}h8m-7 0v5l-3 3h12l-3 -3v-5m-3 8v4" fill="none" stroke="{PINNED}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"#).unwrap();
-    }
-    d.heading(
-        center.x + if app.locked { 18 } else { 0 },
-        baseline,
-        INK,
-        if app.locked {
-            app.lang.text("Locked", "已锁定")
-        } else {
-            app.lang.text("Current", "当前函数")
-        },
-    );
-    d.card(app, center, None, place);
-    d.svg.push_str("</svg>");
-    json!({"type":"svg","id":"relationships","width":width,"height":h,"source":d.svg,
-        "hotspots":d.spots,"alt":localized!(app.lang, "Calls for {} · List view available", "{} 的调用关系 · 可切换到列表",place.name)})
+    (d, center, baseline, h)
 }
 
 #[cfg(test)]

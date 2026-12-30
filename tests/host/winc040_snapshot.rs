@@ -112,6 +112,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         }
         cycle.push_str("}\nvoid RunMeasurementTask(void) { ProcessSensorCycle(); }\n");
         cycle.push_str("#define SAMPLE_RATE 100\n#ifndef PLATFORM_EXTERNAL\n#if ENABLE_DIAG\ntypedef struct { int state; } SamplingConfig;\nstatic SamplingConfig diagSettings;\n#endif\n#endif\nstatic const int Capacity = 32;\n");
+        cycle.push_str("static int Power_gIpaMonitor;\nstatic int Power_gIpaMonitorStartRx;\nstatic int Power_gIpaMonitorStartUs;\n");
         std::fs::write(dir.join("sampling.c"), &cycle).unwrap();
         std::fs::write(dir.join("channel.c"), defs).unwrap();
     }
@@ -885,13 +886,36 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         // Use the actual panel's right-click target and Winc's background SVG
         // rasterizer. The test host keeps its clipboard private. Paste into a
         // separate Markdown editor, then inspect the file the editor saved.
+        let extended = std::env::var_os("CODESCOPE_IMAGE_MENU").is_some();
+        let image_menu = |app: &mut App, name: &str, selection: usize| {
+            use crate::app::input::context_menu::PopupRow;
+            let rect = app.hits.page_images[0].rect;
+            app.context_click(rect.x + 18., rect.y + 42.);
+            paint(app);
+            let popup = app.popup().expect("graph context menu");
+            assert_eq!(popup.levels.len(), 1);
+            let menu = &popup.levels[0];
+            let items: Vec<_> = menu.rows.iter().enumerate().filter_map(|(i,row)| match row {
+                PopupRow::Item {label,enabled:true,..} => Some((label.title.as_str(),menu.row_rects[i])),
+                _ => None,
+            }).collect();
+            let wanted = if zh { ["复制图片","全部折叠","全部展开"] } else { ["Copy Image","Collapse all","Expand all"] };
+            assert_eq!(items.iter().map(|x| x.0).collect::<Vec<_>>(), &wanted[..if extended {3} else {1}]);
+            let r = items[selection].1;
+            let xy = (r.x+r.w/2., r.y+r.h/2.);
+            app.on_mouse_move(xy.0,xy.1);
+            paint(app);
+            save(app,&format!("image-menu-{locale}-{name}"));
+            app.code_fake_sent(plugin);
+            click(app,xy);
+            app.on_mouse_move(0.,0.);
+            assert!(app.popup().is_none());
+        };
         let copy_graph = |app: &mut App, name: &str, dark: bool| {
-            use crate::app::input::context_menu::MenuCommand;
             let rect = app.hits.page_images[0].rect;
             let start = Instant::now();
             app.clipboard.copied_image = None;
-            app.context_click(rect.x + 18., rect.y + 42.);
-            app.run_menu_command(MenuCommand::CopyImage);
+            image_menu(app,name,0);
             while app.clipboard.copied_image.is_none() {
                 app.poll_copied_images();
                 assert!(start.elapsed() < limit, "Copy Image timed out: {name}");
@@ -1012,6 +1036,9 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                         "winc/render" => {
                             app.codescope_message(plugin, &body);
                             if body.contains($wanted) {
+                                if body.contains("\"relationships\"") && !body.contains("symbol-tree") {
+                                    draw_ready(&mut app);
+                                }
                                 settle_icons(&mut app);
                                 break body;
                             }
@@ -1022,6 +1049,68 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 }
             }};
         }
+        let press_named = |app:&mut App, id:&str| {
+            let rect=app.hits.plugin_page.iter().find(|(_,hit)| &*hit.id==id)
+                .unwrap_or_else(|| panic!("missing {id}")).0;
+            assert!(rect.x>=app.layout.plugin_panel.x && rect.right()<=app.layout.plugin_panel.right(), "clipped {id}");
+            app.code_fake_sent(plugin);
+            click(app,(rect.x+rect.w/2.,rect.y+rect.h/2.));
+            app.on_mouse_move(0.,0.);
+            app.code_fake_sent(plugin).into_iter().find(|msg| msg.contains("winc/click") && msg.contains(id))
+                .unwrap_or_else(||panic!("no click for {id}"))
+        };
+        app.palette=Arc::clone(&dark_palette);
+        for w in [256,336,624] {
+            send(&panel_size(&mut app,w,1040));
+            let shown=reader_frame!("center-file");
+            assert!(shown.contains("sampling.c") && shown.contains("L1"));
+            save(&app,&format!("source-on-{locale}-{w}"));
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("graph-file");
+            save(&app,&format!("graph-tools-{locale}-{w}"));
+            send(&press_named(&mut app,"graph-file"));
+            let hidden=reader_frame!("graph-file");
+            assert!(!hidden.contains("center-file"));
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("relationships");
+            save(&app,&format!("source-off-{locale}-{w}"));
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("graph-file");
+            send(&press_named(&mut app,"graph-file"));
+            reader_frame!("center-file");
+            send(&press_named(&mut app,"collapse-all"));
+            let closed=reader_frame!("reopen-graph");
+            assert!(closed.contains("center-file") && count_cards(&app)==1);
+            save(&app,&format!("folded-{locale}-{w}"));
+            send(&press_named(&mut app,"expand-all"));
+            reader_frame!("relationships");
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("relationships");
+        }
+        for (id,selection,label) in [("close-graph",1,"collapse"), ("reopen-graph",2,"expand")] {
+            let msg = if extended {
+                image_menu(&mut app,label,selection);
+                app.code_fake_sent(plugin).into_iter().find(|m| m.contains("winc/click") && m.contains(id))
+                    .unwrap_or_else(||panic!("image context menu did not send {id}"))
+            } else {
+                graph_click(&mut app,id,"")
+            };
+            send(&msg);
+            let frame = reader_frame!("relationships");
+            assert!(frame.contains("ProcessSensorCycle") && frame.contains("center-file"));
+            if selection==1 {
+                assert_eq!(count_cards(&app),1);
+            } else {
+                assert!(count_cards(&app)>2 && frame.contains("StartChannelConversion"));
+            }
+            save(&app,&format!("after-{label}-{locale}"));
+        }
+        send(&press_named(&mut app,"call-sites"));
+        let sites=reader_frame!("report-tree");
+        assert!(sites.contains("StartChannelConversion") && sites.contains("reference-"));
+        save(&app,&format!("sites-{locale}-624"));
+        send(&press_named(&mut app,"report-close"));
+        reader_frame!("relationships");
         for (view, expected) in [("outline","symbol-sort"), ("symbols","symbol-tree")] {
             let xy=button(&app,view);
             app.code_fake_sent(plugin);
@@ -1077,14 +1166,30 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         let doc_id=app.shown_panel_page().unwrap();
         app.focus_page_field(doc_id,"symbol-query".into());
         app.code_fake_sent(plugin);
-        app.insert_field_text("cycle process(");
+        app.insert_field_text("Power_gIpaMonitor");
+        app.flush_page_inputs();
+        let input=app.code_fake_sent(plugin).into_iter().find(|b|b.contains("winc/input")).unwrap();
+        send(&input);
+        let exact=reader_frame!("preview-symbol");
+        assert!(exact.contains("Power_gIpaMonitor") && !exact.contains("\"text\":\"Power_gIpaMonitorStartRx\""));
+        save(&app,&format!("exact-{locale}-624"));
+        send(&press_named(&mut app,"symbol-prefix"));
+        let prefix=reader_frame!("preview-symbol");
+        assert!(prefix.contains("Power_gIpaMonitorStartRx") && prefix.contains("Power_gIpaMonitorStartUs"));
+        save(&app,&format!("prefix-{locale}-624"));
+        send(&press_named(&mut app,"symbol-exact"));
+        reader_frame!("preview-symbol");
+        app.focus_page_field(doc_id,"symbol-query".into());
+        app.focused_page_field().unwrap().field.select_all();
+        app.code_fake_sent(plugin);
+        app.insert_field_text("ProcessSensorCycle(");
         app.flush_page_inputs();
         let typed=app.code_fake_sent(plugin).into_iter().find(|b|b.contains("winc/input")).unwrap();
         send(&typed);
         let result=reader_frame!("preview-symbol");
         assert!(result.contains("ProcessSensorCycle") && result.contains("relationships"));
         assert!(app.hits.plugin_page.iter().any(|(_,hit)| &*hit.id=="symbol-tree"));
-        assert_eq!(app.focused_page_field().unwrap().field.text(),"cycle process(");
+        assert_eq!(app.focused_page_field().unwrap().field.text(),"ProcessSensorCycle(");
         for (w,dark) in [(336,true),(594,false)] {
             app.palette=if dark{Arc::clone(&dark_palette)}else{Arc::clone(&light)};
             send(&panel_size(&mut app,w,1040));
@@ -1884,6 +1989,8 @@ fn codescope_040_shortcuts() {
         app.open_context_menu(MenuTarget::Editor(id), (360., 108.));
         paint(&mut app);
         let menu = &app.popup().unwrap().levels[0];
+        assert!(!menu.rows.iter().any(|row| matches!(row, PopupRow::Item {label,..}
+            if matches!(label.title.as_str(), "Collapse all" | "Expand all"))));
         let entries: Vec<_> = menu
             .rows
             .iter()

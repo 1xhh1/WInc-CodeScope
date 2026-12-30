@@ -30,6 +30,7 @@ pub struct Research {
     pub stamp: u64,
     pub title: String,
     pub path: bool,
+    pub sites: bool,
     pub page: usize,
     pub filter: RefFilter,
     pub due: Option<Instant>,
@@ -37,6 +38,24 @@ pub struct Research {
     job: Option<Job>,
 }
 impl Research {
+    pub(super) fn fill_sites(&mut self, text: Option<&str>) {
+        let Some(text) = text.filter(|s| s.len() <= MAX_TEXT) else {
+            self.result.partial = true;
+            return;
+        };
+        let starts = line_starts(text);
+        for entry in &mut self.result.rows {
+            let p = &entry.place;
+            if let Some(line) = row(text, &starts, p.line)
+                && let Some(byte) = byte_in_line(line, p.column)
+                && line[byte..].starts_with(&p.name)
+            {
+                entry.excerpt = source_excerpt(line, byte).trim().to_owned();
+            } else {
+                self.result.partial = true;
+            }
+        }
+    }
     pub fn shows(&self, access: Access) -> bool {
         self.path || self.filter.accepts(access)
     }
@@ -132,8 +151,59 @@ impl App {
         self.research.filter = filter;
         self.research.page = 0;
     }
+    fn call_sites(&mut self) {
+        use crate::index::references::Row;
+        let Some(center) = self.graph.center.as_ref() else {
+            return;
+        };
+        let roots = &self.graph.roots[Direction::Out.slot()];
+        let mut sites = Vec::new();
+        let mut partial = self.graph.clipped;
+        for &index in roots {
+            let node = &self.graph.nodes[index];
+            partial |= node.sites.is_empty();
+            let access = if node.is_macro {
+                Access::Macro
+            } else if node.call_site {
+                Access::Unresolved
+            } else {
+                Access::Call
+            };
+            sites.extend(node.sites.iter().map(|p| (p, access)));
+        }
+        sites.sort_by_key(|(p, _)| (p.line, p.column));
+        const MAX_SITES: usize = 1024;
+        partial |= sites.len() > MAX_SITES;
+        let rows = sites
+            .into_iter()
+            .take(MAX_SITES)
+            .map(|(p, access)| Row::new(p.clone(), access))
+            .collect();
+        self.next += 1;
+        self.research = Research {
+            stamp: self.next,
+            title: center.name.clone(),
+            sites: true,
+            result: Report {
+                rows,
+                partial,
+                examined: roots.len(),
+            },
+            ..Default::default()
+        };
+        if let Some(doc) = by_path(&self.docs, &center.path) {
+            self.research.fill_sites(Some(&doc.text));
+        } else if !self.research.result.rows.is_empty() {
+            self.ask(
+                "winc/readFile",
+                json!({"path":center.path,"unsaved":true}),
+                Waiting::Sites(self.research.stamp),
+            );
+        }
+    }
     pub(super) fn research_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
+            "call-sites" => self.call_sites(),
             "call-path" | "entry-points" => {
                 let Some(origin) = self.graph.center.clone() else {
                     self.no_symbol();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::index::browse::{Filter, Job, PAGE, Results, Row, outline};
+use crate::index::browse::{Filter, Job, Matching, PAGE, Results, Row, outline};
 use crate::symbols::{Extra, Kind};
 
 pub const FILTERS: [Option<Kind>; 8] = [
@@ -19,6 +19,12 @@ pub enum View {
     Outline,
 }
 
+pub struct PreviewChoices {
+    pub stamp: u64,
+    pub name: String,
+    pub targets: Vec<(Place, Option<String>)>,
+    pub selected: Option<usize>,
+}
 #[derive(Default)]
 pub struct Reader {
     pub mode: Option<View>,
@@ -32,7 +38,7 @@ pub struct Reader {
     pub auto: bool,
     pub chosen_by_user: bool,
     pub ty: Option<(String, Option<Place>)>,
-    pub ambiguous: Option<String>,
+    pub ambiguous: Option<PreviewChoices>,
     automatic: bool,
     enabled_follow: bool,
     pending_open: bool,
@@ -97,7 +103,9 @@ impl App {
     }
     fn reload_symbols(&mut self, typing: bool) {
         self.reader.invalidate();
-        self.clear_auto();
+        self.cancel(true);
+        self.preview = None;
+        self.reader.clear_context();
         self.reader.file = self
             .active
             .and_then(|(id, ..)| Some((id, self.docs.get(&id)?.revision)));
@@ -126,7 +134,7 @@ impl App {
         let filter = Filter {
             text: String::new(),
             kind: self.reader.filter().kind,
-            sort: 0,
+            ..Default::default()
         };
         self.reader.results = outline(doc, &filter);
         self.highlight_current();
@@ -282,10 +290,41 @@ impl App {
                     }
                 }
             }
+            "preview-choices" => {
+                let Some((stamp, index)) = p["item"].as_str().and_then(|id| id.split_once('-'))
+                else {
+                    return true;
+                };
+                let Some(choices) = self.reader.ambiguous.as_ref() else {
+                    return true;
+                };
+                let Ok(i) = index.parse::<usize>() else {
+                    return true;
+                };
+                if stamp.parse::<u64>().ok() != Some(choices.stamp)
+                    || i >= choices.targets.len().min(PAGE)
+                {
+                    return true;
+                }
+                let (place, ty) = choices.targets[i].clone();
+                let mut choices = self.reader.ambiguous.take().unwrap();
+                choices.selected = Some(i);
+                self.show_symbol(place, ty);
+                self.reader.ambiguous = Some(choices);
+            }
             "preview-type" => {
                 if let Some((_, Some(p))) = self.reader.ty.clone() {
                     self.show_symbol(p, None);
                 }
+            }
+            "symbol-exact" | "symbol-prefix" | "symbol-contains" if self.reader.visible() => {
+                let mode = match id {
+                    "symbol-prefix" => Matching::Prefix,
+                    "symbol-contains" => Matching::Contains,
+                    _ => Matching::Exact,
+                };
+                self.change_matching(mode);
+                return true;
             }
             "only-variables" | "only-functions" | "only-macros" if self.reader.visible() => {
                 let kind = match id {
@@ -334,6 +373,14 @@ impl App {
         self.render();
         true
     }
+    fn change_matching(&mut self, matching: Matching) {
+        let f = &mut self.reader.filters[usize::from(self.reader.mode == Some(View::Outline))];
+        if !f.expression().1.starts_with('?') && f.matching != matching {
+            f.matching = matching;
+            self.reload_symbols(true);
+            self.render();
+        }
+    }
     pub(super) fn reader_event(&mut self, method: &str, p: &Value) {
         let Some(mode) = self.reader.mode else { return };
         let query = self.reader.query_id();
@@ -367,11 +414,17 @@ impl App {
                 };
                 self.select_symbol(i);
             }
+            ("symbol-match", "winc/change") => {
+                if let Some(&mode) = val.as_u64().and_then(|i| Matching::ALL.get(i as usize)) {
+                    self.change_matching(mode);
+                }
+                return;
+            }
             ("symbol-filter", "winc/change") => {
                 let Some(k) = val.as_u64().and_then(|n| FILTERS.get(n as usize)) else {
                     return;
                 };
-                filter.kind = *k;
+                filter.select_kind(*k);
                 self.reload_symbols(true);
             }
             ("symbol-sort", "winc/change") if mode == View::Outline => {
@@ -479,6 +532,9 @@ impl App {
             }
             candidates.extend(functions.into_iter().map(|p| (p, None)));
         }
+        if let Some(map) = &self.profiles.map {
+            candidates.retain(|(p, _)| map.state(p) != crate::preproc::State::Off);
+        }
         if let Some((place, ty)) = candidates.iter().find(|(p, _)| p.same(&at)).cloned() {
             self.show_symbol(place, ty);
         } else if candidates.len() == 1 {
@@ -487,7 +543,16 @@ impl App {
         } else if candidates.len() > 1 {
             self.reader.automatic = true;
             self.graph_preview = self.panel == Panel::Graph;
-            self.reader.ambiguous = Some(name.into());
+            candidates.sort_by(|(a, _), (b, _)| {
+                (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column))
+            });
+            self.preview_id = self.preview_id.wrapping_add(1);
+            self.reader.ambiguous = Some(PreviewChoices {
+                stamp: self.preview_id,
+                name: name.into(),
+                targets: candidates,
+                selected: None,
+            });
         }
     }
 }

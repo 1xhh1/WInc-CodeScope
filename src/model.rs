@@ -234,6 +234,9 @@ pub struct Graph {
     pub source: [String; 2],
     pub inferred: [bool; 2],
     pub clipped: bool,
+    pub collapsed: bool,
+    pub auto_expanded: bool,
+    pub expanding: Option<(usize, std::time::Instant)>,
 }
 impl Graph {
     pub fn populate(&mut self, parent: Option<usize>, dir: Direction, hits: Vec<Hit>, label: &str) {

@@ -38,6 +38,7 @@ def exercise(exe, base, locale):
     root = base / "project"
     main = put(root, "src/main.c", "void Run(void){ PowerCycle(); }\nint stale;\n")
     power = put(root, "src/power.c", "void PowerCycle(void){}\nvoid CyclePower(void){}\n")
+    monitor = put(root, "src/power_monitor.c", "int Power_gIpaMonitor;\nint Power_gIpaMonitorStartRx;\nint Power_gIpaMonitorStartUs;\n")
     header = put(root, "include/power.h", "#define MAX_POWER 7\ntypedef struct {int v;} Motor;\nextern Motor g_motor;\n")
     state = snapshot(1, main, "Run", text="void Run(void){ PowerCycle(); }\nint unsaved;\n")
     with host(base, root, exe, locale=locale) as h:
@@ -60,6 +61,28 @@ def exercise(exe, base, locale):
         h.click("only-variables")
         h.take("winc/render", lambda _: node(h,"symbol-filter")["value"] == 0)
         assert {s["text"] for s in node(h,"symbol-tree")["items"]} == labels
+        assert node(h,"symbol-exact")["subtle"] is False
+        assert query(h, "$Power_gIpaMonitor", monitor) == ["Power_gIpaMonitor"]
+        assert node(h, "symbol-filter")["value"] == 5
+        for partial in ("$Power_gIpaMon", "$power_gIpaMonitor"):
+            h.send("winc/input", dict(page="explore", id="symbol-query", value=partial))
+            h.take("winc/render", lambda _: ("没有同名符号" if zh else "No exact match") in h.screen)
+            assert not node(h, "symbol-tree") and not node(h, "preview-symbol")
+        assert query(h, "$Power_gIpaMonitor", monitor) == ["Power_gIpaMonitor"]
+        h.click("symbol-prefix")
+        read = h.take("winc/readFile")
+        assert Path(read["params"]["path"]) == monitor
+        h.send(id=read["id"], result={"text": monitor.read_text(encoding="utf8")})
+        h.take("winc/render", lambda _: node(h, "symbol-tree") and ("工作区文件" if zh else "Workspace file") in h.screen)
+        assert [item["text"] for item in node(h, "symbol-tree")["items"]] == [
+            "Power_gIpaMonitor", "Power_gIpaMonitorStartRx", "Power_gIpaMonitorStartUs"]
+        h.send("winc/pageResized", dict(page="explore", width=256, height=800))
+        h.take("winc/render", lambda _: node(h, "symbol-match") and node(h,"symbol-match")["value"] == 1)
+        h.send("winc/change", dict(page="explore",id="symbol-match",property="value",value=2))
+        read = h.take("winc/readFile")
+        h.send(id=read["id"], result={"text": monitor.read_text(encoding="utf8")})
+        h.take("winc/render", lambda _: node(h, "symbol-tree") and ("工作区文件" if zh else "Workspace file") in h.screen)
+        assert node(h, "symbol-match")["value"] == 2
         assert query(h, "power cycle(", power) == ["PowerCycle", "CyclePower"]
         for key, name in [("down", "CyclePower"), ("up", "PowerCycle")]:
             h.send("winc/key", dict(page="explore", id="symbol-query", key=key))
@@ -111,6 +134,10 @@ def exercise(exe, base, locale):
         start(h, state, "已读取本地索引" if zh else "Index loaded")
         h.click("symbols")
         h.take("winc/render", lambda _: node(h, "symbol-tree"))
+        h.send("winc/pageResized", dict(page="explore", width=624, height=950))
+        h.take("winc/render", lambda _: node(h, "symbol-contains"))
+        h.click("symbol-contains")
+        h.take("winc/render", lambda _: node(h, "symbol-contains")["subtle"] is False)
         assert set(query(h, "$motor", header)) == {"g_motor", "Motor.v"}
         assert query(h, "$g_motor", header) == ["g_motor"]
         assert node(h, "preview-type")
@@ -138,6 +165,10 @@ def exercise(exe, base, locale):
         h.click("symbols")
         h.take("winc/render", lambda _: node(h, "symbol-tree"))
         assert ("类型、变量" if zh else "include types") in h.screen
+        h.send("winc/pageResized", dict(page="explore", width=624, height=950))
+        h.take("winc/render", lambda _: node(h, "symbol-contains"))
+        h.click("symbol-contains")
+        h.take("winc/render", lambda _: node(h, "symbol-contains")["subtle"] is False)
         assert query(h, "power cycle(", power) == ["PowerCycle", "CyclePower"]
         h.click("reindex")
         h.take("winc/render", lambda _: node(h, "index-progress"))

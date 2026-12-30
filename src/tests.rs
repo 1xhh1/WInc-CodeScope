@@ -522,6 +522,8 @@ fn panel_actions_have_labels_and_visible_states_in_both_languages() {
                 if ![
                     "references",
                     "preview-references",
+                    "auto-preview",
+                    "call-sites",
                     "call-path",
                     "entry-points",
                 ]
@@ -783,7 +785,10 @@ fn maximized_graph_uses_available_rows_and_wraps_the_whole_identifier() {
     assert_eq!(visible_cards(&split).len(), 9);
     click(&mut a, "maximize-graph");
     let tall = current_diagram(&a);
-    assert_eq!(tall["height"], 881);
+    assert_eq!(tall["height"], 881 - 32);
+    click(&mut a, "graph-file");
+    assert_eq!(current_diagram(&a)["height"], 881);
+    click(&mut a, "graph-file");
     let titles = visible_cards(&tall);
     assert_eq!(titles.len(), 15);
     assert_eq!(
@@ -801,7 +806,7 @@ fn maximized_graph_uses_available_rows_and_wraps_the_whole_identifier() {
         json!({"page":"explore","height":550}),
     ));
     let short = current_diagram(&a);
-    assert_eq!(short["height"], 497);
+    assert_eq!(short["height"], 497 - 32);
     assert_eq!(visible_cards(&short).len(), 9);
     a.receive(&event(
         "winc/pageMoved",
@@ -2193,4 +2198,203 @@ fn rust_and_c_have_distinct_external_names() {
             expected
         );
     }
+}
+
+#[test]
+fn center_file_uses_pinned_definition_and_persists_across_filter_reset() {
+    let mut a = App::default();
+    a.opened = true;
+    let filename = "power_communication_接口_long_definition_module.c";
+    for (id, path, text) in [
+        (1, filename, "\n\nvoid Monitor(void) {}"),
+        (2, "other.c", "void Other(void) { Monitor(); }"),
+    ] {
+        a.docs.insert(
+            id,
+            Doc::new(&format!("D:/work/{path}"), "c", text.into(), 1),
+        );
+    }
+    a.active = Some((1, 3, 7));
+    a.refresh();
+    click(&mut a, "lock");
+    a.active = Some((2, 1, 8));
+    a.refresh();
+    let epoch = a.epoch;
+    let location = |a: &App| {
+        crate::ui::render(a)
+            .into_iter()
+            .find(|v| v["id"] == "center-file")
+    };
+    for width in [256, 336, 684] {
+        a.width = width;
+        let bar = location(&a).unwrap();
+        assert_eq!(bar["tooltip"], format!("D:/work/{filename}:3"));
+        assert!(bar["spans"][1]["text"].as_str().unwrap().ends_with(".c"));
+        assert_eq!(bar["spans"][2]["text"], "  ·  L3");
+        assert_eq!(bar["spans"][1]["link"], format!("loc-{epoch}-root"));
+        click(&mut a, "graph-file");
+        assert!(location(&a).is_none());
+        assert!(
+            !current_diagram(&a)["source"]
+                .as_str()
+                .unwrap()
+                .contains("module.c")
+        );
+        click(&mut a, "graph-file");
+        assert_eq!(a.epoch, epoch);
+    }
+    click(&mut a, "layout");
+    click(&mut a, "graph-file");
+    click(&mut a, "graph-clear");
+    assert!(location(&a).is_none());
+    let saved = serde_json::to_value(&a.options).unwrap();
+    assert_eq!(saved["hide_center_file"], true);
+    let mut old = saved;
+    old.as_object_mut().unwrap().remove("hide_center_file");
+    assert!(
+        !serde_json::from_value::<crate::app::GraphOptions>(old)
+            .unwrap()
+            .hide_center_file
+    );
+}
+#[test]
+fn global_actions_keep_center_and_respect_direction_filters_depth_and_cycles() {
+    let mut a = App::default();
+    a.opened = true;
+    a.docs.insert(1, Doc::new("D:/work/main.c","c",
+        "void Center(){ A(); A(); Ignore(); printf(\"hi\"); }\nvoid A(){ B(); Center(); }\nvoid B(){ C(); }\nvoid C(){ D(); }\nvoid D(){}\nvoid Ignore(){}\nvoid Parent(){ Center(); }\nvoid Start(){ Parent(); }".into(),1));
+    a.active = Some((1, 1, 7));
+    a.options.exclude = "Ignore".into();
+    a.refresh();
+    click(&mut a, "outgoing");
+    let center = a.graph.center.clone();
+    let epoch = a.epoch;
+    a.options.levels = 2;
+    click(&mut a, "collapse-all");
+    assert!(a.graph.collapsed);
+    let panel = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(panel.contains("reopen-graph") && panel.contains("relationships"));
+    let folded = current_diagram(&a);
+    assert!(visible_cards(&folded).is_empty());
+    let spots = folded["hotspots"].as_array().unwrap();
+    assert_eq!(
+        spots
+            .iter()
+            .filter(|s| s["contextMenu"] == true)
+            .map(|s| s["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["close-graph", "reopen-graph"]
+    );
+    click(&mut a, "reopen-graph");
+    assert!(!a.graph.collapsed);
+    let view = current_diagram(&a);
+    let mut visible = visible_cards(&view)
+        .iter()
+        .map(|&i| a.graph.nodes[i].hit.place.name.as_str())
+        .collect::<Vec<_>>();
+    visible.sort_unstable();
+    assert_eq!(visible, ["A", "B", "C", "Center"]);
+    assert!(a.graph.nodes.iter().any(|n| n.looped && !n.expanded));
+    assert!(
+        a.graph
+            .nodes
+            .iter()
+            .all(|n| n.dir != Direction::In || !n.expanded)
+    );
+    assert_eq!(a.graph.center, center);
+    assert_eq!(a.epoch, epoch);
+    let size = a.graph.nodes.len();
+    click(&mut a, "collapse-all");
+    assert!(a.graph.nodes.iter().all(|n| !n.expanded));
+    click(&mut a, "expand-all");
+    assert_eq!(a.graph.nodes.len(), size);
+    assert_eq!(current_diagram(&a), view);
+    click(&mut a, "both");
+    click(&mut a, "expand-all");
+    assert!(a.graph.nodes.iter().any(|n| n.hit.place.name == "Start"));
+    click(&mut a, "call-sites");
+    assert_eq!(a.research.visible(), 2);
+    let rows = &a.research.result.rows;
+    assert_eq!((rows[0].place.column, rows[1].place.column), (16, 21));
+    assert!(
+        rows.iter()
+            .all(|r| r.place.name == "A" && r.excerpt.contains("A(); A();"))
+    );
+    let jump = format!("reference-{}-1", a.research.stamp);
+    click(&mut a, "report-close");
+    click(&mut a, &jump);
+    assert!(!a.outbox.iter().any(|m| m["method"] == "winc/openFile"));
+}
+#[test]
+fn expanding_large_graph_yields_and_collapse_interrupts_it() {
+    let mut a = App::default();
+    a.opened = true;
+    let mut code = "void Center(){".to_owned();
+    for i in 0..60 {
+        code.push_str(&format!("f{i}();"));
+    }
+    code.push_str("}\n");
+    for i in 0..60 {
+        code.push_str(&format!("void f{i}(){{ Leaf(); }}\n"));
+    }
+    code.push_str("void Leaf(){}");
+    a.docs.insert(1, Doc::new("D:/work/large.c", "c", code, 1));
+    a.active = Some((1, 1, 7));
+    a.refresh();
+    a.options.levels = 1;
+    click(&mut a, "expand-all");
+    assert!(a.graph.expanding.is_some());
+    assert!(a.graph.nodes.len() <= 72);
+    click(&mut a, "collapse-all");
+    assert!(a.graph.expanding.is_none());
+    click(&mut a, "expand-all");
+    for _ in 0..12 {
+        if let Some((i, _)) = a.graph.expanding {
+            a.graph.expanding = Some((i, std::time::Instant::now()));
+            a.tick();
+        }
+    }
+    assert!(a.graph.expanding.is_none());
+    assert_eq!(a.graph.nodes.len(), 120);
+    assert_eq!(a.graph.nodes.iter().filter(|n| n.expanded).count(), 60);
+}
+#[test]
+fn preview_candidates_switch_in_place_and_reject_stale_rows() {
+    let mut a = App::default();
+    a.opened = true;
+    for (id, file, text) in [
+        (1, "main", "void Run(){ CLI_write(); }"),
+        (2, "board", "void CLI_write(){Fast();}"),
+        (3, "test", "void CLI_write(){Mock();}"),
+    ] {
+        a.docs.insert(
+            id,
+            Doc::new(&format!("D:/work/{file}.c"), "c", text.into(), 1),
+        );
+    }
+    a.active = Some((1, 1, 7));
+    a.refresh();
+    click(&mut a, "lock");
+    a.active = Some((1, 1, 15));
+    click(&mut a, "auto-preview");
+    let choices = a.reader.ambiguous.as_ref().unwrap();
+    assert_eq!(choices.targets.len(), 2);
+    let stamp = choices.stamp;
+    assert!(a.preview.is_none());
+    for (i, file) in [(0, "board.c"), (1, "test.c")] {
+        a.receive(&event(
+            "winc/click",
+            json!({"page":"explore","id":"preview-choices","item":format!("{stamp}-{i}")}),
+        ));
+        assert_eq!(a.preview.as_ref().unwrap().hit.place.file(), file);
+        assert_eq!(a.reader.ambiguous.as_ref().unwrap().selected, Some(i));
+        assert_eq!(a.graph.center.as_ref().unwrap().name, "Run");
+    }
+    click(&mut a, "close");
+    a.receive(&event(
+        "winc/click",
+        json!({"page":"explore","id":"preview-choices","item":format!("{stamp}-0")}),
+    ));
+    assert!(a.preview.is_none() && a.reader.ambiguous.is_none());
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
 }

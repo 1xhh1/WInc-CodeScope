@@ -19,23 +19,36 @@ pub struct Results {
     pub total: usize,
     pub error: bool,
 }
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matching {
+    #[default]
+    Exact,
+    Prefix,
+    Contains,
+}
+impl Matching {
+    pub const ALL: [Self; 3] = [Self::Exact, Self::Prefix, Self::Contains];
+}
+
 #[derive(Default, Clone)]
 pub struct Filter {
+    pub matching: Matching,
     pub text: String,
     pub kind: Option<Kind>,
     pub sort: usize,
 }
-struct Query {
-    words: Vec<String>,
-    kind: Option<Kind>,
-    regex: Option<regex::Regex>,
-}
-impl Query {
-    fn parse(f: &Filter) -> Option<Self> {
-        let s = f.text.trim();
-        if s.len() > 512 {
-            return None;
+impl Filter {
+    pub fn select_kind(&mut self, kind: Option<Kind>) {
+        // A manual picker change supersedes the shorthand in the input.
+        let (current, term) = self.expression();
+        if current != kind && self.text.trim() != term {
+            self.text = term.to_owned();
         }
+        self.kind = kind;
+    }
+    // Strip kind syntax before deciding whether the rest is a regex or literal.
+    pub fn expression(&self) -> (Option<Kind>, &str) {
+        let s = self.text.trim();
         let (kind, body) = if let Some(s) = s.strip_prefix('#') {
             (Some(Kind::Macro), s)
         } else if let Some(s) = s.strip_prefix('@') {
@@ -47,8 +60,24 @@ impl Query {
         {
             (Some(Kind::Function), s)
         } else {
-            (f.kind, s)
+            (self.kind, s)
         };
+        (kind, body.trim())
+    }
+}
+
+struct Query<'a> {
+    literal: Option<(&'a str, Matching)>,
+    words: Vec<String>,
+    kind: Option<Kind>,
+    regex: Option<regex::Regex>,
+}
+impl<'a> Query<'a> {
+    fn parse(f: &'a Filter) -> Option<Self> {
+        if f.text.trim().len() > 512 {
+            return None;
+        }
+        let (kind, body) = f.expression();
         let regex = body
             .strip_prefix('?')
             .map(|pattern| {
@@ -60,12 +89,19 @@ impl Query {
             })
             .transpose()
             .ok()?;
-        let words = if regex.is_some() {
+        let literal = (regex.is_none() && !body.is_empty() && f.matching != Matching::Contains)
+            .then_some((body, f.matching));
+        let words = if regex.is_some() || literal.is_some() {
             vec![]
         } else {
             body.split_whitespace().map(str::to_lowercase).collect()
         };
-        Some(Self { kind, words, regex })
+        Some(Self {
+            kind,
+            words,
+            regex,
+            literal,
+        })
     }
     fn score(&self, name: &str, kind: Kind, buf: &mut String) -> Option<u8> {
         if let Some(k) = self.kind
@@ -76,6 +112,13 @@ impl Query {
         }
         if let Some(re) = &self.regex {
             return re.is_match(name).then_some(0);
+        }
+        if let Some((term, mode)) = self.literal {
+            return if name == term {
+                Some(0)
+            } else {
+                (mode == Matching::Prefix && name.starts_with(term)).then_some(1)
+            };
         }
         let Some(first) = self.words.first() else {
             return Some(0);
@@ -381,6 +424,7 @@ mod tests {
                 editors,
                 &Filter {
                     text: s.into(),
+                    matching: Matching::Contains,
                     ..Default::default()
                 },
                 &AtomicBool::new(false),
@@ -408,6 +452,71 @@ mod tests {
         assert_eq!(q("main.c", &snapshot).total, 1);
     }
     #[test]
+    fn exact_is_case_sensitive_and_never_falls_back_to_fragments() {
+        let mut t = Catalog::default();
+        let source = "int Power_gIpaMonitor;\nint Power_gIpaMonitorStartRx;\nint Power_gIpaMonitorStartUs;\nint power_gIpaMonitor;\nint Aux_Power_gIpaMonitor;";
+        insert(&mut t, "D:/work/power.c", source);
+        insert(&mut t, "D:/work/power.h", "extern int Power_gIpaMonitor;");
+        t.finish();
+        let mut d = Doc::new("D:/work/power.c", "c", source.into(), 2);
+        d.parse();
+        for (text, matching, count, project_count) in [
+            ("Power_gIpaMonitor", Matching::Exact, 1, 2),
+            ("$Power_gIpaMonitor", Matching::Exact, 1, 2),
+            ("POWER_gIpaMonitor", Matching::Exact, 0, 0),
+            ("Power_gIpaMon", Matching::Exact, 0, 0),
+            ("Power_gIpaMonitor", Matching::Prefix, 3, 4),
+            ("Power_gIpaMonitor", Matching::Contains, 5, 6),
+            ("?^Power_gIpaMonitor$", Matching::Exact, 2, 3),
+            ("$?^Power_gIpaMonitorStart", Matching::Prefix, 2, 2),
+        ] {
+            let f = Filter {
+                text: text.into(),
+                matching,
+                kind: Some(Kind::Variable),
+                ..Default::default()
+            };
+            assert_eq!(outline(Some(&d), &f).total, count, "{text}");
+            let found = project(&t, &[], &f, &AtomicBool::new(false)).unwrap();
+            assert_eq!(found.total, project_count, "{text}");
+        }
+        let f = Filter {
+            text: "Power_gIpaMonitor".into(),
+            ..Default::default()
+        };
+        let hits = project(&t, &[], &f, &AtomicBool::new(false)).unwrap();
+        assert_eq!(hits.total, 2);
+        assert!(hits.rows.iter().all(|r| r.at.name == "Power_gIpaMonitor"));
+        let mut unsaved = Doc::new(
+            "D:/work/power.c",
+            "c",
+            "int Power_gIpaMonitorStartRx;".into(),
+            3,
+        );
+        unsaved.parse();
+        let editors: Vec<_> = editor_rows(&unsaved, false).collect();
+        let found = project(&t, &editors, &f, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.total, 1);
+        assert_eq!(found.rows[0].at.file(), "power.h");
+    }
+    #[test]
+    fn choosing_a_kind_overrides_search_shorthand() {
+        for (text, term) in [
+            ("$Monitor", "Monitor"),
+            ("#State", "State"),
+            ("@Type", "Type"),
+            ("Run(", "Run"),
+            ("$?^Var", "?^Var"),
+        ] {
+            let mut filter = Filter {
+                text: text.into(),
+                ..Filter::default()
+            };
+            filter.select_kind(Some(Kind::Constant));
+            assert_eq!(filter.expression(), (Some(Kind::Constant), term));
+        }
+    }
+    #[test]
     fn query_bounds_and_cancel() {
         let mut t = Catalog::default();
         let mut source = (0..1001)
@@ -418,6 +527,7 @@ mod tests {
         t.finish();
         let f = Filter {
             text: "counter".into(),
+            matching: Matching::Contains,
             ..Default::default()
         };
         let data = project(&t, &[], &f, &AtomicBool::new(false)).unwrap();

@@ -39,6 +39,7 @@ enum Waiting {
     Mark,
     References,
     ReferencesAt(Place),
+    Sites(u64),
     Path(Place),
     Definition { start: Instant, full: bool },
     Pick(Vec<Place>),
@@ -255,6 +256,7 @@ impl App {
             .into_iter()
             .chain(self.index.due)
             .chain(self.project.due)
+            .chain(self.graph.expanding.map(|(_, due)| due))
             .chain(self.index.save_due)
             .chain(self.reader.due)
             .chain(self.research.due)
@@ -285,6 +287,12 @@ impl App {
                 "winc/notify",
                 json!({"message":self.lang.text("Language server timed out. Showing local results.", "语言服务响应超时，继续显示本地结果")}),
             );
+            self.render();
+        }
+        if let Some((cursor, due)) = self.graph.expanding
+            && due <= now
+        {
+            self.expand_batch(cursor);
             self.render();
         }
         if self.project.due.is_some_and(|t| t <= now) {
@@ -541,6 +549,7 @@ impl App {
             "winc/pageClosed" if self.opened => {
                 self.save_project();
                 self.opened = false;
+                self.graph.expanding = None;
                 self.update_conditions();
                 self.research = Research::default();
                 self.candidates = None;
@@ -795,6 +804,10 @@ impl App {
     }
     fn restore_paths(&mut self) {
         if self.loading {
+            return;
+        }
+        if self.graph.collapsed {
+            self.restore.clear();
             return;
         }
         self.expand_levels();
@@ -1159,6 +1172,14 @@ impl App {
                     );
                 }
                 self.jump(hit.place);
+                return;
+            }
+            Waiting::Sites(stamp) => {
+                if self.research.sites && self.research.stamp == stamp {
+                    self.research
+                        .fill_sites(r["text"].as_str().map(|s| s.trim_start_matches('\u{feff}')));
+                    self.render();
+                }
                 return;
             }
             Waiting::Read => {
@@ -1566,6 +1587,7 @@ impl App {
         self.render();
     }
     fn expand(&mut self, i: usize, open: bool) {
+        self.graph.expanding = None;
         let node = &mut self.graph.nodes[i];
         if open && !node.expandable(&self.docs) {
             return;
@@ -1663,6 +1685,7 @@ impl App {
     fn open_hit(&mut self, mut hit: Hit) {
         self.cancel(true);
         self.preview = None;
+        self.reader.clear_context();
         hit.resolve_open(&self.docs);
         if hit.encoded.is_some() {
             self.ask(

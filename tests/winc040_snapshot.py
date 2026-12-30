@@ -14,6 +14,7 @@ parser.add_argument("--editor-exe", type=Path)
 parser.add_argument("--zip", type=Path, help="Test Winc's installer in a disposable directory")
 parser.add_argument("--editor-zip", type=Path)
 parser.add_argument("--updates", type=Path, help="Fixture made by release_smoke.py --old 0.3.10 --fixture")
+parser.add_argument("--image-menu", action="store_true", help="Apply the optional image menu patch to the test host")
 args = parser.parse_args()
 DIR.mkdir(exist_ok=True, parents=True)
 exe = args.exe.resolve(strict=True)
@@ -105,7 +106,7 @@ impl App {
 }
 """)
 include(snapshot, (ROOT / "tests/host/winc040_snapshot.rs").read_text(encoding="utf8"))
-out = DIR / "screens"
+out = DIR / ("screens-menu" if args.image_menu else "screens")
 out.mkdir(exist_ok=True)
 env = dict(os.environ, RUSTUP_TOOLCHAIN=os.environ.get("RUSTUP_TOOLCHAIN","stable"), CODESCOPE_PACKAGE_EXE=str(exe), CODESCOPE_EDITOR_EXE=str(args.editor_exe.resolve(strict=True) if args.editor_exe else exe), CODESCOPE_TEST_PNG=str(out),
            CARGO_TARGET_DIR=str(DIR / "target"), CARGO_PROFILE_TEST_DEBUG="0",
@@ -113,6 +114,7 @@ env = dict(os.environ, RUSTUP_TOOLCHAIN=os.environ.get("RUSTUP_TOOLCHAIN","stabl
 env.pop("CODESCOPE_INSTALL_ZIP", None)
 env.pop("CODESCOPE_INSTALL_EDITOR_ZIP", None)
 env.pop("CODESCOPE_BASELINE_035", None)
+env.pop("CODESCOPE_IMAGE_MENU", None)
 if args.zip or args.editor_zip:
     if not (args.zip and args.editor_zip and args.editor_exe):
         parser.error("Provide --zip, --editor-zip and --editor-exe together")
@@ -144,9 +146,24 @@ if args.updates:
         assert b"1 passed" in run.stdout
     sys.exit(0)
 skip = [] if args.zip else ["--skip", "codescope_040_install_archives"]
-result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
+patch = ROOT / "tests/host/winc040-image-menu.patch"
+originals = {}
+try:
+    if args.image_menu:
+        import re
+        env["CODESCOPE_IMAGE_MENU"] = "1"
+        for filename in re.findall(r"^--- a/(crates/winc-app/src/[\w/]+\.rs)$", patch.read_text("utf8"), re.M):
+            path = DIR / filename
+            originals[path] = path.read_bytes()
+            path.write_text(path.read_text("utf8"), encoding="utf8", newline="\n")
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index",
+                        "--directory=" + DIR.relative_to(ROOT).as_posix(), patch], cwd=ROOT, check=True)
+    result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
                          "--lib", "codescope_040_", "--", "--nocapture","--test-threads=1", *skip],
                         env=env, cwd=DIR, stdout=subprocess.PIPE)
+finally:
+    for path, data in originals.items():
+        path.write_bytes(data)
 print(result.stdout.decode("utf-8"))
 result.check_returncode()
 assert (b"6 passed" if args.zip else b"5 passed") in result.stdout

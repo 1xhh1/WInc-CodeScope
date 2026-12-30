@@ -5,6 +5,8 @@ pub struct GraphOptions {
     #[serde(skip)]
     pub visible: bool,
     pub exclude: String,
+    #[serde(default)]
+    pub hide_center_file: bool,
     pub hide_macros: bool,
     pub resolved_only: bool,
     pub levels: usize,
@@ -29,36 +31,78 @@ impl App {
                         .map_or(p.name == s, |prefix| p.name.starts_with(prefix))
                 }))
     }
-    pub(super) fn expand_levels(&mut self) {
-        if self.options.levels == 0 {
+    pub(super) fn fold_all(&mut self, open: bool) {
+        if !self.opened || self.graph.center.is_none() {
+            self.send("winc/notify",json!({"message":self.lang.text("Open the CodeScope call graph first.", "请先打开 CodeScope 调用图。")}));
             return;
         }
-        let mut i = 0;
+        self.restore.clear();
+        self.graph.expanding = None;
+        self.graph.collapsed = !open;
+        self.chooser = None;
+        self.selected = None;
+        self.offsets = [0; 2];
+        for node in &mut self.graph.nodes {
+            node.expanded = false;
+        }
+        if open && !self.loading {
+            self.graph.auto_expanded = true;
+            self.expand_batch(0);
+        }
+        self.render();
+    }
+
+    pub(super) fn expand_levels(&mut self) {
+        if !self.graph.auto_expanded && self.options.levels > 0 {
+            self.graph.auto_expanded = true;
+            self.expand_batch(0);
+        }
+    }
+
+    // Iterate in graph order, including newly populated children. Yield to
+    // cursor changes and collapse clicks instead of queuing one LSP call per node.
+    pub(super) fn expand_batch(&mut self, mut i: usize) {
+        self.graph.expanding = None;
+        if self.graph.collapsed || self.options.levels == 0 {
+            return;
+        }
+        let start = Instant::now();
+        let mut reads = 0;
         while i < self.graph.nodes.len() && i < MAX_BRANCHES {
+            if reads >= 12 || start.elapsed() >= Duration::from_millis(8) {
+                self.graph.expanding = Some((i, Instant::now() + Duration::from_millis(12)));
+                break;
+            }
             let n = &self.graph.nodes[i];
             if n.depth <= self.options.levels
-                && !n.loaded
-                && n.indexed
+                && self.focus.is_none_or(|dir| dir == n.dir)
+                && n.parent.is_none_or(|p| self.graph.nodes[p].expanded)
                 && n.expandable(&self.docs)
+                && (n.loaded || n.indexed)
                 && !(self.options.unique
-                    && self.graph.nodes[..i]
-                        .iter()
-                        .any(|prev| prev.dir == n.dir && prev.hit.place.same(&n.hit.place)))
+                    && self.graph.nodes[..i].iter().any(|prev| {
+                        prev.dir == n.dir && prev.expanded && prev.hit.place.same(&n.hit.place)
+                    }))
             {
-                let dir = n.dir;
-                let q = Query {
-                    id: 0,
-                    rev: 0,
-                    target: n.hit.place.clone(),
-                    server: String::new(),
-                    parent: Some(i),
-                };
-                self.graph.nodes[i].expanded = true;
-                self.fallback_one(
-                    &q,
-                    dir,
-                    Fallback::Unavailable(self.lang.text("Workspace index", "工程索引")),
-                );
+                if n.loaded {
+                    self.graph.nodes[i].expanded = true;
+                } else {
+                    let dir = n.dir;
+                    let q = Query {
+                        id: 0,
+                        rev: 0,
+                        target: n.hit.place.clone(),
+                        server: String::new(),
+                        parent: Some(i),
+                    };
+                    self.graph.nodes[i].expanded = true;
+                    self.fallback_one(
+                        &q,
+                        dir,
+                        Fallback::Unavailable(self.lang.text("Workspace index", "工程索引")),
+                    );
+                    reads += 1;
+                }
             }
             i += 1;
         }
@@ -79,8 +123,17 @@ impl App {
                 }
                 return true;
             }
+            "collapse-all" | "expand-all" | "close-graph" | "reopen-graph" => {
+                self.fold_all(matches!(id, "expand-all" | "reopen-graph"));
+                return true;
+            }
             "graph-options" => {
                 self.options.visible = !self.options.visible;
+                self.render();
+                return true;
+            }
+            "graph-file" => {
+                self.options.hide_center_file ^= true;
                 self.render();
                 return true;
             }
@@ -92,6 +145,7 @@ impl App {
             "graph-clear" => {
                 self.options = GraphOptions {
                     visible: true,
+                    hide_center_file: self.options.hide_center_file,
                     ..Default::default()
                 }
             }
