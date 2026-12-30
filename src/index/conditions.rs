@@ -2,22 +2,26 @@
 use super::*;
 use crate::preproc::{Branches, State};
 
+type Ranges = HashMap<String, Vec<(u32, State)>>;
+
 #[derive(Default)]
 pub struct Conditions {
-    ranges: HashMap<String, Vec<(u32, State)>>,
+    disk: Arc<Ranges>,
+    editors: Ranges,
     pub partial: bool,
 }
 impl Conditions {
     pub fn state(&self, p: &Place) -> State {
-        let Some(rows) = self.ranges.get(&key(&p.path)) else {
+        let path = key(&p.path);
+        let Some(rows) = self.editors.get(&path).or_else(|| self.disk.get(&path)) else {
             return State::On;
         };
         let i = rows.partition_point(|(n, _)| *n <= p.line as u32);
         if i == 0 { State::On } else { rows[i - 1].1 }
     }
-    fn add(&mut self, path: &str, text: &str, flags: &str) {
+    fn spans(text: &str, flags: &str) -> Vec<(u32, State)> {
         if !text.contains('#') {
-            return;
+            return Vec::new();
         }
         let mut prev = State::On;
         let mut spans = vec![];
@@ -27,9 +31,7 @@ impl Conditions {
                 prev = s;
             }
         }
-        if !spans.is_empty() {
-            self.ranges.insert(key(path), spans);
-        }
+        spans
     }
     pub fn filter(&self, relations: &mut Vec<Relation>) -> bool {
         let mut unknown = self.partial;
@@ -86,7 +88,9 @@ impl Task {
     }
 }
 impl Index {
-    pub fn conditions(&self, docs: &Docs, flags: String) -> Task {
+    pub fn conditions(&self, docs: &Docs, flags: String, previous: Option<&Conditions>) -> Task {
+        // Editing a buffer only replaces transient ranges. Never retain its text.
+        let base = previous.map(|c| (c.disk.clone(), c.partial));
         let table = self.table.clone();
         let opened: Vec<_> = docs
             .values()
@@ -102,17 +106,29 @@ impl Index {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Conditions::default();
-            let mut shadow = HashSet::new();
             for (path, text) in opened {
-                shadow.insert(key(&path));
-                out.add(&path, &text, &flags);
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                // An empty overlay also shadows all on-disk guards.
+                out.editors
+                    .insert(key(&path), Conditions::spans(&text, &flags));
             }
-            if let Some(real) = root.and_then(|p| p.canonicalize().ok()) {
+            if let Some((disk, partial)) = base {
+                out.disk = disk;
+                out.partial = partial;
+            } else if let Some(root) = root {
+                let Ok(real) = root.canonicalize() else {
+                    out.partial = true;
+                    let _ = tx.send(out);
+                    return;
+                };
+                let mut ranges = Ranges::new();
                 for f in &table.files {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    if shadow.contains(table.normalized_path(f)) || f.functions.is_empty() {
+                    if f.functions.is_empty() {
                         continue;
                     }
                     let path = table.file_path(f);
@@ -121,14 +137,45 @@ impl Index {
                         continue;
                     }
                     if let Some(text) = read_source(file, &real) {
-                        out.add(path, &text, &flags);
+                        let spans = Conditions::spans(&text, &flags);
+                        if !spans.is_empty() {
+                            ranges.insert(key(path), spans);
+                        }
                     } else {
                         out.partial = true;
                     }
                 }
+                out.disk = Arc::new(ranges);
             }
             let _ = tx.send(out);
         });
         Task { stop, rx }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn editing_out_a_guard_shadows_then_restores_disk_conditions() {
+    let index = Index::default();
+    let path = "D:/switch.c";
+    let site = Place {
+        path: path.into(),
+        line: 2,
+        column: 1,
+        name: "call".into(),
+    };
+    let mut disk = Conditions::default();
+    Arc::make_mut(&mut disk.disk)
+        .insert(key(path), Conditions::spans("#if 0\ncall();\n#endif", ""));
+    assert_eq!(disk.state(&site), State::Off);
+    let docs = Docs::from([(1, Doc::new(path, "c", "\ncall();".into(), 2))]);
+    let update = |docs: &Docs, previous: &Conditions| {
+        let task = index.conditions(docs, String::new(), Some(previous));
+        task.rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    let edited = update(&docs, &disk);
+    assert!(Arc::ptr_eq(&edited.disk, &disk.disk));
+    assert_eq!(edited.state(&site), State::On);
+    let closed = update(&Docs::new(), &edited);
+    assert_eq!(closed.state(&site), State::Off);
 }

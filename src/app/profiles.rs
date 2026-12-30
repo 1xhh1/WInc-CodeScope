@@ -9,6 +9,7 @@ pub struct Profiles {
     pub map: Option<std::sync::Arc<Conditions>>,
     pub due: Option<Instant>,
     job: Option<Task>,
+    snapshots: Vec<(u64, u64, String)>,
 }
 impl App {
     pub(super) fn update_conditions(&mut self) {
@@ -17,17 +18,47 @@ impl App {
         p.unknown = false;
         p.job = None;
         p.due = None;
-        if p.linked && self.opened {
-            p.job = Some(self.index.conditions(&self.docs, self.defines.clone()));
-            p.due = Some(Instant::now() + Duration::from_millis(65));
+        p.snapshots.clear();
+        self.overlay_conditions();
+    }
+    pub(super) fn overlay_conditions(&mut self) {
+        let p = &mut self.profiles;
+        if !p.linked || !self.opened || p.job.is_some() {
+            return;
         }
+        let docs = || {
+            self.docs
+                .iter()
+                .filter(|(_, d)| d.lang != "rust")
+                .map(|(&id, d)| (id, d.revision, d.path.as_str()))
+        };
+        if p.map.is_some()
+            && docs().eq(p
+                .snapshots
+                .iter()
+                .map(|(id, rev, path)| (*id, *rev, path.as_str())))
+        {
+            return;
+        }
+        p.snapshots = docs()
+            .map(|(id, rev, path)| (id, rev, path.to_owned()))
+            .collect();
+        p.job = Some(
+            self.index
+                .conditions(&self.docs, self.defines.clone(), p.map.as_deref()),
+        );
+        p.due = Some(Instant::now() + Duration::from_millis(65));
     }
     pub(super) fn poll_conditions(&mut self) {
         if let Some(map) = self.profiles.job.as_ref().and_then(Task::poll) {
             self.profiles.map = Some(std::sync::Arc::new(map));
             self.profiles.job = None;
             self.profiles.due = None;
-            self.rebuild_graph();
+            // Coalesce edits made while the background scan was in flight.
+            self.overlay_conditions();
+            if self.profiles.job.is_none() {
+                self.rebuild_graph();
+            }
         } else {
             self.profiles.due = Some(Instant::now() + Duration::from_millis(90));
         }

@@ -327,38 +327,48 @@ fn trace(
     conditions: Option<&conditions::Conditions>,
 ) -> Report {
     let incoming = goal.is_empty();
-    let mut seen = HashSet::new();
+    // The vector doubles as a FIFO and parent table. Materialize only paths
+    // being displayed. Enqueue a location once even with high fan-in.
+    let mut seen = HashSet::from([(key(&origin.path), origin.line, origin.column)]);
     let mut result = Report::default();
-    let mut queue = std::collections::VecDeque::from([(origin, Vec::<Place>::new())]);
-    while let Some((p, mut route)) = queue.pop_front() {
+    let mut nodes = vec![(origin, None::<usize>, 1usize)];
+    while result.examined < nodes.len() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if !seen.insert((key(&p.path), p.line, p.column)) {
-            continue;
-        }
+        let i = result.examined;
         result.examined += 1;
-        route.push(p.clone());
-        if !incoming && p.name == goal {
-            for (i, step) in route.into_iter().enumerate() {
-                result.rows.push((step, Access::Step(i + 1)));
-            }
-            break;
-        }
-        let mut edges = search.calls(&p, incoming);
+        let (p, _, depth) = &nodes[i];
+        let depth = *depth;
+        let found = !incoming && p.name == goal;
+        let mut edges = if found {
+            vec![]
+        } else {
+            search.calls(p, incoming)
+        };
         if let Some(map) = conditions {
             result.partial |= map.filter(&mut edges);
         }
-        if incoming && edges.is_empty() {
-            for (i, step) in route.into_iter().rev().enumerate() {
-                result.rows.push((
-                    step,
-                    if i == 0 {
-                        Access::Entry
-                    } else {
-                        Access::Step(i + 1)
-                    },
-                ));
+        if found || incoming && edges.is_empty() {
+            let mut route = Vec::with_capacity(depth);
+            let mut at = Some(i);
+            while let Some(j) = at {
+                route.push(nodes[j].0.clone());
+                at = nodes[j].1;
+            }
+            if found {
+                route.reverse();
+            }
+            for (step, place) in route.into_iter().enumerate() {
+                let access = if incoming && step == 0 {
+                    Access::Entry
+                } else {
+                    Access::Step(step + 1)
+                };
+                result.rows.push((place, access));
+            }
+            if found {
+                break;
             }
             if result.rows.len() >= 512 {
                 result.partial = true;
@@ -366,10 +376,10 @@ fn trace(
             }
             continue;
         }
-        if route.len() >= 24 || edges.len() > 80 {
+        if depth >= 24 || edges.len() > 80 {
             result.partial = true;
         }
-        if route.len() >= 24 {
+        if depth >= 24 {
             continue;
         }
         for edge in edges {
@@ -377,11 +387,14 @@ fn trace(
                 result.partial = true;
                 continue;
             }
-            if queue.len() + seen.len() >= 4096 {
+            let next = edge.place;
+            if nodes.len() >= 4096 {
                 result.partial = true;
                 break;
             }
-            queue.push_back((edge.place, route.clone()));
+            if seen.insert((key(&next.path), next.line, next.column)) {
+                nodes.push((next, Some(i), depth + 1));
+            }
         }
     }
     result
@@ -404,6 +417,9 @@ fn shortest_path_and_entries_survive_a_cycle() {
     let path = trace(&search, p.clone(), "D", &cancel, None);
     assert_eq!(path.rows.len(), 3);
     assert_eq!(path.rows[2].0.name, "D");
+    assert_eq!(path.examined, 4);
+    assert_eq!(path.rows[0].0.name, "A");
+    assert!(matches!(path.rows[1].0.name.as_str(), "B" | "C"));
     let entry = trace(&search, p.clone(), "", &cancel, None);
     assert_eq!(entry.rows[0].0.name, "Start");
     assert_eq!(entry.rows[1].0.name, "A");

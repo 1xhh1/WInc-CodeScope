@@ -53,6 +53,8 @@ def manifest(data, channel):
     require(spec["id"] == "lh.codescope" and spec["platforms"] == ["windows"]
             and spec["main"]["command"]["windows"] == " ".join([command] + suffix)
             and spec["main"].get("documents", []) == (["c", "cpp"] if suffix else [])
+            and len(spec["permissions"]) == 2
+            and {"kind": "file", "scope": "workspace"} in spec["permissions"]
             and [(p["command"], p.get("args", [])) for p in spec["permissions"]
                  if p["kind"] == "process"] == [(command, suffix)], f"wrong channel or ID for {channel}")
     return spec["version"]
@@ -80,6 +82,48 @@ def unpack(path, version, channel, dest):
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+
+def verify_release(dist, version, base=None):
+    """Compare release archives with the checkout and optional Git channels."""
+    source = dist / f"CodeScope-{version}-source.zip"
+    verify_zip(source)
+    with ZipFile(source) as z:
+        entries = z.namelist()
+        require(len(entries) == len(set(entries)) and not any(n.lower().endswith(".exe") for n in entries),
+                "duplicate sources or binary in source archive")
+        tracked = git(ROOT, "ls-files", "-z").strip("\0").split("\0")
+        require(set(entries) == {"CodeScope/" + p for p in tracked}, "source file set mismatch")
+        for path in tracked:
+            require(z.read("CodeScope/" + path).replace(b"\r\n", b"\n")
+                    == (ROOT / path).read_bytes().replace(b"\r\n", b"\n"), f"wrong source: {path}")
+        icons = {p.removeprefix("CodeScope/plugins/codescope/") for p in entries
+                 if p.startswith("CodeScope/plugins/codescope/icons/")}
+    binary = None
+    for channel in CHANNELS:
+        path = dist / archive_name(version, channel)
+        verify_zip(path)
+        with ZipFile(path) as z:
+            names = z.namelist()
+            require(len(names) == len(set(names)) and set(names) == FILES | icons and icons, "asset mismatch")
+            require(manifest(z.read("plugin.json"), channel) == version, "mismatched release")
+            data = z.read("codescope.exe")
+            require(data.startswith(b"MZ") and (binary is None or data == binary), "binary mismatch")
+            binary = data
+            if base is None:
+                continue
+            repo = (base / channel).resolve()
+            require(git(repo, "branch", "--show-current") == "main" and not git(repo, "status", "--porcelain"),
+                    "expected a clean main checkout")
+            tracked = set(git(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "plugins").splitlines())
+            require(tracked == {f"{PLUGIN.as_posix()}/{n}" for n in names}, f"wrong tracked files in {channel}")
+            require(not (repo / "plugin.json").exists(), "another plugin at repository root")
+            exe = (PLUGIN / "codescope.exe").as_posix()
+            require(git(repo, "check-attr", "filter", "--", exe).endswith(": unset"), "unexpected Git filter")
+            for name in names:
+                require((repo / PLUGIN / name).read_bytes() == z.read(name), f"Git/ZIP mismatch: {channel}/{name}")
+            print(channel, "verified", git(repo, "rev-parse", "HEAD"), len(names), "files")
+    print("Verified source, both runtime packages and all SHA-256 files for", version)
 
 
 def stage(dist, version, base):
@@ -120,10 +164,15 @@ def stage(dist, version, base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("tag")
-    parser.add_argument("--checkouts", type=Path)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--checkouts", type=Path)
+    action.add_argument("--verify", type=Path, help="Compare Git channels with release assets")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     version = check_tag(args.tag)
     if args.checkouts:
-        verify_zip(args.dist / f"CodeScope-{version}-source.zip")
+        verify_release(args.dist, version)
         stage(args.dist, version, args.checkouts)
+        verify_release(args.dist, version, args.checkouts)
+    elif args.verify:
+        verify_release(args.dist, version, args.verify)

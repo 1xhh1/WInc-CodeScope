@@ -23,6 +23,15 @@ with tempfile.TemporaryDirectory() as tmp:
         panel(h,state,"已读取本地索引")
         h.click("sync-index")
         h.see({"Changed","App","Leaf"},"复用 1")
+        cache, = (base / "CodeScope/indexes").glob("*.json")
+        identity = cache.stat()
+        h.click("sync-index")
+        h.see({"Changed","App","Leaf"},"复用 3")
+        assert cache.stat().st_ino == identity.st_ino
+        assert cache.stat().st_mtime_ns == identity.st_mtime_ns
+        cache.unlink()
+        h.click("sync-index")
+        h.take("winc/render",lambda _: cache.exists() and "复用 3" in h.screen)
         h.click("auto-index")
         put(root,"util.c","void Updated(){App();}")
         h.send("winc/documentSaved",dict(path=str(other)))

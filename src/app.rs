@@ -516,6 +516,9 @@ impl App {
             }
             "winc/pageOpened" if p["page"] == "explore" => {
                 self.opened = true;
+                if self.index.authorized && self.profiles.linked {
+                    self.update_conditions();
+                }
                 self.authorize();
                 self.resize(p);
                 self.watch();
@@ -625,9 +628,7 @@ impl App {
     }
 
     fn parse_dirty(&mut self) {
-        if self.profiles.linked && self.docs.values().any(|d| d.dirty) {
-            self.update_conditions();
-        }
+        self.overlay_conditions();
         let marked = self.marks.iter().any(|s| !s.is_empty());
         for (&id, d) in &mut self.docs {
             if d.dirty {
@@ -2020,8 +2021,18 @@ impl App {
                 return true;
             }
             "defines" => {
-                self.ask("winc/showInput",json!({"title":self.lang.text("Build flags for this workspace session · -DNAME=1 or -UNAME","本工程会话的条件编译配置 · -DNAME=1 或 -UNAME"),
-                    "value":self.defines,"placeholder":"DEBUG=1; BOARD=3; -USIMULATOR"}),Waiting::Defines);
+                let profile = ["A", "B", "C"][self.profiles.selected];
+                let title = localized!(
+                    self.lang,
+                    "Build flags · {profile} · -DNAME=1 or -UNAME",
+                    "宏配置 {profile} · -DNAME=1 或 -UNAME"
+                );
+                self.ask(
+                    "winc/showInput",
+                    json!({"title":title,
+                    "value":self.defines,"placeholder":"DEBUG=1; BOARD=3; -USIMULATOR"}),
+                    Waiting::Defines,
+                );
                 return true;
             }
             "branches" => {

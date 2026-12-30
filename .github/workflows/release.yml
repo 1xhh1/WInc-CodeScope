@@ -63,8 +63,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'Colors checkout failed' }
           # A partial publish can be retried without rebuilding a different binary for the same version.
           $env:GH_TOKEN = $env:SOURCE_TOKEN
-          gh release view $env:GITHUB_REF_NAME --json tagName
+          $existing = gh release view $env:GITHUB_REF_NAME --json tagName,isDraft,isPrerelease
           if (!$LASTEXITCODE) {
+            $release = $existing | ConvertFrom-Json
+            if ($release.isDraft -or $release.isPrerelease -or $release.tagName -cne $env:GITHUB_REF_NAME) { throw 'Expected a published stable release' }
             gh release download $env:GITHUB_REF_NAME --dir target/retry --pattern '*.zip*'
             if ($LASTEXITCODE) { throw 'Cannot recover previous release' }
             "EXISTING=yes" >> $env:GITHUB_ENV
@@ -81,6 +83,16 @@ jobs:
           if ($assets.Count -ne 6) { throw 'Expected three archives and three digests' }
           $notes = "Winc Git (lite) https://github.com/$env:LITE.git`n`nWinc Git (editor colors) https://github.com/$env:COLORS.git"
           gh release create $env:GITHUB_REF_NAME @assets --verify-tag --title "CodeScope $env:VERSION" --generate-notes --notes $notes
+      - name: Check published assets against prepared Winc sources
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh release view $env:GITHUB_REF_NAME --json tagName,isDraft,isPrerelease,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -or $release.isDraft -or $release.isPrerelease -or $release.tagName -cne $env:GITHUB_REF_NAME -or $release.assets.Count -ne 6) { throw 'Unexpected release' }
+          gh release download $env:GITHUB_REF_NAME --dir target/published --pattern '*.zip*'
+          if ($LASTEXITCODE) { throw 'Could not verify release assets' }
+          python tools/distribute.py $env:GITHUB_REF_NAME --verify target/channels --dist target/published
       - name: Fast-forward Winc sources
         if: github.event_name == 'push'
         env:
@@ -90,3 +102,18 @@ jobs:
             git -C "target/channels/$dir" -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:main
             if ($LASTEXITCODE) { throw "Cannot update $dir" }
           }
+      - name: Verify both public default branches using fresh shallow clones
+        if: github.event_name == 'push'
+        run: |
+          $env:GIT_TERMINAL_PROMPT = '0'
+          foreach ($dir in 'lite','colors') {
+            $repo = if ($dir -eq 'lite') { $env:LITE } else { $env:COLORS }
+            git -c credential.helper= clone --depth=1 --single-branch --no-tags --no-recurse-submodules "https://github.com/$repo.git" "target/fresh/$dir"
+            if ($LASTEXITCODE) { throw "Public checkout failed for $dir" }
+            $expected = git -C "target/channels/$dir" rev-parse HEAD
+            $actual = git -C "target/fresh/$dir" rev-parse HEAD
+            if (!$expected -or $actual -cne $expected) { throw "Wrong default HEAD for $dir" }
+            & $env:WINC plugin check "target/fresh/$dir/plugins/codescope"
+            if ($LASTEXITCODE) { throw "Winc rejected $dir" }
+          }
+          python tools/distribute.py $env:GITHUB_REF_NAME --verify target/fresh --dist target/published

@@ -19,7 +19,7 @@ DIR.mkdir(exist_ok=True, parents=True)
 exe = args.exe.resolve(strict=True)
 repo = args.source.resolve(strict=True)
 commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
-assert commit.startswith("4b1a55e"), commit
+assert commit == "4b1a55ec1aafa154ffecc3122385d368af5623c8", commit
 archive = DIR / "clean.tar"
 if not archive.exists():
     subprocess.run(["git", "-C", repo, "archive", "--format=tar", "-o", archive, commit], check=True)
@@ -120,16 +120,28 @@ if args.zip or args.editor_zip:
     env["CODESCOPE_INSTALL_EDITOR_ZIP"] = str(args.editor_zip.resolve(strict=True))
 if args.updates:
     import sys
+    import json
     import shutil
     fixture = args.updates.resolve(strict=True)
     for channel, suffix in (("lite",""), ("colors","-editor-colors")):
         shutil.copyfile(ROOT / f"dist/xhh.codescope-0.3.10{suffix}-windows-x64.zip", fixture / f"{channel}.zip")
+    env["CODESCOPE_EXPECT_VERSION"] = json.loads((fixture / "lite/plugins/codescope/plugin.json").read_bytes())["version"]
+    from git_https import channels
+    # Confirm tests exercise the official transport and version lookup.
+    for name in ("git.rs", "updates.rs"):
+        path = src / "app/plugins" / name
+        official = subprocess.check_output(["git", "-C", repo, "show",
+            f"{commit}:{path.relative_to(DIR).as_posix()}"]).decode("utf8")
+        assert path.read_text(encoding="utf8") == official, f"Modified Winc transport in {path}"
     env.update(CODESCOPE_PY=sys.executable, CODESCOPE_SMOKE=str(ROOT / "tests/macro_smoke.py"),
                CODESCOPE_UPDATE_FIXTURE=str(fixture))
     include(snapshot.with_name("sources.rs"), (ROOT / "tests/host/winc040_updates.rs").read_text("utf8"))
-    subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
-                    "--lib", "codescope_git_upgrade", "--", "--nocapture"],
-                   env=env, cwd=DIR, check=True)
+    with channels(fixture, env) as isolated:
+        run = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
+                              "--lib", "codescope_git_upgrade", "--", "--nocapture"],
+                             env=isolated, cwd=DIR, check=True, stdout=subprocess.PIPE)
+        print(run.stdout.decode("utf8"))
+        assert b"1 passed" in run.stdout
     sys.exit(0)
 skip = [] if args.zip else ["--skip", "codescope_040_install_archives"]
 result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",

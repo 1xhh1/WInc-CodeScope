@@ -136,8 +136,12 @@ struct Progress {
     total: AtomicUsize,
     parsed: AtomicUsize,
 }
+enum Build {
+    Unchanged,
+    Updated(Arc<Catalog>, cache::Pending, usize),
+}
 struct Scan {
-    rx: Receiver<Option<(Catalog, cache::Pending)>>,
+    rx: Receiver<Option<Build>>,
     cancelled: Arc<AtomicBool>,
     progress: Arc<Progress>,
 }
@@ -332,7 +336,7 @@ fn build(
     scope: Vec<String>,
     stop: &AtomicBool,
     progress: &Progress,
-) -> Option<(Catalog, cache::Pending)> {
+) -> Option<Build> {
     let real = root.canonicalize().ok()?;
     let (mut files, skipped) = if !saves.is_empty() {
         let old = previous?;
@@ -359,6 +363,28 @@ fn build(
     };
     let count = files.len();
     progress.total.store(count, Ordering::Relaxed);
+    // A matching file set needs neither a second symbol table nor a disk write.
+    // Explicit rebuilds, save notifications and old snapshots bypass this path.
+    if let Some(old) = previous
+        && saves.is_empty()
+        && !old.missing_extras
+        && old.scope == scope
+        && skipped == old.skipped
+        && count == old.files.len()
+        && files.iter().all(|input| {
+            !stop.load(Ordering::Relaxed)
+                && input
+                    .path
+                    .to_str()
+                    .zip(input.stamp)
+                    .and_then(|(p, s)| old.matching_file(p, s))
+                    .is_some()
+        })
+        && cache::location(root).is_ok_and(|p| p.is_file())
+    {
+        progress.parsed.store(count, Ordering::Relaxed);
+        return Some(Build::Unchanged);
+    }
     let mut catalog = Catalog::new(scope, skipped);
     if let Some(old) = previous {
         files.retain(|f| {
@@ -379,6 +405,7 @@ fn build(
             return None;
         }
     }
+    let reused = count - files.len();
     // Large generated headers and initializers can produce very large syntax
     // trees. Let one worker tackle them while others handle the smaller jobs.
     // Start with the largest before the replacement catalog has grown.
@@ -406,7 +433,7 @@ fn build(
         .map_or(1, usize::from)
         .saturating_sub(1)
         .clamp(1, 6)
-        .min(count.div_ceil(8).max(1));
+        .min(files.len().div_ceil(8).max(1));
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::sync_channel(workers * 2);
     std::thread::scope(|pool| {
@@ -451,7 +478,7 @@ fn build(
     })?;
     catalog.finish();
     let pending = cache::prepare(root, &catalog, stop).ok()?;
-    Some((catalog, pending))
+    Some(Build::Updated(Arc::new(catalog), pending, reused))
 }
 
 #[derive(Default)]
@@ -463,6 +490,7 @@ pub struct Index {
     pub waiting: bool,
     pub due: Option<Instant>,
     table: Arc<Catalog>,
+    reused: usize,
     scan: Option<Scan>,
     pub complete: bool,
     pub authorized: bool,
@@ -650,7 +678,7 @@ impl Index {
         });
         self.due = Some(Instant::now() + Duration::from_millis(120));
         let scope = self.scope.clone();
-        let old = reuse.then(|| self.table.clone());
+        let old = (reuse && self.complete).then(|| self.table.clone());
         std::thread::spawn(move || {
             let result = build(&root, old.as_deref(), &saves, scope, &cancelled, &progress);
             #[cfg(windows)]
@@ -684,10 +712,17 @@ impl Index {
             Err(_) => None,
         };
         self.scan = None;
-        if let Some((catalog, pending)) = result
+        if let Some(Build::Unchanged) = result {
+            self.reused = self.table.files.len();
+            self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
+            // Only redraw status. No symbol, graph or condition data changed.
+            return false;
+        }
+        if let Some(Build::Updated(catalog, pending, reused)) = result
             && pending.commit().is_ok()
         {
-            self.table = Arc::new(catalog);
+            self.table = catalog;
+            self.reused = reused;
             self.complete = true;
             self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
             return true;
@@ -774,7 +809,7 @@ impl Index {
         } else {
             localized!(lang, " · {skipped} skipped", " · 跳过 {skipped}")
         };
-        let reused = self.table.reused;
+        let reused = self.reused;
         let extra = if reused > 0 {
             localized!(lang, "{extra} · {reused} reused", "{extra} · 复用 {reused}")
         } else {

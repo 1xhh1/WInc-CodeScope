@@ -123,7 +123,6 @@ impl Lookup {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub scope: Vec<String>,
-    pub reused: usize,
     pub files: Vec<File>,
     pub functions: Vec<Entry>,
     pub calls: Vec<Site>,
@@ -266,11 +265,15 @@ impl Catalog {
         self.macros.shrink_to_fit();
         self.declarations.shrink_to_fit();
     }
-    pub fn reuse(&self, path: &str, stamp: (u64, u64), out: &mut Self) -> Option<()> {
+    pub fn matching_file(&self, path: &str, stamp: (u64, u64)) -> Option<&File> {
         let f = &self.files[self.file_id(&key(path))?.0 as usize];
         if f.stamp != Some(stamp) || self.file_path(f) != path {
             return None;
         }
+        Some(f)
+    }
+    pub fn reuse(&self, path: &str, stamp: (u64, u64), out: &mut Self) -> Option<()> {
+        let f = self.matching_file(path, stamp)?;
         let unpack = |s: Site| Place {
             path: String::new(),
             name: self.names.get(s.name).to_owned(),
@@ -310,7 +313,6 @@ impl Catalog {
             .collect();
         out.insert(path.to_owned(), functions, macros, decls, extras)?;
         out.files.last_mut()?.stamp = Some(stamp);
-        out.reused += 1;
         Some(())
     }
     pub fn type_of(&self, x: &ExtraSite) -> Option<&str> {

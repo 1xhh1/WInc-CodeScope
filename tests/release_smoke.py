@@ -1,5 +1,7 @@
 """Offline end-to-end checks of Git delivery, with no credentials or external remotes."""
 import argparse
+import hashlib
+from zipfile import ZipFile
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +21,9 @@ def rejected(op):
 
 def exercise(base, args):
     dist = d.ROOT / "dist"
+    assert d.check_tag("v" + args.version) == args.version
+    rejected(lambda: d.check_tag("v" + args.version + ".1"))
+    d.verify_release(dist, args.version)
     for channel in d.CHANNELS:
         subprocess.run(["git", "init", "-q", "-b", "main", base / channel], check=True)
     if args.old:
@@ -32,7 +37,7 @@ def exercise(base, args):
     if args.old:
         rejected(lambda: d.stage(dist, args.old, base))
     for channel in d.CHANNELS:
-        clone = base / ("clone-" + channel)
+        clone = base / "fresh" / channel
         subprocess.run(["git", "clone", "-q", "--depth=1", "--single-branch", "--no-tags",
                         "--no-recurse-submodules", (base / channel).as_uri(), clone], check=True)
         plugin = clone / d.PLUGIN
@@ -46,6 +51,22 @@ def exercise(base, args):
         shutil.copyfile(package, bad)
         Path(str(bad) + ".sha256").write_text("0" * 64 + "  " + bad.name)
         rejected(lambda: d.verify_zip(bad))
+    d.verify_release(dist, args.version, base / "fresh")
+    # A valid digest alone must not permit replacing an existing version.
+    retry = base / "retry"
+    retry.mkdir()
+    for channel in d.CHANNELS:
+        package = dist / d.archive_name(args.version, channel)
+        other = retry / package.name
+        with ZipFile(package) as src, ZipFile(other, "w") as dest:
+            for name in src.namelist():
+                data = src.read(name)
+                if channel == "colors" and name == "OVERVIEW.md":
+                    data += b"changed"
+                dest.writestr(name, data)
+        Path(str(other) + ".sha256").write_text(hashlib.sha256(other.read_bytes()).hexdigest() + "  " + other.name)
+    rejected(lambda: d.stage(retry, args.version, base))
+    assert commits == [d.git(base / c, "rev-parse", "HEAD") for c in d.CHANNELS]
     print("Both Git channels installed and exercised, retries and rejection checks passed")
 
 

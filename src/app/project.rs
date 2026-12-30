@@ -167,14 +167,6 @@ impl App {
                 }
                 return true;
             }
-            "unbookmark" => {
-                let Some(i) = p["item"].as_str().and_then(|v| v.parse::<usize>().ok()) else {
-                    return true;
-                };
-                if i < self.project.bookmarks.len() {
-                    self.project.bookmarks.remove(i);
-                }
-            }
             "clear-bookmarks" => self.project.bookmarks.clear(),
             _ => return false,
         }

@@ -1,4 +1,4 @@
-# CodeScope 0.4.0
+# CodeScope 1.0.0
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
@@ -40,15 +40,21 @@ Place the caret on a C/C++ function name and press **Ctrl+Alt+D**. A call goes t
 
 **Ctrl+Alt+D** and the **CodeScope · Switch Declaration / Definition or Go to Macro** context command work in C/C++ even when the panel is closed. Place the caret on the name or select the entire name. Filter duplicate definitions by file or folder. Winc's native navigation shortcuts remain unchanged.
 
+## Trace calls and references
+
+Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. Search for the shortest path to an exact function name or trace possible entry points. Select an identifier in the editor and find references to inspect reads and writes. Click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
+
+Open History to bookmark a function. Each authorized workspace keeps up to 100 bookmarks, 160 visits, graph preferences and three profiles locally.
+
 ## Check conditional code
 
-Select **Defines**, enter e.g. `DEBUG=1; BOARD=2; -USIMULATOR`, and open **#if branches**. These settings only affect branch analysis for the current workspace session. `-U` means explicitly undefined. Unknown symbols stay unknown. Use the arrows to switch guards or page through lines. Click a line number to navigate.
+Select **Defines**, enter e.g. `DEBUG=1; BOARD=2; -USIMULATOR`, and open **#if branches**. Use A, B and C to save three profiles per authorized workspace. Turn on graph filtering beside the profiles to exclude inactive calls in the graph and path search. `-U` means explicitly undefined. Unknown symbols stay unknown. Use the arrows to switch guards or page through lines. Click a line number to navigate.
 
 - **✓** marks active code, **−** marks inactive code and **?** marks uncertain code.
 - Both editions include this panel. The **editor-colors** edition adds **Dim code** and **Clear tint**. It uses the theme's comment style for inactive lines. After editing, select **Refresh graph** to reapply the overlay.
 - Only the editor-colors edition subscribes to C/C++ document events. Winc can start it on file open. Neither edition starts a workspace scan automatically. Install only one edition at a time.
 
-These are local previews. CodeScope does not run a compiler, follow the complete include chain, import build settings or filter the call graph by preprocessor conditions. Check complex expansions and target-specific arithmetic against your build.
+These are local previews. CodeScope does not run a compiler, follow the complete include chain or import build settings. Check complex expansions and target-specific arithmetic against your build.
 
 ## Read the call graph
 
@@ -56,7 +62,7 @@ Arrows run from callers through the current function to callees. Narrow panels s
 
 ## Index and privacy
 
-**Refresh graph** reads the current buffer, including unsaved changes. **Rebuild index** updates cross-file data after source or branch changes. **Stop** cancels the scan and retains the previous index. Collapsing the panel may leave a scan or cursor tracking active. Use **Stop following** when finished.
+**Refresh graph** reads the current buffer, including unsaved changes. Use the double arrows after source or branch changes. Save updates are optional and apply while the plugin is running. Use **Rebuild index** if both file sizes and timestamps were preserved. **Stop** cancels the scan and retains the previous index. Collapsing the panel may leave a scan or cursor tracking active. Use **Stop following** when finished.
 
 Up to six workers parse files in parallel. The index covers the local workspace, excluding links, common build directories and backup directories. Source files are limited to 2 MiB and UTF-8. A legacy header with ASCII code and non-ASCII comments can also be read. Ambiguity, overloads, indirect calls and build conditions may affect matches. CodeScope stores symbol names, paths, calls and positions under `%LOCALAPPDATA%\CodeScope\indexes`. It never caches source text or edits project files.
 
