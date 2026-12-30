@@ -4,11 +4,20 @@ use url::Url;
 
 #[derive(Default)]
 pub struct Trail {
+    pub past: Vec<Place>,
+    pub future: Vec<Place>,
     pub items: Vec<(Option<usize>, Place)>,
     pub current: Option<usize>,
 }
 impl Trail {
     pub fn visit(&mut self, p: &Place) {
+        if self.past.last().is_none_or(|x| !x.same(p)) {
+            if self.past.len() == 160 {
+                self.past.remove(0);
+            }
+            self.past.push(p.clone());
+            self.future.clear();
+        }
         let mut cursor = self.current;
         while let Some(i) = cursor {
             let (parent, here) = &self.items[i];
@@ -37,6 +46,19 @@ impl Trail {
         self.items.push((self.current, p.clone()));
         self.current = Some(index);
     }
+    pub fn step(&mut self, forward: bool) -> Option<Place> {
+        if forward {
+            self.past.push(self.future.pop()?);
+        } else if self.past.len() > 1 {
+            self.future.push(self.past.pop()?);
+        } else {
+            return None;
+        }
+        let p = self.past.last()?.clone();
+        self.current = self.items.iter().rposition(|(_, x)| x.same(&p));
+        Some(p)
+    }
+    #[cfg(test)]
     pub fn parent(&self) -> Option<usize> {
         self.items.get(self.current?)?.0
     }

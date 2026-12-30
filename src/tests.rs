@@ -1842,3 +1842,43 @@ fn named_typedef_preview_and_outline_macro_follow_the_caret() {
     click(&mut a, "symbol-close");
     assert!(a.inspector.is_some() && a.preview.is_none());
 }
+
+#[test]
+fn browser_moves_through_cycles_and_discards_forward_on_new_visit() {
+    let mut t = Trail::default();
+    for i in [1, 2, 1] {
+        t.visit(&location("f", i));
+    }
+    assert_eq!(t.step(false).unwrap().line, 2);
+    assert_eq!(t.step(true).unwrap().line, 1);
+    t.step(false);
+    t.visit(&location("f", 3));
+    assert!(t.step(true).is_none());
+}
+
+#[test]
+fn graph_options_filter_and_stop_at_cycle() {
+    let mut a = App::default();
+    a.opened = true;
+    a.active = Some((1, 3, 8));
+    let d = doc(
+        "c",
+        "void child(){ main(); }\nvoid log_tx(){}\nvoid main(){ child(); log_tx(); unknown(); }",
+    );
+    a.docs.insert(1, d);
+    a.refresh();
+    click(&mut a, "graph-options");
+    click(&mut a, "graph-levels");
+    click(&mut a, "graph-resolved");
+    a.receive(&event(
+        "winc/submit",
+        json!({"page":"explore","id":"exclude-names","value":"log*"}),
+    ));
+    let roots = &a.graph.roots[Direction::Out.slot()];
+    assert_eq!(roots.len(), 1);
+    let n = &a.graph.nodes[roots[0]];
+    assert!(n.expanded);
+    assert!(a.graph.nodes[n.children[0]].looped);
+    click(&mut a, "graph-clear");
+    assert_eq!(a.graph.roots[Direction::Out.slot()].len(), 3);
+}

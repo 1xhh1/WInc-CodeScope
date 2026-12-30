@@ -417,15 +417,22 @@ fn automatic(app: &App) -> Value {
 fn graph_controls(app: &App, out: &mut Vec<Value>) {
     let lang = app.lang;
     let mut tools = Vec::new();
-    if app.trail.parent().is_some() {
+    if app.trail.past.len() > 1 {
         tools.push(icon(
             "back",
-            lang.text("Back to previous function", "回上层"),
+            lang.text("Back to previous function", "后退"),
             "icons/back.svg",
         ));
     }
+    if !app.trail.future.is_empty() {
+        tools.push(icon(
+            "forward",
+            lang.text("Forward", "前进"),
+            "icons/next.svg",
+        ));
+    }
     let center = app.graph.center.as_ref();
-    if app.width >= 550 || center.is_none() && app.width >= 378 {
+    if app.width >= 630 || center.is_none() && app.width >= 378 {
         let title = if app.show_list {
             lang.text("Call list", "调用列表")
         } else {
@@ -434,11 +441,9 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         let label = center.map_or_else(
             || title.to_owned(),
             |p| {
-                let available = app.width.saturating_sub(if app.trail.parent().is_some() {
-                    370
-                } else {
-                    337
-                });
+                let available =
+                    app.width
+                        .saturating_sub(if app.trail.past.len() > 1 { 370 } else { 337 });
                 if text_units(&p.name) * 8 + 16 < available {
                     p.name.clone()
                 } else {
@@ -541,8 +546,51 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     if app.panel == Panel::Graph {
         tools.push(automatic(app));
     }
+    let f = &app.options;
+    tools.push(tool(
+        "graph-options",
+        lang.text("Filter and expand", "过滤与展开"),
+        "icons/filter.svg",
+        "",
+        f.active() || f.visible,
+    ));
     tools.push(maximize(app, Panel::Graph));
     toolbar(app, tools, out);
+    if f.visible {
+        out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
+        let depth = f.levels + 1;
+        let controls = vec![
+            json!({"type":"button","id":"graph-levels","text":localized!(lang,"Levels {depth}","展开 {depth} 层")}),
+            tool(
+                "graph-unique",
+                lang.text("Expand each symbol once", "重复分支只展开一次"),
+                "icons/both.svg",
+                "",
+                f.unique,
+            ),
+            tool(
+                "graph-macros",
+                lang.text("Hide macros", "隐藏宏"),
+                "icons/constant.svg",
+                "",
+                f.hide_macros,
+            ),
+            tool(
+                "graph-resolved",
+                lang.text("Hide unresolved calls", "隐藏未解析调用"),
+                "icons/function.svg",
+                "",
+                f.resolved_only,
+            ),
+            icon("graph-apply", lang.text("Apply", "应用"), "icons/apply.svg"),
+            icon(
+                "graph-clear",
+                lang.text("Reset filters", "重置过滤"),
+                "icons/clear.svg",
+            ),
+        ];
+        toolbar(app, controls, out);
+    }
 }
 
 // Full status and scope are available on hover. Errors, a pending folder

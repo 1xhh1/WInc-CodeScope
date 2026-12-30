@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+mod navigation;
 mod reader;
+pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
 
 enum Fallback {
@@ -86,6 +88,7 @@ pub struct App {
     semantic_deadline: Option<Instant>,
     semantic_results: [Option<Value>; 2],
     pub trail: Trail,
+    pub options: GraphOptions,
     pub graph: Graph,
     pub preview: Option<Preview>,
     pub marks: Marks,
@@ -388,6 +391,7 @@ impl App {
                 self.active = None;
                 self.marks = Marks::default();
                 self.trail = Trail::default();
+                self.options = GraphOptions::default();
                 self.locked = false;
                 self.deadline = None;
                 self.force = false;
@@ -508,6 +512,19 @@ impl App {
                     .retain(|_, w| !matches!(w, Waiting::Editor | Waiting::Defines));
                 self.stop_semantic();
                 self.cancel(false);
+            }
+            "winc/input" | "winc/submit"
+                if self.opened && p["page"] == "explore" && p["id"] == "exclude-names" =>
+            {
+                self.options.exclude = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(512)
+                    .collect();
+                if method == "winc/submit" {
+                    self.rebuild_graph();
+                }
             }
             "winc/input" | "winc/key" | "winc/submit" | "winc/change"
                 if self.opened
@@ -711,7 +728,11 @@ impl App {
         }
     }
     fn restore_paths(&mut self) {
-        if self.loading || self.restore.is_empty() {
+        if self.loading {
+            return;
+        }
+        self.expand_levels();
+        if self.restore.is_empty() {
             return;
         }
         for (dir, chain) in std::mem::take(&mut self.restore) {
@@ -830,10 +851,11 @@ impl App {
         );
     }
     fn fallback_one(&mut self, q: &Query, dir: Direction, reason: Fallback) {
-        let relations = self
+        let mut relations = self
             .index
             .search(&self.docs)
             .calls(&q.target, dir == Direction::In);
+        relations.retain(|r| self.accept_call(&r.place, r.is_macro, r.unresolved));
         // Respect an empty server answer unless we have local evidence.
         if matches!(reason, Fallback::Empty) && relations.is_empty() {
             self.graph.populate(q.parent, dir, vec![], &q.server);
@@ -1136,6 +1158,7 @@ impl App {
             let hits: Vec<_> = rows
                 .iter()
                 .filter_map(|v| Hit::lsp(&v[dir.field()], enc, &self.docs))
+                .filter(|h| self.accept_call(&h.place, false, false))
                 .take(81)
                 .collect();
             if hits.is_empty() {
@@ -1483,6 +1506,7 @@ impl App {
         if let Some((_, p)) = self.trail.items.get(i) {
             let p = p.clone();
             self.trail.current = Some(i);
+            self.trail.visit(&p);
             self.open_hit(Hit::local(p));
         }
     }
@@ -1544,7 +1568,7 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.reader_click(id, p) {
+        if self.navigation_click(id) || self.reader_click(id, p) {
             return;
         }
         if self.macro_click(id) {
@@ -1729,11 +1753,6 @@ impl App {
             }
             "trail" => {
                 if let Some(i) = p["item"].as_str().and_then(|s| s.parse().ok()) {
-                    self.revisit(i);
-                }
-            }
-            "back" => {
-                if let Some(i) = self.trail.parent() {
                     self.revisit(i);
                 }
             }
