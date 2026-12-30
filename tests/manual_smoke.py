@@ -238,9 +238,12 @@ if __name__ == "__main__":
     parser.add_argument("--exe",type=Path,required=True)
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
-    spec = json.loads((exe.parent/"plugin.json" if (exe.parent/"plugin.json").exists()
-                       else ROOT/"plugins/codescope/plugin.json").read_text(encoding="utf8"))
-    assert not spec["main"].get("documents") and not spec["main"].get("patterns")
+    # This test launches the binary without arguments. Only the packaged
+    # lite binary has an adjacent non-subscribing manifest.
+    path = exe.parent / "plugin.json"
+    if path.exists():
+        spec = json.loads(path.read_text(encoding="utf8"))
+        assert not spec["main"].get("documents") and not spec["main"].get("patterns")
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         tests(exe, base)

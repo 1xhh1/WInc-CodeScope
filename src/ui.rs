@@ -103,6 +103,26 @@ pub fn heading(app: &App, dir: Direction, count: usize) -> String {
 
 // Winc 0.4 sends both expand and click for a tree row. Separate native
 // controls keep the same click contract as the diagram, including by keyboard.
+fn peek_button(app: &App, idx: Option<usize>, key: &str, p: &crate::source::Place) -> Value {
+    let on = app.previewing(idx);
+    let label = if on {
+        app.lang.text("Close preview", "关闭预览")
+    } else {
+        app.lang.text("Preview", "预览")
+    };
+    tool(
+        &format!("peek-{key}"),
+        label,
+        if on {
+            "icons/preview-on.svg"
+        } else {
+            "winc:preview"
+        },
+        &format!("{} · {}:{}", p.name, p.path, p.line),
+        on,
+    )
+}
+
 fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
     for &i in indices {
         let b = &app.graph.nodes[i];
@@ -143,12 +163,7 @@ fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
                 &site.detail(),
             ));
         }
-        cells.push(action(
-            &format!("peek-{key}"),
-            app.lang.text("Preview", "预览"),
-            "winc:preview",
-            &format!("{} · {}:{}", p.name, p.path, p.line),
-        ));
+        cells.push(peek_button(app, Some(i), &key, p));
         if app.width >= 460 {
             cells.push(hint(format!(
                 "{}  {}",
@@ -1552,6 +1567,11 @@ pub fn render(app: &App) -> Vec<Value> {
         }
         out.push(json!({"type":"separator"}));
     }
+    if app.panel == Panel::Graph && app.reader.auto {
+        out.push(hint(
+            app.lang.text("✓ Auto preview is on", "✓ 自动预览已开启"),
+        ));
+    }
     if app.panel != Panel::Graph
         && let Some(summary) = active_summary(app)
     {
@@ -1643,12 +1663,7 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
             let title = fit(&place.name, (app.width.saturating_sub(48) / 8).max(8));
             let header = vec![
                 json!({"type":"link","text":title,"id":format!("go-{}-root",app.epoch)}),
-                action(
-                    &format!("peek-{}-root", app.epoch),
-                    app.lang.text("Preview", "预览"),
-                    "winc:preview",
-                    &format!("{} · {}:{}", place.name, place.path, place.line),
-                ),
+                peek_button(app, None, &format!("{}-root", app.epoch), place),
             ];
             out.push(strip(header));
             let mut items = vec![];
@@ -1987,7 +2002,9 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     let p = &view.hit.place;
     let l = app.lang;
     let width = if app.width == 0 { 640 } else { app.width };
-    let wide = width >= 420 && text_units(&p.name) * 11 + 215 <= width;
+    let sites = app.preview_sites();
+    let controls_width = if sites.is_some() { 350 } else { 215 };
+    let wide = width >= 420 && text_units(&p.name) * 11 + controls_width <= width;
     let title = json!({"type":"heading","id":"preview-symbol","text":p.name});
     let mut items = vec![];
     let mut controls = vec![];
@@ -2006,8 +2023,38 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     );
     let mut open = action("open", l.text("Open source", "打开源码"), "winc:open", &tip);
     open["compact"] = json!(width < 300 || wide && width < 560);
+    let mut references = reference_button(app, true);
+    if let Some((i, current)) = sites {
+        let node = &app.graph.nodes[i];
+        let n = node.sites.len();
+        let next = current.map_or(0, |pos| pos + 1);
+        let (label, dest) = if let Some(site) = node.sites.get(next) {
+            let label = if n == 1 {
+                l.text("Call site", "调用点").to_owned()
+            } else {
+                localized!(l, "Call {}/{}", "调用 {}/{}", next + 1, n)
+            };
+            (label, site)
+        } else {
+            (l.text("Definition", "回到定义").to_owned(), &node.hit.place)
+        };
+        let mut switch = action(
+            &format!("preview-site-{}", app.preview_id),
+            &label,
+            "icons/next.svg",
+            &format!(
+                "{} · {}:{}:{}",
+                node.hit.place.name, dest.path, dest.line, dest.column
+            ),
+        );
+        switch["compact"] = json!(false);
+        controls.push(switch);
+        references["compact"] = json!(width < 480);
+        references["subtle"] = json!(true);
+        open["compact"] = json!(width < 580);
+    }
     controls.extend([
-        reference_button(app, true),
+        references,
         open,
         icon(
             "close",
@@ -2018,7 +2065,12 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     if wide {
         items.push(strip(std::mem::take(&mut controls)));
     }
-    let kind = kind_label(l, view.kind);
+    let kind = if let Some((i, Some(at))) = sites {
+        let n = app.graph.nodes[i].sites.len();
+        localized!(l, "Call site {}/{}", "调用点 {}/{}", at + 1, n)
+    } else {
+        kind_label(l, view.kind).to_owned()
+    };
     let mut meta = vec![json!({"text":kind,"fg":"ansi:cyan","bold":true})];
     let ty = app.reader.ty.as_ref();
     if let Some((name, target)) = ty {
@@ -2031,7 +2083,7 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     }
     let file = fit(p.file(), (width / 8).saturating_sub(14).max(8));
     let location = format!("{file}  ·  L{}:{}", p.line, p.column);
-    let joined = text_units(kind)
+    let joined = text_units(&kind)
         + ty.map_or(0, |(name, _)| text_units(name) + 6)
         + text_units(&location)
         + 8;
@@ -2062,11 +2114,15 @@ fn preview(app: &App, out: &mut Vec<Value>) {
                 let mut spans = vec![
                     json!({"text":format!("{number:>digits$}  "),"dim":!target,"bold":target}),
                 ];
+                let at = view.target_byte.filter(|_| target).and_then(|offset| {
+                    let prefix = line.get(..offset)?;
+                    Some(offset + 3 * prefix.matches('\t').count())
+                });
                 spans.extend(source_line::spans(
                     &line.replace('\t', "    "),
                     &p.name,
                     ty,
-                    target,
+                    at,
                 ));
                 let row = json!({"type":"text","mono":true,"spans":spans});
                 // Identical insets keep the gutter aligned even on the highlighted line.
@@ -2432,7 +2488,7 @@ fn report(app: &App) -> Vec<Value> {
                 meta.push(json!({"text":format!("    {name}()")}));
             }
             meta.push(json!({"text":format!("    L{}:{}",p.line,p.column),"dim":true}));
-            let code = source_line::spans(&row.excerpt, &p.name, None, false);
+            let code = source_line::spans(&row.excerpt, &p.name, None, None);
             items.push(
                 json!({"type":"box","id":format!("reference-{}-{i}", r.stamp),
                 "click":true,"style":"flush","gap":2,"children":[

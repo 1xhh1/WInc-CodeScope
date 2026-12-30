@@ -81,8 +81,18 @@ jobs:
         run: |
           $assets = (Get-ChildItem dist -File -Filter '*.zip*').FullName
           if ($assets.Count -ne 6) { throw 'Expected three archives and three digests' }
-          $notes = "Winc Git (lite) https://github.com/$env:LITE.git`n`nWinc Git (editor colors) https://github.com/$env:COLORS.git"
-          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --title "CodeScope $env:VERSION" --generate-notes --notes $notes
+          $notes = @"
+          **推荐安装和更新 · Editor colors**  在 Winc 设置 → 插件 → 从 Git 地址安装，粘贴下面的地址。已订阅此源的用户直接点「更新」。
+
+          https://github.com/$env:COLORS.git
+
+          [下载 Windows x64 编辑器着色版 ZIP](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/xhh.codescope-$env:VERSION-editor-colors-windows-x64.zip) · ZIP 离线安装不会登记 Git 更新源。
+
+          点调用图的小眼睛可预览，再点收起。预览中可切换调用点与定义。插件面板里的灰显代码功能需要编辑器着色版。Winc 原版的图片右键菜单由宿主管理。
+
+          轻量版为可选渠道，保留现有订阅，无需切换。https://github.com/$env:LITE.git
+          "@
+          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --title "CodeScope $env:VERSION · 编辑器着色版优先" --generate-notes --notes $notes
       - name: Check published assets against prepared Winc sources
         if: github.event_name == 'push'
         env:
@@ -98,7 +108,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.CODESCOPE_CHANNEL_TOKEN }}
         run: |
-          foreach ($dir in 'lite','colors') {
+          foreach ($dir in 'colors','lite') {
             git -C "target/channels/$dir" -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:main
             if ($LASTEXITCODE) { throw "Cannot update $dir" }
           }
@@ -106,7 +116,7 @@ jobs:
         if: github.event_name == 'push'
         run: |
           $env:GIT_TERMINAL_PROMPT = '0'
-          foreach ($dir in 'lite','colors') {
+          foreach ($dir in 'colors','lite') {
             $repo = if ($dir -eq 'lite') { $env:LITE } else { $env:COLORS }
             git -c credential.helper= clone --depth=1 --single-branch --no-tags --no-recurse-submodules "https://github.com/$repo.git" "target/fresh/$dir"
             if ($LASTEXITCODE) { throw "Public checkout failed for $dir" }

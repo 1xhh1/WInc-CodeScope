@@ -13,7 +13,7 @@ parser.add_argument("--exe", type=Path, required=True)
 parser.add_argument("--editor-exe", type=Path)
 parser.add_argument("--zip", type=Path, help="Test Winc's installer in a disposable directory")
 parser.add_argument("--editor-zip", type=Path)
-parser.add_argument("--updates", type=Path, help="Fixture made by release_smoke.py --old 0.3.10 --fixture")
+parser.add_argument("--updates", type=Path, help="Fixture made by release_smoke.py --old PREVIOUS --fixture")
 parser.add_argument("--image-menu", action="store_true", help="Apply the optional image menu patch to the test host")
 args = parser.parse_args()
 DIR.mkdir(exist_ok=True, parents=True)
@@ -122,12 +122,18 @@ if args.zip or args.editor_zip:
     env["CODESCOPE_INSTALL_EDITOR_ZIP"] = str(args.editor_zip.resolve(strict=True))
 if args.updates:
     import sys
-    import json
     import shutil
     fixture = args.updates.resolve(strict=True)
-    for channel, suffix in (("lite",""), ("colors","-editor-colors")):
-        shutil.copyfile(ROOT / f"dist/xhh.codescope-0.3.10{suffix}-windows-x64.zip", fixture / f"{channel}.zip")
-    env["CODESCOPE_EXPECT_VERSION"] = json.loads((fixture / "lite/plugins/codescope/plugin.json").read_bytes())["version"]
+    sys.path.insert(0, str(ROOT / "tools"))
+    import distribute as d
+    for channel in d.CHANNELS:
+        previous = d.manifest(d.git(fixture / channel, "show", "previous:plugins/codescope/plugin.json"), channel)
+        package = ROOT / "dist" / d.archive_name(previous, channel)
+        d.verify_zip(package)
+        shutil.copyfile(package, fixture / f"{channel}.zip")
+        assert env.setdefault("CODESCOPE_OLD_VERSION", previous) == previous
+        version = d.manifest((fixture / channel / d.PLUGIN / "plugin.json").read_bytes(), channel)
+        assert env.setdefault("CODESCOPE_EXPECT_VERSION", version) == version
     from git_https import channels
     # Confirm tests exercise the official transport and version lookup.
     for name in ("git.rs", "updates.rs"):

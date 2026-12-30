@@ -144,9 +144,13 @@ pub fn row<'a>(text: &'a str, starts: &[usize], line: usize) -> Option<&'a str> 
 // Center a bounded display window on the actual occurrence in generated code.
 // Locations and jump columns always refer to the unabridged buffer.
 pub(crate) fn source_excerpt(line: &str, byte: usize) -> String {
+    excerpt_with_offset(line, byte).0
+}
+
+pub(crate) fn excerpt_with_offset(line: &str, byte: usize) -> (String, usize) {
     const LIMIT: usize = 120;
     if line.chars().nth(LIMIT).is_none() {
-        return line.to_owned();
+        return (line.to_owned(), byte);
     }
     let before = line.get(..byte).unwrap_or_default();
     let start = if before.chars().nth(80).is_some() {
@@ -163,7 +167,8 @@ pub(crate) fn source_excerpt(line: &str, byte: usize) -> String {
     if chars.next().is_some() {
         out.push('…');
     }
-    out
+    let offset = byte - start + if start > 0 { '…'.len_utf8() } else { 0 };
+    (out, offset)
 }
 
 pub(crate) fn byte_in_line(s: &str, col: usize) -> Option<usize> {

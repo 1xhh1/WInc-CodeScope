@@ -893,7 +893,8 @@ fn preview_and_resize_keep_the_inspected_function_in_view() {
     click(&mut a, "maximize-graph");
     assert!(visible_cards(&current_diagram(&a)).contains(&11));
     assert!(a.locked && a.graph.nodes[1].expanded && a.graph.nodes[5].expanded);
-    assert_eq!(a.selected, Some(11));
+    assert_eq!(a.preview_branch(), Some(11));
+    assert!(a.previewing(Some(11)));
 }
 
 #[test]
@@ -2570,4 +2571,218 @@ fn preview_candidates_switch_in_place_and_reject_stale_rows() {
     ));
     assert!(a.preview.is_none() && a.reader.ambiguous.is_none());
     assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+}
+
+fn preview_fixture() -> App {
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 624;
+    a.height = 950;
+    a.subscribed = true;
+    a.docs.insert(
+        1,
+        Doc::new(
+            "D:/work/ctrl.c",
+            "c",
+            "void Run(){ First(); Second(); }\nvoid Task(){ Run(); }\n".into(),
+            1,
+        ),
+    );
+    a.docs.insert(2, Doc::new("D:/work/board.c", "c",
+        "void First(){ Shared(); Shared(); }\nvoid Second(){ Shared(); }\nvoid Shared(){ Run(); }\n".into(), 1));
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    click(&mut a, "lock");
+    click(&mut a, "outgoing");
+    click(&mut a, "expand-all");
+    a
+}
+fn eye(a: &mut App, key: impl std::fmt::Display) {
+    let id = format!("peek-{}-{key}", a.epoch);
+    click(a, &id);
+}
+fn lit_eyes(a: &App) -> Vec<String> {
+    current_diagram(a)["hotspots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["tooltip"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Close preview · "))
+        })
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+#[test]
+fn eyes_distinguish_duplicate_paths_center_and_recursion_and_toggle_off() {
+    let mut a = preview_fixture();
+    let first = a.graph.roots[1][0];
+    let second = a.graph.roots[1][1];
+    let left = a.graph.nodes[first].children[0];
+    let right = a.graph.nodes[second].children[0];
+    let recur = a.graph.nodes[left].children[0];
+    assert!(a.graph.nodes[recur].looped);
+    assert!(lit_eyes(&a).is_empty());
+    for i in [left, right, recur] {
+        eye(&mut a, i);
+        assert_eq!(lit_eyes(&a), [format!("peek-{}-{i}", a.epoch)]);
+        assert!(a.previewing(Some(i)) && !a.previewing(None));
+        assert_eq!(
+            a.preview.as_ref().unwrap().hit.place,
+            a.graph.nodes[i].hit.place
+        );
+        assert_eq!(a.selected, None);
+    }
+    eye(&mut a, "root");
+    assert_eq!(lit_eyes(&a), [format!("peek-{}-root", a.epoch)]);
+    assert!(a.previewing(None) && a.locked);
+    eye(&mut a, "root");
+    assert!(a.preview.is_none() && lit_eyes(&a).is_empty());
+    eye(&mut a, right);
+    click(&mut a, "layout");
+    let view = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert_eq!(view.matches("icons/preview-on.svg").count(), 1);
+    click(&mut a, "close");
+    click(&mut a, "layout");
+    assert!(lit_eyes(&a).is_empty());
+    assert!(a.locked && a.graph.nodes[first].expanded && a.graph.nodes[second].expanded);
+}
+#[test]
+fn preview_steps_through_same_line_calls_rejects_old_buttons_and_leaves_cursor() {
+    let mut a = preview_fixture();
+    let first = a.graph.roots[1][0];
+    let shared = a.graph.nodes[first].children[0];
+    let node = &a.graph.nodes[shared];
+    let mut places = node.sites.clone();
+    assert_eq!(places.len(), 2);
+    assert_ne!(places[0].column, places[1].column);
+    places.push(node.hit.place.clone());
+    eye(&mut a, shared);
+    let obsolete = format!("preview-site-{}", a.preview_id);
+    let active = a.active;
+    for expected in places {
+        let button = format!("preview-site-{}", a.preview_id);
+        assert!(
+            serde_json::to_string(&crate::ui::render(&a))
+                .unwrap()
+                .contains(&button)
+        );
+        click(&mut a, &button);
+        click(&mut a, &obsolete);
+        assert_eq!(a.preview.as_ref().unwrap().hit.place, expected);
+        assert_eq!(a.preview_branch(), Some(shared));
+        assert_eq!(a.active, active);
+        assert!(a.locked);
+    }
+    assert!(!a.outbox.iter().any(|m| m["method"] == "winc/openFile"));
+    let button = format!("preview-site-{}", a.preview_id);
+    click(&mut a, &button);
+    click(&mut a, "open");
+    assert!(a.preview.is_none() && lit_eyes(&a).is_empty());
+    let open = a
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "winc/openFile")
+        .unwrap();
+    assert_eq!(
+        open["params"]["column"],
+        a.graph.nodes[shared].sites[0].column
+    );
+}
+#[test]
+fn preview_late_reads_cannot_reopen_retarget_or_light_a_navigation() {
+    let mut a = closed_target("utf-16", 5);
+    eye(&mut a, 1);
+    let old = query(&a, "winc/readFile");
+    eye(&mut a, 0);
+    a.receive(&json!({"id":old,"result":{"text":"old\nold"}}));
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "tick");
+    assert!(a.previewing(Some(0)));
+    eye(&mut a, 1);
+    let request = query(&a, "winc/readFile");
+    a.receive(&json!({"id":request,"error":{"code":-32001}}));
+    assert!(a.preview.as_ref().unwrap().info.contains("unavailable"));
+    assert!(a.previewing(Some(1)));
+    eye(&mut a, 1);
+    assert!(a.preview.is_none());
+    eye(&mut a, 1);
+    let request = query(&a, "winc/readFile");
+    click(&mut a, "close");
+    a.receive(&json!({"id":request,"result":{"text":"new\nnew"}}));
+    assert!(a.preview.is_none() && lit_eyes(&a).is_empty());
+    let go = format!("go-{}-0", a.epoch);
+    click(&mut a, &go);
+    assert_eq!(a.selected, Some(0));
+    assert!(lit_eyes(&a).is_empty());
+}
+#[test]
+fn manual_preview_survives_condition_reordering_until_filtered_or_folded() {
+    use std::time::{Duration, Instant};
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 624;
+    a.height = 960;
+    a.docs.insert(1,Doc::new("D:/work/main.c","c",
+        "void Run(){\n#if 0\n Disabled();\n#endif\n First();\n}\nvoid Disabled(){}\nvoid First(){ Shared(); }\nvoid Shared(){}".into(),1));
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    click(&mut a, "lock");
+    let first = a.graph.roots[1][1];
+    let fold = format!("fold-{}-{first}", a.epoch);
+    click(&mut a, &fold);
+    let old = a.graph.nodes[first].children[0];
+    eye(&mut a, old);
+    let wait = |a: &mut App| {
+        let end = Instant::now() + Duration::from_secs(4);
+        while a.profiles.due.is_some() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+            a.tick();
+        }
+    };
+    for _ in 0..2 {
+        click(&mut a, "profile-link");
+        assert!(a.profiles.due.is_some() && a.previewing(Some(old)));
+        wait(&mut a);
+        let branch = a.preview_branch().unwrap();
+        assert_ne!(old, branch);
+        assert_eq!(a.graph.nodes[branch].hit.place.name, "Shared");
+        assert_eq!(a.graph.roots[1].len(), 1);
+        assert_eq!(lit_eyes(&a).len(), 1);
+        click(&mut a, "profile-link");
+        assert_eq!(a.graph.roots[1].len(), 2);
+        assert!(a.previewing(Some(old)) && a.profiles.due.is_none());
+    }
+    click(&mut a, "collapse-all");
+    assert!(a.preview.is_none() && lit_eyes(&a).is_empty());
+    let disabled = a.graph.roots[1][0];
+    eye(&mut a, disabled);
+    click(&mut a, "profile-link");
+    wait(&mut a);
+    assert!(a.preview.is_none() && lit_eyes(&a).is_empty());
+    assert!(a.locked && a.graph.center.as_ref().unwrap().name == "Run");
+}
+#[test]
+fn auto_preview_lights_the_definition_and_manual_override_survives_switch_off() {
+    let mut a = preview_fixture();
+    let first = a.graph.roots[1][0];
+    let second = a.graph.roots[1][1];
+    click(&mut a, "maximize-graph");
+    click(&mut a, "auto-preview");
+    assert!(a.previewing(None));
+    a.active = Some((1, 1, 14));
+    a.refresh();
+    assert!(a.previewing(Some(first)));
+    a.active = Some((1, 1, 22));
+    a.refresh();
+    assert!(a.previewing(Some(second)));
+    eye(&mut a, first);
+    click(&mut a, "auto-preview");
+    assert!(!a.reader.auto && a.previewing(Some(first)));
+    click(&mut a, "auto-preview");
+    assert!(a.previewing(Some(second)));
+    click(&mut a, "auto-preview");
+    assert!(lit_eyes(&a).is_empty() && a.preview.is_none());
+    assert!(a.locked && a.graph.center.as_ref().unwrap().name == "Run");
 }

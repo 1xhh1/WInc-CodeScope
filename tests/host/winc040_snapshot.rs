@@ -188,7 +188,10 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         let (top, bottom) = crate::plugin_page::page_pad(page);
         app.panel_page_area().h - top - bottom
     };
-    let mut child = Command::new(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap())
+    // Exercise the recommended edition in the Chinese panel and lite in English.
+    let mut command = Command::new(std::env::var_os(if zh { "CODESCOPE_EDITOR_EXE" } else { "CODESCOPE_PACKAGE_EXE" }).unwrap());
+    if zh { command.arg("--editor-colors"); }
+    let mut child = command
         .env(
             "USERNAME",
             format!("test-{}", std::env::var("USERNAME").unwrap()),
@@ -1242,6 +1245,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                     ("revision", Json::Number(1.)), ("language", text("c")),
                     ("selections", Json::Array(vec![Json::object([("start", pos.clone()), ("end", pos)])])),
                 ]);
+                if zh { send(&notification("winc/documentOpened",state.clone())); }
                 send(&notification("winc/selectionChanged",state.clone()));
                 loop {
                     let body = rx.recv_timeout(limit).unwrap();
@@ -1294,6 +1298,109 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             assert_eq!(count_cards(&app),7);
         }
         save(&app,&format!("pin-after-{locale}"));
+        // Real panel hits, including a switch to a second branch, a round trip
+        // via the caller buffer, close via both controls, and auto preview.
+        let eye_status = |app:&App, expected:Option<&str>| {
+            let active:Vec<_> = app.hits.page_images[0].spots.iter()
+                .filter(|s|s.id.as_deref().is_some_and(|id|id.starts_with("peek-")))
+                .filter_map(|s|s.tip.as_deref())
+                .filter_map(|tip|tip.strip_prefix(if zh {"关闭预览 · "} else {"Close preview · "})).collect();
+            assert_eq!(active,expected.into_iter().collect::<Vec<_>>());
+        };
+        let switch_site = |app:&mut App| {
+            let id=app.hits.plugin_page.iter().find(|(_,hit)|hit.id.starts_with("preview-site-")).unwrap().1.id.to_string();
+            press_named(app,&id)
+        };
+        send(&graph_click(&mut app,"peek-","WriteRegister"));
+        reader_frame!("preview-lines-");
+        eye_status(&app,Some("WriteRegister"));
+        send(&press_named(&mut app,"maximize-graph"));
+        let split=reader_frame!("preview-lines-");
+        if !split.contains("\"profile-link\"") {
+            send(&press_named(&mut app,"branches"));
+            reader_frame!("profile-link");
+        }
+        for enabled in [false, true] {
+            send(&press_named(&mut app,"profile-link"));
+            let result=reader_frame!("preview-lines-");
+            assert!(result.contains("control.c") && result.contains("ConfigurePin"));
+            if enabled {
+                assert!(result.contains(if zh {"正在检查条件"} else {"Checking conditions"}));
+                reader_frame!(settled);
+            } else {
+                assert!(!result.contains(settled));
+            }
+            eye_status(&app,Some("WriteRegister"));
+            assert_eq!(count_cards(&app),7);
+            save(&app,&format!("linked-{enabled}-{locale}"));
+        }
+        send(&graph_click(&mut app,"peek-","WriteRegister"));
+        reader_frame!("relationships");
+        send(&press_named(&mut app,"maximize-graph"));
+        reader_frame!("relationships");
+        send(&bulk_click(&mut app,1,"preview-direct"));
+        reader_frame!("relationships");
+        for (w, dark) in [(624,true),(624,false),(336,false),(256,true)] {
+            let theme = if dark {"dark"} else {"light"};
+            app.palette=if dark{Arc::clone(&dark_palette)}else{Arc::clone(&light)};
+            send(&panel_size(&mut app,w,1040));
+            reader_frame!("relationships");
+            eye_status(&app,None);
+            save(&app,&format!("eye-{locale}-{theme}-{w}-before"));
+            send(&graph_click(&mut app,"peek-","ApplyPins"));
+            let frame=reader_frame!("preview-lines-");
+            assert!(frame.contains("driver.c") && frame.contains("control.c"));
+            eye_status(&app,Some("ApplyPins"));
+            save(&app,&format!("eye-{locale}-{theme}-{w}-after"));
+            if w==624 && dark {
+                send(&press_named(&mut app,"layout"));
+                let list=reader_frame!("preview-on.svg");
+                assert_eq!(list.matches("icons/preview-on.svg").count(),1);
+                save(&app,&format!("eye-list-{locale}"));
+                send(&press_named(&mut app,"layout"));
+                reader_frame!("relationships");
+                eye_status(&app,Some("ApplyPins"));
+            }
+            send(&switch_site(&mut app));
+            let frame=reader_frame!("preview-lines-");
+            assert!(frame.contains(if zh {"调用点 1/1"} else {"Call site 1/1"}));
+            eye_status(&app,Some("ApplyPins"));
+            save(&app,&format!("eye-{locale}-{theme}-{w}-site"));
+            send(&switch_site(&mut app));
+            let frame=reader_frame!("preview-lines-");
+            assert!(frame.contains("driver.c") && !frame.contains("1/1"));
+            eye_status(&app,Some("ApplyPins"));
+            send(&graph_click(&mut app,"peek-","ControlMode"));
+            reader_frame!("preview-lines-");
+            eye_status(&app,Some("ControlMode"));
+            save(&app,&format!("eye-{locale}-{theme}-{w}-root"));
+            send(&graph_click(&mut app,"peek-","ControlMode"));
+            let closed=reader_frame!("relationships");
+            assert!(!closed.contains("preview-symbol"));
+            eye_status(&app,None);
+            save(&app,&format!("eye-{locale}-{theme}-{w}-closed"));
+            send(&graph_click(&mut app,"peek-","WakeRadio"));
+            reader_frame!("preview-lines-");
+            eye_status(&app,Some("WakeRadio"));
+            send(&press_named(&mut app,"close"));
+            let frame=reader_frame!("relationships");
+            assert!(!frame.contains("preview-symbol"));
+            eye_status(&app,None);
+            send(&press_named(&mut app,"auto-preview"));
+            let auto=reader_frame!("preview-lines-");
+            assert!(auto.contains("icons/context-on.svg") && auto.contains("WriteRegister")
+                && auto.contains(if zh {"自动预览已开启"} else {"Auto preview is on"}));
+            save(&app,&format!("eye-{locale}-{theme}-{w}-auto"));
+            send(&press_named(&mut app,"auto-preview"));
+            let off=reader_frame!("relationships");
+            assert!(!off.contains("icons/context-on.svg") && !off.contains("preview-symbol"));
+            eye_status(&app,None);
+            assert_eq!(app.editor.active().unwrap().selection.head,pinned_driver.find("WriteRegister(void)").unwrap());
+            eprintln!("Verified eye {locale} {theme} {w}, definition, caller, switch, toggle, close and auto preview");
+        }
+        app.palette=Arc::clone(&dark_palette);
+        send(&panel_size(&mut app,624,1040));
+        reader_frame!("relationships");
         for (selection,label) in [(1,"direct"), (2,"full")] {
             send(&bulk_click(&mut app,selection,label));
             let frame=reader_frame!("relationships");

@@ -33,6 +33,41 @@ def exercise(exe, base, colors):
             press(h.plugin, h.graph, name, "fold")
             h.see(expected, "已锁定")
 
+        # Trigger the condition worker while inspecting a closed file. The
+        # editor does not move. Even the second render must keep the same eye.
+        def preview(word):
+            assert node(h, "preview-symbol")["text"] == word
+            active = [s for s in h.graph["hotspots"] if s["id"].startswith("peek-")
+                      and s["tooltip"].startswith("关闭预览 · ")]
+            assert active == [spot(h.graph, word, "peek")]
+            assert "已锁定" in h.screen and node(h, "center-file")["spans"][1]["text"] == "main.c"
+
+        def reply_file():
+            request = h.take("winc/readFile")
+            assert Path(request["params"]["path"]) == board
+            h.send(id=request["id"], result={"text": board.read_text()})
+
+        press(h.plugin, h.graph, "Write", "peek")
+        reply_file()
+        h.see(manual, "工作区文件")
+        preview("Write")
+        for enabled in [False, True]:
+            h.click("profile-link")
+            reply_file()
+            h.see(manual, "工作区文件")
+            preview("Write")
+            if enabled:
+                assert "正在检查条件" in h.screen
+                reply_file()
+                h.see(manual, "工作区文件")
+                preview("Write")
+                assert "按条件过滤调用" in h.screen
+            else:
+                assert "按条件过滤调用" not in h.screen and "正在检查条件" not in h.screen
+        press(h.plugin, h.graph, "Write", "peek")
+        h.see(manual, "已锁定")
+        assert node(h, "preview-symbol") is None
+
         def navigate(word, doc_id, path, line, expected):
             q = capture(h.user)
             press(h.plugin, h.graph, word)
@@ -55,6 +90,7 @@ def exercise(exe, base, colors):
             # Both the editor refresh and the later condition worker must preserve the tree.
             for stage in ("正在检查条件", "按条件过滤调用"):
                 h.take("winc/render", lambda _: stage in h.screen)
+                assert not any(s["tooltip"].startswith("关闭预览 · ") for s in h.graph["hotspots"])
                 actual = names(h.graph)
                 assert "已锁定" in h.screen and node(h, "center-file")["spans"][1]["text"] == "main.c"
                 assert actual == expected, (stage, word, sorted(actual), sorted(expected))

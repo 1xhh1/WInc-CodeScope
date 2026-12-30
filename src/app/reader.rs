@@ -39,7 +39,7 @@ pub struct Reader {
     pub chosen_by_user: bool,
     pub ty: Option<(String, Option<Place>)>,
     pub ambiguous: Option<PreviewChoices>,
-    automatic: bool,
+    pub(super) automatic: bool,
     enabled_follow: bool,
     pending_open: bool,
     pub file: Option<(u64, u64)>,
@@ -94,7 +94,7 @@ impl Reader {
     }
 }
 impl App {
-    fn clear_auto(&mut self) {
+    pub(super) fn clear_auto(&mut self) {
         if self.reader.automatic {
             self.cancel(true);
             self.preview = None;
@@ -188,6 +188,24 @@ impl App {
     }
     fn show_symbol(&mut self, place: Place, ty: Option<String>) {
         self.load_preview(Hit::local(place.clone()));
+        let target = if self.graph.center.as_ref().is_some_and(|p| p.same(&place)) {
+            Some(PreviewTarget::Center)
+        } else {
+            // A hidden occurrence must not steal the eye from a visible one.
+            let matches = |i: usize| self.graph.nodes[i].hit.place.same(&place);
+            let visible = BOTH
+                .into_iter()
+                .filter(|dir| self.focus.is_none_or(|d| d == *dir))
+                .flat_map(|dir| crate::diagram::visible_nodes(&self.graph, dir))
+                .filter(|&i| matches(i));
+            let best =
+                visible.min_by_key(|&i| (self.selected != Some(i), self.graph.nodes[i].depth));
+            if let Some(i) = best {
+                crate::diagram::anchor(self, i);
+            }
+            best.map(|i| self.graph.preview_target(Some(i)))
+        };
+        self.preview.as_mut().unwrap().target = target;
         self.reader.automatic = true;
         self.reader.ty = ty.map(|name| {
             let mut targets = self

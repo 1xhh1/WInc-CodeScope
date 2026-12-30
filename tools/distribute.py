@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = Path("plugins/codescope")
-CHANNELS = {"lite": "", "colors": "-editor-colors"}
+CHANNELS = {"colors": "-editor-colors", "lite": "-lite"}
 FILES = {"LICENSES-THIRD-PARTY.txt", "OVERVIEW.md", "OVERVIEW.zh.md", "codescope.exe",
          "locales/en-US.json", "locales/zh-CN.json", "plugin.json"}
 
@@ -34,11 +34,15 @@ def check_tag(tag):
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     require(tag == "v" + version == "v" + cargo["version"] and
             [p["version"] for p in lock if p["name"] == "codescope"] == [version], "version mismatch")
+    require(manifest((ROOT / PLUGIN / "plugin.json").read_bytes(), "colors") == version,
+            "the default plugin must use editor colors")
     return version
 
 
 def archive_name(version, channel):
-    return f"xhh.codescope-{version}{CHANNELS[channel]}-windows-x64.zip"
+    # Upgrades from older releases still need the original unsuffixed lite ZIP.
+    suffix = "" if channel == "lite" and version_number(version) < (1, 5, 0) else CHANNELS[channel]
+    return f"xhh.codescope-{version}{suffix}-windows-x64.zip"
 
 
 def verify_zip(path):
@@ -107,6 +111,9 @@ def verify_release(dist, version, base=None):
             names = z.namelist()
             require(len(names) == len(set(names)) and set(names) == FILES | icons and icons, "asset mismatch")
             require(manifest(z.read("plugin.json"), channel) == version, "mismatched release")
+            if channel == "colors":
+                require(json.loads(z.read("plugin.json")) == json.loads((ROOT / PLUGIN / "plugin.json").read_bytes()),
+                        "recommended ZIP differs from the default manifest")
             data = z.read("codescope.exe")
             require(data.startswith(b"MZ") and (binary is None or data == binary), "binary mismatch")
             binary = data

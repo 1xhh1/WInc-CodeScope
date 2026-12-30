@@ -1,4 +1,8 @@
-# CodeScope 1.4.1
+# CodeScope 1.5.0
+
+Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
+
+Click an eye to preview. The active eye is filled. Click it again to close, or choose another eye. Use Call site to inspect each occurrence and Definition to return without moving the editor. The checked frame indicates auto preview.
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust identifier and click the **CodeScope icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 

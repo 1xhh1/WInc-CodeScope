@@ -9,7 +9,7 @@ fn codescope_git_upgrade() {
     let server = PathBuf::from(std::env::var_os("CODESCOPE_SERVER").unwrap());
     let fixture = PathBuf::from(std::env::var_os("CODESCOPE_UPDATE_FIXTURE").unwrap());
     let id = "lh.codescope";
-    for channel in ["lite", "colors"] {
+    for channel in ["colors", "lite"] {
         let dir = search_folder(&format!("cs-update-{channel}"));
         let root = dir.join("plugins");
         let mut app = plugin_app(&dir, &root);
@@ -63,7 +63,7 @@ fn codescope_git_upgrade() {
             winc_config::plugin::Plugin::parse(&spec, "0.4.0").unwrap()
         };
         let old = parse();
-        assert_eq!(old.version, "0.3.10");
+        assert_eq!(old.version, std::env::var("CODESCOPE_OLD_VERSION").unwrap());
         assert!(
             app.state
                 .plugin_grants(id, &old.version, &old.permissions)

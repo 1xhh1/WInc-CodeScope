@@ -37,7 +37,7 @@ fn color(word: &str, tail: &str, ty: Option<&str>) -> Option<&'static str> {
     })
 }
 
-pub(super) fn spans(line: &str, name: &str, ty: Option<&str>, target: bool) -> Vec<Value> {
+pub(super) fn spans(line: &str, name: &str, ty: Option<&str>, target: Option<usize>) -> Vec<Value> {
     let mut out = Vec::new();
     let name = name.rsplit('.').next().unwrap_or(name);
     for m in TOKEN.find_iter(line) {
@@ -45,7 +45,7 @@ pub(super) fn spans(line: &str, name: &str, ty: Option<&str>, target: bool) -> V
         let span = if word.starts_with("//") || word.starts_with("/*") {
             json!({"text":word,"dim":true,"italic":true})
         } else if word == name {
-            json!({"text":word,"fg":"ansi:blue","bold":true,"underline":target})
+            json!({"text":word,"fg":"ansi:blue","bold":true,"underline":target.is_some_and(|at| m.range().contains(&at))})
         } else if let Some(fg) = color(word, &line[m.end()..], ty) {
             json!({"text":word,"fg":fg})
         } else {
@@ -65,9 +65,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_calls_on_generated_lines_underline_only_the_requested_column() {
+        let source = format!("{} /*测*/\tRead(); Read();", " ".repeat(140));
+        let (line, target) =
+            crate::source::excerpt_with_offset(&source, source.rfind("Read").unwrap());
+        let runs = spans(&line, "Read", None, Some(target));
+        let matches: Vec<_> = runs
+            .iter()
+            .filter(|s| s.get("text").is_some_and(|t| t == "Read"))
+            .map(|s| s["underline"].as_bool().unwrap())
+            .collect();
+        assert_eq!(matches, [false, true]);
+    }
+
+    #[test]
     fn preview_keeps_whitespace_and_only_marks_complete_identifiers() {
         let line = r#"  cfg.rpm = rpm_limit + 1; print("rpm"); // 转速 rpm"#;
-        let spans = spans(line, "Motor.rpm", None, true);
+        let spans = spans(line, "Motor.rpm", None, line.find("rpm"));
         let flat: String = spans
             .iter()
             .map(|s| s.as_str().or_else(|| s["text"].as_str()).unwrap())

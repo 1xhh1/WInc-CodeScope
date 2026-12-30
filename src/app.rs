@@ -192,6 +192,18 @@ impl App {
     }
     pub fn render(&mut self) {
         if self.opened {
+            // A removed/hidden path must not leave an orphaned preview. Wait
+            // for the final expansion batch before deciding it disappeared.
+            if !self.loading
+                && self.graph.expanding.is_none()
+                && matches!(
+                    self.preview.as_ref().and_then(|v| v.target.as_ref()),
+                    Some(PreviewTarget::Branch { .. })
+                )
+                && self.preview_branch().is_none()
+            {
+                self.close_preview();
+            }
             self.send(
                 "winc/render",
                 json!({"page":"explore","nodes":crate::ui::render(self)}),
@@ -572,6 +584,7 @@ impl App {
                 self.research = Research::default();
                 self.candidates = None;
                 self.reader.reset();
+                self.close_preview();
                 self.folders = None;
                 self.clear_tint();
                 self.inspector = None;
@@ -663,6 +676,7 @@ impl App {
             ..Graph::default()
         };
         self.preview = None;
+        self.graph_preview = false;
         self.reader.clear_context();
         self.selected = None;
         self.chooser = None;
@@ -770,6 +784,9 @@ impl App {
     }
     // While pinned, follow the inspected symbol without re-centering the graph.
     fn observe_cursor(&mut self) {
+        if self.preview.as_ref().is_some_and(|v| v.target.is_some()) && !self.reader.automatic {
+            return;
+        }
         self.selected = self.active.and_then(|(id, line, column)| {
             let doc = self.docs.get(&id)?;
             let f = doc.enclosing(line, column)?;
@@ -818,24 +835,32 @@ impl App {
         let expansion = self.graph.expansion;
         let offsets = self.offsets;
         if same && expansion == Expansion::Manual {
-            'paths: for node in self.graph.nodes.iter().filter(|n| n.expanded) {
-                let mut chain = vec![node.hit.place.clone()];
-                let mut parent = node.parent;
-                while let Some(i) = parent {
-                    let p = &self.graph.nodes[i];
-                    if !p.expanded {
-                        continue 'paths;
+            for dir in BOTH {
+                for i in crate::diagram::visible_nodes(&self.graph, dir) {
+                    if self.graph.nodes[i].expanded {
+                        self.restore.push((dir, self.graph.branch_path(i)));
                     }
-                    chain.push(p.hit.place.clone());
-                    parent = p.parent;
                 }
-                self.restore.push((node.dir, chain));
             }
         }
+        let saved = self
+            .preview
+            .take()
+            .filter(|v| same && v.target.is_some() && !self.reader.visible());
+        let automatic = self.reader.automatic;
+        let shown = self.graph_preview;
         self.reset_graph(center);
         if same {
             self.graph.expansion = expansion;
             self.offsets = offsets;
+        }
+        if let Some(view) = saved {
+            // reset_graph cancels pending reads. Reissue against the latest
+            // buffer and keep the original path even if indices have shifted.
+            self.load_preview(view.hit);
+            self.preview.as_mut().unwrap().target = view.target;
+            self.reader.automatic = automatic;
+            self.graph_preview = shown;
         }
     }
     fn restore_paths(&mut self) {
@@ -1640,6 +1665,80 @@ impl App {
         }
         self.render();
     }
+    pub fn preview_branch(&self) -> Option<usize> {
+        let PreviewTarget::Branch { dir, path, site } = self.preview.as_ref()?.target.as_ref()?
+        else {
+            return None;
+        };
+        if self.focus.is_some_and(|focus| focus != *dir) {
+            return None;
+        }
+        let mut children: &[usize] = &self.graph.roots[dir.slot()];
+        let mut found = None;
+        for p in path.iter().rev() {
+            let &i = children
+                .iter()
+                .find(|&&i| self.graph.nodes[i].hit.place.same(p))?;
+            let node = &self.graph.nodes[i];
+            found = Some(i);
+            children = if node.expanded {
+                &node.children
+            } else {
+                &[][..]
+            };
+        }
+        found.filter(|&i| {
+            site.as_ref()
+                .is_none_or(|at| self.graph.nodes[i].sites.iter().any(|s| s.same(at)))
+        })
+    }
+    pub fn previewing(&self, idx: Option<usize>) -> bool {
+        if self.panel == Panel::Graph && !self.graph_preview && !self.reader.visible() {
+            return false;
+        }
+        match (self.preview.as_ref().and_then(|v| v.target.as_ref()), idx) {
+            (Some(PreviewTarget::Center), None) => true,
+            (Some(PreviewTarget::Branch { path, .. }), Some(i)) => {
+                path.first()
+                    .is_some_and(|p| p.same(&self.graph.nodes[i].hit.place))
+                    && self.preview_branch() == Some(i)
+            }
+            _ => false,
+        }
+    }
+    pub fn preview_sites(&self) -> Option<(usize, Option<usize>)> {
+        let i = self.preview_branch()?;
+        let b = &self.graph.nodes[i];
+        if b.call_site || !b.alternatives.is_empty() || b.sites.is_empty() {
+            return None;
+        }
+        let PreviewTarget::Branch { site, .. } = self.preview.as_ref()?.target.as_ref()? else {
+            return None;
+        };
+        Some((
+            i,
+            site.as_ref()
+                .and_then(|at| b.sites.iter().position(|p| p.same(at))),
+        ))
+    }
+    fn peek(&mut self, idx: Option<usize>, hit: Hit, site: Option<Place>) {
+        let mut target = self.graph.preview_target(idx);
+        if let PreviewTarget::Branch { site: current, .. } = &mut target {
+            *current = site;
+        }
+        self.selected = None;
+        self.chooser = None;
+        self.load_preview(hit);
+        self.preview.as_mut().unwrap().target = Some(target);
+        self.render();
+    }
+    fn close_preview(&mut self) {
+        self.reader.clear_context();
+        self.cancel(true);
+        self.preview = None;
+        self.selected = None;
+        self.graph_preview = false;
+    }
     fn preview(&mut self, hit: Hit) {
         self.load_preview(hit);
         self.render();
@@ -1881,6 +1980,17 @@ impl App {
         if self.macro_click(id) {
             return;
         }
+        if let Some(stamp) = id.strip_prefix("preview-site-") {
+            if stamp.parse::<u64>().ok() == Some(self.preview_id)
+                && let Some((i, current)) = self.preview_sites()
+            {
+                let node = &self.graph.nodes[i];
+                let next = node.sites.get(current.map_or(0, |n| n + 1)).cloned();
+                let hit = next.clone().map_or_else(|| node.hit.clone(), Hit::local);
+                self.peek(Some(i), hit, next);
+            }
+            return;
+        }
         if let Some((action, rest)) = id.split_once('-')
             && let Some((epoch, key)) = rest.split_once('-')
         {
@@ -1962,8 +2072,12 @@ impl App {
                     }
                 }
                 "peek" => {
-                    self.selected = idx;
-                    self.preview(hit);
+                    if self.previewing(idx) {
+                        self.close_preview();
+                        self.render();
+                    } else {
+                        self.peek(idx, hit, None);
+                    }
                 }
                 "fold" => {
                     if let Some(i) = idx {
@@ -2060,10 +2174,7 @@ impl App {
                 }
             }
             "close" => {
-                self.reader.clear_context();
-                self.cancel(true);
-                self.preview = None;
-                self.selected = None;
+                self.close_preview();
                 self.render();
             }
             "trail" => {
@@ -2103,8 +2214,9 @@ impl App {
             "live" => {
                 self.authorize();
                 self.live = !self.live;
-                if !self.live {
+                if !self.live && self.reader.auto {
                     self.reader.auto = false;
+                    self.clear_auto();
                 }
                 if self.live {
                     self.watch();
@@ -2229,7 +2341,11 @@ impl App {
             "profile-link" => {
                 self.profiles.linked ^= true;
                 self.update_conditions();
-                self.rebuild_graph();
+                if let Some(center) = self.graph.center.clone() {
+                    self.reset_preserving_graph(Some(center.clone()));
+                    self.start_query(center, None, false);
+                }
+                self.render();
                 return true;
             }
             "defines" => {

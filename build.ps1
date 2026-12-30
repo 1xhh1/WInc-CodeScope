@@ -54,7 +54,7 @@ try {
     $spec = Get-Content -LiteralPath "$plugin\plugin.json" -Raw -Encoding utf8 | ConvertFrom-Json
     # The public ZIP name is independent of the installed Winc plugin ID.
     $archiveBase = "xhh.codescope-$($spec.version)"
-    $package = Join-Path $dist "$archiveBase-windows-x64.zip"
+    $package = Join-Path $dist "$archiveBase-lite-windows-x64.zip"
     $editorPackage = Join-Path $dist "$archiveBase-editor-colors-windows-x64.zip"
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     Assert-CodeScopeSuccess 'cargo metadata'
@@ -73,16 +73,16 @@ try {
     New-Item -Path $check -ItemType Directory | Out-Null
     $zip = Join-Path $check 'plugin.zip'
     $unpacked = Join-Path $check 'unpacked'
-    New-CodeScopeArchive $plugin $zip $unpacked
-    # Only the optional build activates on C/C++ documents. Keep the default manifest untouched.
-    $staging = Join-Path $check 'editor-plugin'
+    # The checked-in manifest is the recommended editor-colors installation.
+    New-CodeScopeArchive $plugin "$check\editor.zip" "$check\editor"
+    $staging = Join-Path $check 'lite-plugin'
     Copy-Item -LiteralPath $plugin -Destination $staging -Recurse
-    $spec.main.command.windows += ' --editor-colors'
-    $spec.main | Add-Member -MemberType NoteProperty -Name documents -Value @('c','cpp')
     $permission = $spec.permissions | Where-Object { $_.kind -eq 'process' }
-    $permission | Add-Member -MemberType NoteProperty -Name args -Value @('--editor-colors')
+    $spec.main.command.windows = $permission.command
+    $spec.main.PSObject.Properties.Remove('documents')
+    $permission.PSObject.Properties.Remove('args')
     [IO.File]::WriteAllText("$staging\plugin.json", ($spec | ConvertTo-Json -Depth 16), [Text.UTF8Encoding]::new($false))
-    New-CodeScopeArchive $staging "$check\editor.zip" "$check\editor"
+    New-CodeScopeArchive $staging $zip $unpacked
     Write-Output "Testing in $check"
     python .\tests\macro_smoke.py --exe "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'macro, localization and preprocessor smoke'

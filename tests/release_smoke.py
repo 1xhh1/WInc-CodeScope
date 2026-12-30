@@ -24,6 +24,18 @@ def exercise(base, args):
     assert d.check_tag("v" + args.version) == args.version
     rejected(lambda: d.check_tag("v" + args.version + ".1"))
     d.verify_release(dist, args.version)
+    assert list(d.CHANNELS) == ["colors", "lite"]
+    assert d.archive_name("1.4.1", "lite") == "xhh.codescope-1.4.1-windows-x64.zip"
+    assert d.archive_name(args.version, "lite").endswith("-lite-windows-x64.zip")
+    default = d.archive_name(args.version, "colors")
+    assert default.endswith("-editor-colors-windows-x64.zip")
+    for name in ["README.md", "docs/updates.md"]:
+        text = (d.ROOT / name).read_text(encoding="utf8")
+        assert text.index("https://github.com/1xhh1/CodeScope-colors.git") < text.index("https://github.com/1xhh1/CodeScope-lite.git")
+    assert f"/releases/download/v{args.version}/{default}" in (d.ROOT / "README.md").read_text(encoding="utf8")
+    notes = (d.ROOT / ".github/workflows/release.yml").read_text(encoding="utf8").split("$notes = ", 1)[1]
+    assert notes.index("$env:COLORS.git") < notes.index("$env:LITE.git")
+    assert "xhh.codescope-$env:VERSION-editor-colors-windows-x64.zip" in notes
     for channel in d.CHANNELS:
         subprocess.run(["git", "init", "-q", "-b", "main", base / channel], check=True)
     if args.old:

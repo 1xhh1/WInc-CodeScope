@@ -303,7 +303,45 @@ impl Graph {
     }
 }
 
+// A definition can occur on several paths, even on both sides of a cycle.
+// Node numbers are valid only until the next graph rebuild.
+#[derive(Clone)]
+pub enum PreviewTarget {
+    Center,
+    Branch {
+        dir: Direction,
+        path: Vec<Place>,
+        site: Option<Place>,
+    },
+}
+
+impl Graph {
+    pub fn branch_path(&self, i: usize) -> Vec<Place> {
+        let mut path = Vec::new();
+        let mut current = Some(i);
+        while let Some(i) = current {
+            let node = &self.nodes[i];
+            path.push(node.hit.place.clone());
+            current = node.parent;
+        }
+        path
+    }
+
+    pub fn preview_target(&self, idx: Option<usize>) -> PreviewTarget {
+        match idx {
+            None => PreviewTarget::Center,
+            Some(i) => PreviewTarget::Branch {
+                dir: self.nodes[i].dir,
+                path: self.branch_path(i),
+                site: None,
+            },
+        }
+    }
+}
+
 pub struct Preview {
+    pub target: Option<PreviewTarget>,
+    pub target_byte: Option<usize>,
     ui_lang: crate::locale::Lang,
     pub hit: Hit,
     pub snippet: String,
@@ -321,6 +359,8 @@ impl Preview {
         };
         Self {
             ui_lang,
+            target: None,
+            target_byte: None,
             hit,
             lang: lang.into(),
             snippet: String::new(),
@@ -340,12 +380,15 @@ impl Preview {
             let lines: Vec<String> = (start..=end)
                 .map(|n| {
                     let line = row(text, &starts, n).unwrap_or_default();
-                    let at = if n == p.line {
-                        byte_in_line(line, p.column).unwrap_or_default()
+                    if n == p.line
+                        && let Some(at) = byte_in_line(line, p.column)
+                    {
+                        let (excerpt, offset) = excerpt_with_offset(line, at);
+                        self.target_byte = Some(offset);
+                        excerpt
                     } else {
-                        0
-                    };
-                    source_excerpt(line, at)
+                        source_excerpt(line, 0)
+                    }
                 })
                 .collect();
             self.snippet = lines.join("\n");

@@ -21,6 +21,7 @@ const ACCENT: &str = "#328ec1";
 // Use shape as well as hue. Winc supplies the theme text color.
 const PINNED: &str = "#d99b38";
 const INSPECTING: &str = "#20ad99";
+const EYE: &str = "#007766";
 
 #[derive(Clone, Copy)]
 struct Rect {
@@ -276,10 +277,13 @@ impl Drawing {
         let key = idx.map_or_else(|| "root".into(), |n| n.to_string());
         let suffix = format!("{}-{key}", self.epoch);
         let root = idx.is_none();
-        let chosen = idx.is_some() && app.selected == idx;
+        let peeking = app.previewing(idx);
+        let chosen = peeking || (app.preview.is_none() && idx.is_some() && app.selected == idx);
         let pinned = root && app.locked;
         let (fill, opacity, stroke_alpha) = if pinned {
             (PINNED, 0.15, 0.94)
+        } else if peeking {
+            (INSPECTING, 0.18, 1.0)
         } else if root {
             (ACCENT, 0.14, 0.95)
         } else if chosen {
@@ -403,20 +407,18 @@ impl Drawing {
         write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" fill-opacity="0.94" font-size="12" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,fy+4,escape(&sub)).unwrap();
         let ex = right + PEEK_W / 2 - 1;
         let ey = fy;
-        if chosen
-            || (root
-                && app
-                    .preview
-                    .as_ref()
-                    .is_some_and(|v| v.hit.place.same(place)))
-        {
-            write!(self.svg,r#"<circle cx="{ex}" cy="{ey}" r="10" fill="{INSPECTING}" fill-opacity="0.28" stroke="{INSPECTING}" stroke-width="1.3"/>"#).unwrap();
-        }
-        write!(self.svg,r#"<path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-opacity="0.8" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}" fill-opacity="0.8"/>"#,ex-7).unwrap();
+        let tip = if peeking {
+            // A solid, reversed eye stays readable even on a pinned amber card.
+            write!(self.svg,r##"<rect x="{}" y="{}" width="22" height="21" rx="6" fill="{EYE}" stroke="{INSPECTING}"/><path d="M{} {ey}q8 -12 16 0q-8 12 -16 0Z" fill="#fff"/><circle cx="{ex}" cy="{ey}" r="3.3" fill="{EYE}"/><circle cx="{}" cy="{}" r="1.1" fill="#fff"/>"##, ex-11, ey-10, ex-8,ex+1,ey-1).unwrap();
+            localized!(app.lang, "Close preview · {}", "关闭预览 · {}", place.name)
+        } else {
+            write!(self.svg,r#"<path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-opacity="0.8" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}" fill-opacity="0.8"/>"#,ex-7).unwrap();
+            localized!(app.lang, "Preview {}", "预览 {}", place.name)
+        };
         self.spot(
             format!("peek-{suffix}"),
             [right, bottom, PEEK_W, foot_h],
-            &localized!(app.lang, "Preview {}", "预览 {}", place.name),
+            &tip,
         );
         let origin = b
             .map(|b| {
@@ -482,7 +484,7 @@ impl Drawing {
     }
 }
 
-fn visible_nodes(graph: &Graph, dir: Direction) -> Vec<usize> {
+pub(crate) fn visible_nodes(graph: &Graph, dir: Direction) -> Vec<usize> {
     fn collect(graph: &Graph, ids: &[usize], result: &mut Vec<usize>) {
         for &i in ids {
             result.push(i);
