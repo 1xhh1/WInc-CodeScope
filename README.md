@@ -1,12 +1,14 @@
 # WInc-CodeScope
 
-CodeScope 1.2.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
+CodeScope 1.2.1 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
 
 **把光标放在标识符上，点标签栏的 CodeScope 图标，或按 Ctrl+Alt+G / Ctrl+F9。** 在编辑器内右键也可选 **CodeScope · Toggle Panel**（中文为「CodeScope · 切换面板」），有无选区均可。窗口过窄时 Winc 可能隐藏右侧面板，可尝试拉宽窗口。
 
 工具栏只显示图标。悬停可查看名称和说明，背景标出选中状态；暗色主题下，已开启的开关还会显示圆点，图上方或详情里列出「✓ 已开启」的当前模式。上方从左到右为上游、双向、下游、列表或图、刷新、跟随光标和锁定。有上层记录时，最左端还会显示返回箭头。点函数名跳定义，点行号看调用处，眼睛只预览，加减号只展开或收起。
 
 索引就绪后，数据库、文件夹、条件分支、宏配置、历史和帮助等图标移到图下。图下固定显示「变量读写」「调用路径」「入口追踪」文字按钮；预览区和工程符号页也有「变量读写」入口。
+
+1.2.1 用于验证 Git 分发渠道的更新发现与版本提示，功能与 1.2.0 相同。
 
 1.2.0 多候选跳转改为在 CodeScope 面板内显示候选卡片，可点击候选直接跳转或关闭；面板未打开时仍回退 Winc 原生候选选择器。Winc 0.4.0 插件接口没有鼠标位置的悬浮候选层，因此面板打开时不再调用窗口顶部的 `showPick`。
 
@@ -38,12 +40,12 @@ CodeScope 1.2.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 ## 升级与使用
 
-[Winc 原生更新、ZIP 首次接入与发布说明](docs/updates.md) · [1.0.0 验收记录](docs/validation-1.0.0.md) · [1.0.1 验收记录](docs/validation-1.0.1.md) · [1.1.0 验收记录](docs/validation-1.1.0.md) · [1.2.0 验收记录](docs/validation-1.2.0.md)
+[Winc 原生更新、ZIP 首次接入与发布说明](docs/updates.md) · [1.0.0 验收记录](docs/validation-1.0.0.md) · [1.0.1 验收记录](docs/validation-1.0.1.md) · [1.1.0 验收记录](docs/validation-1.1.0.md) · [1.2.0 验收记录](docs/validation-1.2.0.md) · [1.2.1 验收记录](docs/validation-1.2.1.md)
 
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
-| `xhh.codescope-1.2.0-editor-colors-windows-x64.zip` | 需要在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
-| `xhh.codescope-1.2.0-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
+| `xhh.codescope-1.2.1-editor-colors-windows-x64.zip` | 需要在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
+| `xhh.codescope-1.2.1-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
 
 1. 只选一个 ZIP。安装包文件名以 `xhh.codescope` 开头，插件 ID 沿用 `lh.codescope`，可覆盖升级旧版。在 Winc 打开 **Settings → Plugins → Add Plugin**，选择 ZIP，确认替换并重新启用。按 Winc 提示授权本地程序和工作区文件。
 2. 通过「打开文件夹」打开所有相关源码的**共同根目录**。例如应用代码和驱动分别位于 `app` 和 `drivers`，就打开它们的父目录。仅打开前者会漏掉另一目录里的调用关系。插件不向上搜索父目录。
