@@ -501,6 +501,15 @@ impl Index {
             .then(|| file.to_path_buf())
     }
 
+    pub fn settings_path(&self) -> Option<PathBuf> {
+        let file = cache::location(self.root.as_ref()?).ok()?;
+        Some(
+            file.parent()?
+                .parent()?
+                .join("projects")
+                .join(file.file_name()?),
+        )
+    }
     pub fn includes(&self, path: &str) -> bool {
         self.root
             .as_ref()

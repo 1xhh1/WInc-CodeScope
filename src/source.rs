@@ -4,7 +4,7 @@ use tree_sitter::{Node, Parser};
 
 pub type Docs = BTreeMap<u64, Doc>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Place {
     pub path: String,
     pub name: String,

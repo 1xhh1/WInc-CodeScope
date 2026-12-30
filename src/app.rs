@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 mod navigation;
 mod profiles;
+mod project;
 mod reader;
 pub use profiles::Profiles;
+pub use project::Project;
 mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
@@ -95,6 +97,7 @@ pub struct App {
     semantic_deadline: Option<Instant>,
     semantic_results: [Option<Value>; 2],
     pub trail: Trail,
+    pub project: Project,
     pub research: Research,
     pub options: GraphOptions,
     pub graph: Graph,
@@ -193,6 +196,7 @@ impl App {
         self.send("winc/watchSelection", json!({"enabled":true}));
     }
     fn workspace(&mut self, p: &Value) {
+        self.project = Project::default();
         self.panel = Panel::Split;
         self.research = Research::default();
         self.reader.reset();
@@ -241,6 +245,7 @@ impl App {
             .deadline
             .into_iter()
             .chain(self.index.due)
+            .chain(self.project.due)
             .chain(self.index.save_due)
             .chain(self.reader.due)
             .chain(self.research.due)
@@ -272,6 +277,9 @@ impl App {
                 json!({"message":self.lang.text("Language server timed out. Showing local results.", "语言服务响应超时，继续显示本地结果")}),
             );
             self.render();
+        }
+        if self.project.due.is_some_and(|t| t <= now) {
+            self.save_project();
         }
         if self.index.save_due.is_some_and(|due| due <= now) {
             self.index.flush_saves();
@@ -406,6 +414,7 @@ impl App {
                 if self.index.root.is_some() && self.index.root == local_root(p) {
                     return;
                 }
+                self.save_project();
                 self.cancel_navigation();
                 self.cancel(false);
                 self.clear_tint();
@@ -518,6 +527,7 @@ impl App {
                 self.render();
             }
             "winc/pageClosed" if self.opened => {
+                self.save_project();
                 self.opened = false;
                 self.update_conditions();
                 self.research = Research::default();
@@ -547,6 +557,7 @@ impl App {
             "winc/input" | "winc/submit"
                 if self.opened && p["page"] == "explore" && p["id"] == "exclude-names" =>
             {
+                self.changed_project();
                 self.options.exclude = p["value"]
                     .as_str()
                     .unwrap_or_default()
@@ -696,6 +707,9 @@ impl App {
             return;
         };
         if !self.locked {
+            if self.trail.past.last() != Some(&center) {
+                self.changed_project();
+            }
             self.trail.visit(&center);
         }
         self.start_query(center, None, false);
@@ -998,6 +1012,7 @@ impl App {
                 let jump = std::mem::take(&mut self.pending_definition);
                 if self.index.authorized && (self.opened || jump) {
                     self.index.restore();
+                    self.restore_project();
                 } else if self.index.authorized {
                     // The page was closed before the permission reply. Stay idle.
                     self.index.authorized = false;
@@ -1016,6 +1031,7 @@ impl App {
                 if let Some(input) = r["value"].as_str() {
                     if crate::preproc::flags(input).is_some() {
                         if self.defines != input.trim() {
+                            self.changed_project();
                             self.defines = input.trim().to_owned();
                             self.profiles.values[self.profiles.selected].clone_from(&self.defines);
                             self.update_conditions();
@@ -1632,6 +1648,24 @@ impl App {
         }
         if id != "semantic" && self.checking() {
             self.stop_semantic();
+        }
+        if self.bookmark_click(id, p) {
+            return;
+        }
+        if matches!(
+            id,
+            "profile-a"
+                | "profile-b"
+                | "profile-c"
+                | "profile-link"
+                | "auto-index"
+                | "back"
+                | "forward"
+                | "reset"
+                | "trail"
+        ) || id.starts_with("graph-")
+        {
+            self.changed_project();
         }
         if self.research_click(id, p) || self.navigation_click(id) || self.reader_click(id, p) {
             return;

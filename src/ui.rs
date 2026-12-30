@@ -1431,6 +1431,49 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
         )));
     }
     if app.show_trail {
+        let l = app.lang;
+        let saved = app
+            .graph
+            .center
+            .as_ref()
+            .is_some_and(|center| app.project.bookmarks.iter().any(|p| p.same(center)));
+        let mut tools = vec![hint(localized!(
+            l,
+            "Bookmarks  {}",
+            "书签  {}",
+            app.project.bookmarks.len()
+        ))];
+        if app.graph.center.is_some() {
+            tools.push(tool(
+                "bookmark",
+                if saved {
+                    l.text("Remove bookmark", "移除此书签")
+                } else {
+                    l.text("Bookmark center function", "收藏中心函数")
+                },
+                "winc:tag",
+                "",
+                saved,
+            ));
+        }
+        if !app.project.bookmarks.is_empty() {
+            tools.push(icon(
+                "clear-bookmarks",
+                l.text("Clear bookmarks", "清空书签"),
+                "winc:delete",
+            ));
+        }
+        out.push(row(tools));
+        if app.project.failed {
+            out.push(hint(l.text(
+                "Cannot read or save project preferences.",
+                "无法读取或保存本工程的配置。",
+            )));
+        }
+        if !app.project.bookmarks.is_empty() {
+            let items:Vec<_>=app.project.bookmarks.iter().enumerate().map(|(i,p)|json!({"id":i.to_string(),"text":p.name,"detail":p.detail(),"tooltip":p.path})).collect();
+            out.push(json!({"type":"tree","id":"bookmarks","items":items}));
+        }
         out.push(row(vec![
             hint(localized!(
                 app.lang,

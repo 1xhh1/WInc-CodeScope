@@ -32,7 +32,7 @@ struct Snapshot<'a> {
     symbols: BTreeMap<String, &'a RawValue>,
 }
 
-fn location(root: &Path) -> io::Result<PathBuf> {
+pub(super) fn location(root: &Path) -> io::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

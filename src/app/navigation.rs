@@ -1,7 +1,8 @@
 use super::*;
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GraphOptions {
+    #[serde(skip)]
     pub visible: bool,
     pub exclude: String,
     pub hide_macros: bool,

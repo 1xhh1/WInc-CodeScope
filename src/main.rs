@@ -88,6 +88,7 @@ fn main() -> io::Result<()> {
         }
         out.flush()?;
     }
+    app.save_project();
     Ok(())
 }
 

@@ -64,3 +64,19 @@ with tempfile.TemporaryDirectory() as tmp:
         h.click("profile-a")
         h.see({"Switch","Fast"})
         print("PASS two profiles, unknown guards, incoming and outgoing call filtering")
+
+        h.click("history")
+        h.take("winc/render",lambda _:node(h,"bookmark"))
+        h.click("bookmark")
+        h.take("winc/render",lambda _:node(h,"bookmarks"))
+    put(root,"main.c","\n\n"+code)
+    with session(Path(sys.argv[1]).resolve(),base,root) as h:
+        panel(h,snapshot(1,main,"Switch"),"已读取本地索引")
+        h.click("history")
+        h.take("winc/render",lambda _:node(h,"bookmarks"))
+        assert "BOARD=1" in h.screen and "Run" in h.screen and "Switch" in h.screen
+        h.send("winc/click",dict(page="explore",id="bookmarks",item="0"))
+        h.jump(at(main,3,6))
+        h.click("bookmark")
+        h.take("winc/render",lambda _:not node(h,"bookmarks"))
+        print("PASS bookmarks, saved flags and reading history across restart")
