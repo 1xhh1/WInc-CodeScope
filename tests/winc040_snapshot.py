@@ -13,6 +13,7 @@ parser.add_argument("--exe", type=Path, required=True)
 parser.add_argument("--editor-exe", type=Path)
 parser.add_argument("--zip", type=Path, help="Test Winc's installer in a disposable directory")
 parser.add_argument("--editor-zip", type=Path)
+parser.add_argument("--updates", type=Path, help="Fixture made by release_smoke.py --old 0.3.10 --fixture")
 args = parser.parse_args()
 DIR.mkdir(exist_ok=True, parents=True)
 exe = args.exe.resolve(strict=True)
@@ -117,6 +118,19 @@ if args.zip or args.editor_zip:
         parser.error("Provide --zip, --editor-zip and --editor-exe together")
     env["CODESCOPE_INSTALL_ZIP"] = str(args.zip.resolve(strict=True))
     env["CODESCOPE_INSTALL_EDITOR_ZIP"] = str(args.editor_zip.resolve(strict=True))
+if args.updates:
+    import sys
+    import shutil
+    fixture = args.updates.resolve(strict=True)
+    for channel, suffix in (("lite",""), ("colors","-editor-colors")):
+        shutil.copyfile(ROOT / f"dist/xhh.codescope-0.3.10{suffix}-windows-x64.zip", fixture / f"{channel}.zip")
+    env.update(CODESCOPE_PY=sys.executable, CODESCOPE_SMOKE=str(ROOT / "tests/macro_smoke.py"),
+               CODESCOPE_UPDATE_FIXTURE=str(fixture))
+    include(snapshot.with_name("sources.rs"), (ROOT / "tests/host/winc040_updates.rs").read_text("utf8"))
+    subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
+                    "--lib", "codescope_git_upgrade", "--", "--nocapture"],
+                   env=env, cwd=DIR, check=True)
+    sys.exit(0)
 skip = [] if args.zip else ["--skip", "codescope_040_install_archives"]
 result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
                          "--lib", "codescope_040_", "--", "--nocapture","--test-threads=1", *skip],

@@ -8,7 +8,7 @@ def pack(target):
     root = Path(__file__).resolve().parents[1]
     patterns = (
         ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "build.ps1",
-        "src/**/*.rs", "tests/*.py", "tests/host/*.rs", "docs/*.md", "demo/Cargo.*", "demo/src/*.rs",
+        ".github/workflows/*.yml", "tools/*.py", "src/**/*.rs", "tests/*.py", "tests/host/*.rs", "docs/*.md", "demo/Cargo.*", "demo/src/*.rs",
         "demo/macros/app/*.c", "demo/macros/include/*.h",
         "plugins/codescope/icons/*.svg", "plugins/codescope/plugin.json", "plugins/codescope/OVERVIEW*.md", "plugins/codescope/locales/*.json",
         "plugins/codescope/LICENSES-THIRD-PARTY.txt",

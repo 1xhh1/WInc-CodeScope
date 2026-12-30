@@ -18,6 +18,8 @@ CodeScope 0.4.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 ## 升级与使用
 
+[Winc 原生更新、ZIP 首次接入与发布说明](docs/updates.md) · [Native updates](docs/updates.md)
+
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
 | `xhh.codescope-0.4.0-editor-colors-windows-x64.zip` | 需要在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
