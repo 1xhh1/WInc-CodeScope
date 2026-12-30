@@ -11,11 +11,25 @@ pub struct Conditions {
     pub partial: bool,
 }
 impl Conditions {
+    fn ranges(&self, path: &str) -> &[(u32, State)] {
+        self.editors
+            .get(path)
+            .or_else(|| self.disk.get(path))
+            .map_or(&[], Vec::as_slice)
+    }
+    // An opened editor often just repeats the indexed file's guards.
+    // Only compare the overlay paths when the shared disk map is unchanged.
+    pub fn same_filter(&self, old: &Self) -> bool {
+        Arc::ptr_eq(&self.disk, &old.disk)
+            && self.partial == old.partial
+            && self
+                .editors
+                .keys()
+                .chain(old.editors.keys())
+                .all(|path| self.ranges(path) == old.ranges(path))
+    }
     pub fn state(&self, p: &Place) -> State {
-        let path = key(&p.path);
-        let Some(rows) = self.editors.get(&path).or_else(|| self.disk.get(&path)) else {
-            return State::On;
-        };
+        let rows = self.ranges(&key(&p.path));
         let i = rows.partition_point(|(n, _)| *n <= p.line as u32);
         if i == 0 { State::On } else { rows[i - 1].1 }
     }
@@ -176,6 +190,9 @@ fn editing_out_a_guard_shadows_then_restores_disk_conditions() {
     let edited = update(&docs, &disk);
     assert!(Arc::ptr_eq(&edited.disk, &disk.disk));
     assert_eq!(edited.state(&site), State::On);
+    assert!(!edited.same_filter(&disk));
     let closed = update(&Docs::new(), &edited);
     assert_eq!(closed.state(&site), State::Off);
+    assert!(closed.same_filter(&disk));
+    assert!(!closed.same_filter(&edited));
 }

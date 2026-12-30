@@ -226,6 +226,16 @@ impl Branch {
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_BRANCHES: usize = 420;
 
+// The preset is the initial view for a new center. Manual edits and
+// whole-tree commands belong to this graph, never to the saved preset.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Expansion {
+    #[default]
+    Preset,
+    Manual,
+    All,
+}
+
 #[derive(Default)]
 pub struct Graph {
     pub center: Option<Place>,
@@ -234,7 +244,7 @@ pub struct Graph {
     pub source: [String; 2],
     pub inferred: [bool; 2],
     pub clipped: bool,
-    pub collapsed: bool,
+    pub expansion: Expansion,
     pub auto_expanded: bool,
     pub expanding: Option<(usize, std::time::Instant)>,
 }

@@ -102,6 +102,8 @@ try {
     Assert-CodeScopeSuccess 'project search, live outline and context preview'
     python .\tests\incremental_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'incremental indexing'
+    python .\tests\locked_graph_smoke.py "$unpacked\codescope.exe"
+    Assert-CodeScopeSuccess 'locked graph navigation and delayed conditional filters'
     python .\tests\research_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'references and paths'
     if ($Analyzer) {

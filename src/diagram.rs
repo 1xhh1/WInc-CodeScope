@@ -243,7 +243,7 @@ impl Drawing {
             let x = center.x + center.w - i * button;
             let y = baseline - 5;
             let sign = if i == 2 { 1 } else { -1 };
-            let tint = if app.graph.collapsed && i == 1 {
+            let tint = if app.graph.expansion == Expansion::All && i == 1 {
                 ACCENT
             } else {
                 INK
@@ -943,27 +943,7 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
     } else {
         app.width as i32
     };
-    let full = viewport.is_some();
-    let pad = 4;
-    let w = width - 2 * pad;
-    let (mut d, center, baseline, h) = if app.graph.collapsed {
-        let h = 100;
-        (
-            Drawing {
-                svg: svg_start(width, h),
-                spots: vec![],
-                epoch: app.epoch,
-                full,
-                step: STEP,
-                top: 4,
-            },
-            Rect { x: pad, y: 34, w },
-            21,
-            h,
-        )
-    } else {
-        branches(app, place, width, viewport)
-    };
+    let (mut d, center, baseline, h) = branches(app, place, width, viewport);
     d.graph_actions(app, center, baseline);
     if app.locked {
         let (px, py) = (center.x + 2, baseline - 11);

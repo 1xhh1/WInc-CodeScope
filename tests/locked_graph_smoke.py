@@ -1,0 +1,88 @@
+"""Run against a real plugin and Winc 0.4's isolated jump pipe."""
+from pathlib import Path
+import sys
+import tempfile
+
+from compat_smoke import capture, check
+from index_smoke import names, press, put, snapshot
+from macro_smoke import host, start
+from reader_smoke import node
+from smoke import spot
+
+
+def exercise(exe, base, colors):
+    root = base / "src"
+    main = put(root, "main.c", "void Run(){ First(); Second(); }\nvoid Task(){ Run(); }\n")
+    driver = put(root, "driver.c", "void First(){ Setup(); }\nvoid Second(){ Finish(); }\n")
+    board = put(root, "board.c", "void Setup(){ Write(); }\nvoid Write(){ Last(); }\nvoid Last(){}\nvoid Finish(){}\n")
+    direct = {"Run", "Task", "First", "Second"}
+    manual = direct | {"Setup", "Write"}
+    complete = manual | {"Last", "Finish"}
+    with host(base, root, exe, colors, "zh-CN") as h:
+        start(h, snapshot(1, main, "Run"), "建立工程索引")
+        h.rebuild()
+        h.see(direct)
+        h.send("winc/pageResized", dict(page="explore", width=636, height=940))
+        h.see(direct)
+        for key in ("maximize-graph", "lock", "live"):
+            h.click(key)
+            h.see(direct, "center-file")
+        h.click("profile-link")
+        h.see(direct, "按条件过滤调用")
+        for name, expected in [("First", direct | {"Setup"}), ("Setup", manual)]:
+            press(h.plugin, h.graph, name, "fold")
+            h.see(expected, "已锁定")
+
+        def navigate(word, doc_id, path, line, expected):
+            q = capture(h.user)
+            press(h.plugin, h.graph, word)
+            check(q, path, line, 6)
+            h.see(expected, "已锁定")
+            snapshot_doc = snapshot(doc_id, path, "void " + word)
+            # A real Winc clean-file switch should keep the graph's click IDs.
+            snapshot_doc["modified"] = word == "First"
+            if snapshot_doc["modified"]:
+                # Force a real guard-map change without hiding the calls in the test.
+                snapshot_doc["text"] += "\n#if 0\nvoid Unused(){}\n#endif\n"
+            old_root = spot(h.graph, "Run")["id"]
+            point = dict(line=line, column=6)
+            snapshot_doc["selections"] = [dict(start=point, end=point)]
+            if colors:
+                h.send("winc/documentOpened", snapshot_doc)
+            h.send("winc/selectionChanged", {k:v for k,v in snapshot_doc.items() if k != "text"})
+            req = h.take("winc/getEditor")
+            h.send(id=req["id"], result=snapshot_doc)
+            # Both the editor refresh and the later condition worker must preserve the tree.
+            for stage in ("正在检查条件", "按条件过滤调用"):
+                h.take("winc/render", lambda _: stage in h.screen)
+                actual = names(h.graph)
+                assert "已锁定" in h.screen and node(h, "center-file")["spans"][1]["text"] == "main.c"
+                assert actual == expected, (stage, word, sorted(actual), sorted(expected))
+                if word == "Write":
+                    assert spot(h.graph, "Run")["id"] == old_root
+                print(stage, word, sorted(actual), flush=True)
+
+        navigate("Write", 3, board, 2, manual)
+        navigate("First", 2, driver, 1, manual)
+        # Jump to the inspected call site in the same file, not its definition.
+        q = capture(h.user)
+        press(h.plugin, h.graph, "Setup", "site")
+        check(q, driver, 1, driver.read_text().index("Setup") + 1)
+        h.see(manual, "已锁定")
+        h.click("close-graph")
+        h.see(direct, "已锁定")
+        h.click("reopen-graph")
+        h.see(complete, "已锁定")
+        navigate("Last", 3, board, 3, complete)
+        h.click("collapse-all")
+        h.see(direct, "已锁定")
+        navigate("Second", 2, driver, 2, direct)
+        h.click("expand-all")
+        h.see(complete, "已锁定")
+        print("PASS: pinned cross-file calls, delayed conditional filters, direct and full depth", colors)
+
+
+if __name__ == "__main__":
+    for colors in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise(Path(sys.argv[1]).resolve(), Path(tmp), colors)

@@ -38,22 +38,26 @@ impl App {
         }
         self.restore.clear();
         self.graph.expanding = None;
-        self.graph.collapsed = !open;
+        self.graph.expansion = if open {
+            Expansion::All
+        } else {
+            Expansion::Manual
+        };
+        self.graph.auto_expanded = false;
         self.chooser = None;
         self.selected = None;
         self.offsets = [0; 2];
         for node in &mut self.graph.nodes {
             node.expanded = false;
         }
-        if open && !self.loading {
-            self.graph.auto_expanded = true;
-            self.expand_batch(0);
+        if !self.loading {
+            self.expand_levels();
         }
         self.render();
     }
 
     pub(super) fn expand_levels(&mut self) {
-        if !self.graph.auto_expanded && self.options.levels > 0 {
+        if !self.graph.auto_expanded && self.graph.expansion != Expansion::Manual {
             self.graph.auto_expanded = true;
             self.expand_batch(0);
         }
@@ -63,9 +67,11 @@ impl App {
     // cursor changes and collapse clicks instead of queuing one LSP call per node.
     pub(super) fn expand_batch(&mut self, mut i: usize) {
         self.graph.expanding = None;
-        if self.graph.collapsed || self.options.levels == 0 {
-            return;
-        }
+        let levels = match self.graph.expansion {
+            Expansion::Preset if self.options.levels > 0 => self.options.levels,
+            Expansion::All => MAX_DEPTH - 1,
+            _ => return,
+        };
         let start = Instant::now();
         let mut reads = 0;
         while i < self.graph.nodes.len() && i < MAX_BRANCHES {
@@ -74,11 +80,11 @@ impl App {
                 break;
             }
             let n = &self.graph.nodes[i];
-            if n.depth <= self.options.levels
+            if n.depth <= levels
                 && self.focus.is_none_or(|dir| dir == n.dir)
                 && n.parent.is_none_or(|p| self.graph.nodes[p].expanded)
                 && n.expandable(&self.docs)
-                && (n.loaded || n.indexed)
+                && (n.loaded || (n.indexed && n.origin.is_empty()))
                 && !(self.options.unique
                     && self.graph.nodes[..i].iter().any(|prev| {
                         prev.dir == n.dir && prev.expanded && prev.hit.place.same(&n.hit.place)

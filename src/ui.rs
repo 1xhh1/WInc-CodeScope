@@ -600,8 +600,8 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             "tooltip":lang.text("Show the center function’s file and line above the graph.", "在图上方显示中心函数的定义文件和行号。")});
         let mut display = vec![];
         if center.is_some() {
-            display.push(json!({"type":"button","id":"collapse-all","text":lang.text("Collapse all","全部折叠"),"tooltip":lang.text("Keep the center and hide all branches.","保留中心函数，收起所有分支。")}));
-            display.push(json!({"type":"button","id":"expand-all","text":lang.text("Expand all","全部展开"),"tooltip":lang.text("Expand the selected directions to the configured level.","按当前方向、过滤条件和层数展开。")}));
+            display.push(json!({"type":"button","id":"collapse-all","text":lang.text("Collapse all","全部折叠"),"tooltip":lang.text("Keep the current function and its direct callers and callees.","保留当前函数、直接调用它的函数和它直接调用的函数。")}));
+            display.push(json!({"type":"button","id":"expand-all","text":lang.text("Expand all","全部展开"),"tooltip":lang.text("Expand all reachable branches in the current directions and filters.","按当前方向和过滤条件，递归展开当前函数的所有可解析分支。")}));
             if app.width != 0 && app.width < 410 {
                 out.push(strip(std::mem::take(&mut display)));
             }
@@ -611,7 +611,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
         let depth = f.levels + 1;
         let controls = vec![
-            json!({"type":"button","id":"graph-levels","text":localized!(lang,"Levels {depth}","展开 {depth} 层")}),
+            json!({"type":"button","id":"graph-levels","text":localized!(lang,"Initial {depth}","初始 {depth} 层"),"tooltip":lang.text("Initial depth for a new graph. Expand all goes deeper.","设置新图的初始层数。全部展开可继续深入。")}),
             tool(
                 "graph-unique",
                 lang.text("Expand each symbol once", "重复分支只展开一次"),
@@ -1569,6 +1569,9 @@ pub fn render(app: &App) -> Vec<Value> {
         if app.loading || app.graph.clipped {
             used += 40;
         }
+        if app.graph.expanding.is_some() {
+            used += 40;
+        }
         if app.graph_preview && app.reader.ambiguous.is_some() {
             used += 166;
         }
@@ -1633,15 +1636,6 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                     {"text":line,"bold":true,"link":target}]}));
             viewport.map(|h| h - 32)
         };
-        if app.graph.collapsed && app.show_list {
-            let width = if app.width == 0 { 640 } else { app.width };
-            let name = fit(&place.name, (width.saturating_sub(123) / 9).max(7));
-            out.push(json!({"type":"box","style":"surface","direction":"row","align":"center","gap":8,"children":[
-                {"type":"link","text":name,"id":format!("go-{}-root",app.epoch),"tooltip":place.name},
-                {"type":"button","id":"reopen-graph","text":app.lang.text("Expand all","全部展开"),"tooltip":app.lang.text("Restore the configured levels","恢复设定层数")}
-            ]}));
-            return;
-        }
         if app.graph.expanding.is_some() {
             out.push(hint(app.lang.text("Expanding…", "正在展开…")));
         }

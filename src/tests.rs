@@ -2258,7 +2258,7 @@ fn center_file_uses_pinned_definition_and_persists_across_filter_reset() {
     );
 }
 #[test]
-fn global_actions_keep_center_and_respect_direction_filters_depth_and_cycles() {
+fn global_actions_keep_direct_edges_then_walk_past_default_depth_with_filters_and_cycles() {
     let mut a = App::default();
     a.opened = true;
     a.docs.insert(1, Doc::new("D:/work/main.c","c",
@@ -2269,13 +2269,11 @@ fn global_actions_keep_center_and_respect_direction_filters_depth_and_cycles() {
     click(&mut a, "outgoing");
     let center = a.graph.center.clone();
     let epoch = a.epoch;
-    a.options.levels = 2;
     click(&mut a, "collapse-all");
-    assert!(a.graph.collapsed);
     let panel = serde_json::to_string(&crate::ui::render(&a)).unwrap();
     assert!(panel.contains("reopen-graph") && panel.contains("relationships"));
     let folded = current_diagram(&a);
-    assert!(visible_cards(&folded).is_empty());
+    assert_eq!(visible_cards(&folded), a.graph.roots[Direction::Out.slot()]);
     let spots = folded["hotspots"].as_array().unwrap();
     assert_eq!(
         spots
@@ -2286,14 +2284,14 @@ fn global_actions_keep_center_and_respect_direction_filters_depth_and_cycles() {
         ["close-graph", "reopen-graph"]
     );
     click(&mut a, "reopen-graph");
-    assert!(!a.graph.collapsed);
+    assert_eq!(a.options.levels, 0);
     let view = current_diagram(&a);
     let mut visible = visible_cards(&view)
         .iter()
         .map(|&i| a.graph.nodes[i].hit.place.name.as_str())
         .collect::<Vec<_>>();
     visible.sort_unstable();
-    assert_eq!(visible, ["A", "B", "C", "Center"]);
+    assert_eq!(visible, ["A", "B", "C", "Center", "D"]);
     assert!(a.graph.nodes.iter().any(|n| n.looped && !n.expanded));
     assert!(
         a.graph
@@ -2326,6 +2324,180 @@ fn global_actions_keep_center_and_respect_direction_filters_depth_and_cycles() {
     assert!(!a.outbox.iter().any(|m| m["method"] == "winc/openFile"));
 }
 #[test]
+fn pinned_refresh_keeps_manual_depth_and_both_first_level_sides_in_list_and_graph() {
+    let mut a = App::default();
+    a.opened = true;
+    a.subscribed = true;
+    a.width = 624;
+    a.height = 950;
+    a.docs.insert(1, Doc::new("D:/work/control.c","c",
+        "void Run(){ First(); Second(); }\nvoid Task(){ Run(); }\nvoid Button(){ Run(); }\nvoid First(){ Setup(); }\nvoid Second(){ Wake(); }\nvoid Setup(){ Write(); }\nvoid Write(){}\nvoid Wake(){}".into(), 1));
+    a.active = Some((1, 1, 6));
+    a.options.levels = 1;
+    a.refresh();
+    click(&mut a, "lock");
+    let cards = |a: &App| {
+        let mut names = visible_cards(&current_diagram(a))
+            .into_iter()
+            .map(|i| a.graph.nodes[i].hit.place.name.clone())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    };
+    let direct = ["Button", "First", "Second", "Task"];
+    assert_eq!(
+        cards(&a),
+        ["Button", "First", "Second", "Setup", "Task", "Wake"]
+    );
+    click(&mut a, "close-graph");
+    click(&mut a, "refresh");
+    assert_eq!(cards(&a), direct);
+    click(&mut a, "layout");
+    let view = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(
+        view.contains("Task")
+            && view.contains("Button")
+            && view.contains("First")
+            && view.contains("Second")
+            && !view.contains("Setup")
+    );
+    click(&mut a, "layout");
+    let first = a.graph.roots[1][0];
+    let key = format!("fold-{}-{first}", a.epoch);
+    click(&mut a, &key);
+    click(&mut a, "refresh");
+    assert_eq!(cards(&a), ["Button", "First", "Second", "Setup", "Task"]);
+    click(&mut a, "expand-all");
+    let full = [
+        "Button", "First", "Second", "Setup", "Task", "Wake", "Write",
+    ];
+    assert_eq!(cards(&a), full);
+    a.active = Some((1, 7, 6));
+    click(&mut a, "refresh");
+    assert_eq!(cards(&a), full);
+    assert_eq!(a.graph.nodes[a.selected.unwrap()].hit.place.name, "Write");
+    click(&mut a, "collapse-all");
+    assert_eq!(cards(&a), direct);
+    click(&mut a, "lock");
+    a.active = Some((1, 4, 6));
+    a.refresh();
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "First");
+    assert_eq!(cards(&a), ["Button", "Run", "Setup", "Task", "Write"]);
+}
+
+#[test]
+fn pinned_snapshot_survives_a_jump_and_is_released_on_unlock() {
+    let mut a = App::default();
+    a.opened = true;
+    a.live = true;
+    let select = |a: &mut App, id: u64, file: &str, body: &str| {
+        let mut p = snapshot("c", file, body);
+        p["document"] = json!(id);
+        p["selections"] = json!([{"end":{"line":1,"column":6}}]);
+        a.receive(&event("winc/selectionChanged", p.clone()));
+        a.refresh();
+        let req = query(a, "winc/getEditor");
+        a.receive(&json!({"id":req,"result":p}));
+    };
+    select(
+        &mut a,
+        1,
+        r"\\?\D:\work\buffer.c",
+        "void Root(){ Mid(); }\nvoid Mid(){ Leaf(); }\nvoid Leaf(){}",
+    );
+    click(&mut a, "lock");
+    let fold = format!("fold-{}-0", a.epoch);
+    click(&mut a, &fold);
+    assert_eq!(a.graph.nodes[1].hit.place.name, "Leaf");
+    for id in [2, 3] {
+        select(
+            &mut a,
+            id,
+            &format!("D:/work/other{id}.c"),
+            "void Other(){}",
+        );
+        assert!(a.locked && a.graph.nodes[0].expanded);
+        assert_eq!(a.graph.center.as_ref().unwrap().name, "Root");
+        assert_eq!(a.docs.keys().copied().collect::<Vec<_>>(), [1, id]);
+    }
+    click(&mut a, "lock");
+    a.refresh();
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "Other");
+    assert_eq!(a.docs.keys().copied().collect::<Vec<_>>(), [3]);
+    assert!(a.graph.nodes.is_empty());
+}
+
+#[test]
+fn locked_jump_on_a_later_page_keeps_the_same_visible_branch() {
+    let mut a = App::default();
+    a.opened = true;
+    a.subscribed = true;
+    a.width = 624;
+    a.height = 650;
+    let calls = (0..28).map(|i| format!("Do{i}();")).collect::<String>();
+    let defs = (0..28)
+        .map(|i| format!("void Do{i}(){{ Leaf{i}(); }}\nvoid Leaf{i}(){{}}\n"))
+        .collect::<String>();
+    a.docs.insert(
+        1,
+        Doc::new(
+            "D:/work/main.c",
+            "c",
+            format!("void Run(){{ {calls} }}\n{defs}"),
+            1,
+        ),
+    );
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    click(&mut a, "lock");
+    click(&mut a, "maximize-graph");
+    let next = current_diagram(&a)["hotspots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tooltip"] == "Next group")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    click(&mut a, &next);
+    let first = visible_cards(&current_diagram(&a))[0];
+    assert!(first > 0);
+    let fold = format!("fold-{}-{first}", a.epoch);
+    click(&mut a, &fold);
+    let child = a.graph.nodes[first].children[0];
+    let jump = format!("go-{}-{child}", a.epoch);
+    click(&mut a, &jump);
+    let before = visible_cards(&current_diagram(&a));
+    assert!(before.contains(&child));
+    let place = &a.graph.nodes[child].hit.place;
+    a.active = Some((1, place.line, place.column));
+    click(&mut a, "refresh");
+    assert_eq!(visible_cards(&current_diagram(&a)), before);
+    assert_eq!(a.selected, Some(child));
+    assert!(a.graph.nodes[first].expanded);
+}
+
+#[test]
+fn expand_all_visits_deep_calls_and_stops_at_the_graph_limit() {
+    let mut a = App::default();
+    a.opened = true;
+    let code = (0..MAX_DEPTH + 3)
+        .map(|i| format!("void step{i}(){{ step{}(); }}\n", i + 1))
+        .collect();
+    a.docs.insert(1, Doc::new("D:/work/deep.c", "c", code, 1));
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    click(&mut a, "expand-all");
+    assert_eq!(a.graph.nodes.len(), MAX_DEPTH);
+    let leaf = a.graph.nodes.last().unwrap();
+    assert_eq!(leaf.depth, MAX_DEPTH);
+    assert!(!leaf.expandable(&a.docs));
+    click(&mut a, "close-graph");
+    assert_eq!(visible_cards(&current_diagram(&a)).len(), 1);
+}
+
+#[test]
 fn expanding_large_graph_yields_and_collapse_interrupts_it() {
     let mut a = App::default();
     a.opened = true;
@@ -2341,12 +2513,13 @@ fn expanding_large_graph_yields_and_collapse_interrupts_it() {
     a.docs.insert(1, Doc::new("D:/work/large.c", "c", code, 1));
     a.active = Some((1, 1, 7));
     a.refresh();
-    a.options.levels = 1;
     click(&mut a, "expand-all");
     assert!(a.graph.expanding.is_some());
     assert!(a.graph.nodes.len() <= 72);
     click(&mut a, "collapse-all");
     assert!(a.graph.expanding.is_none());
+    assert_eq!(a.graph.roots[1].len(), 60);
+    assert!(a.graph.nodes.iter().all(|n| !n.expanded));
     click(&mut a, "expand-all");
     for _ in 0..12 {
         if let Some((i, _)) = a.graph.expanding {

@@ -1,4 +1,4 @@
-# CodeScope 1.4.0
+# CodeScope 1.4.1
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust identifier and click the **CodeScope icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
@@ -48,7 +48,7 @@ Place the caret on a C/C++ function, macro, global or local variable, struct/typ
 
 The file and line above the graph link to the center definition. Locking the graph keeps this location stable. Use the funnel button and toggle **Show source file** to change the workspace preference.
 
-**Collapse all** keeps only the center. **Expand all** restores the selected directions and filters to the chosen depth of 1–4 levels. The default is one direct level. Local expansion stops at recursion, with at most 80 entries per group and 420 branches overall. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
+**Collapse all** keeps the center and its direct callers and callees. **Expand all** follows every resolvable branch from the center using the current directions and filters. The 1–4 level preset controls the initial view. Expansion stops at recursion, with limits of 8 levels, 80 entries per group and 420 branches overall. Locked graphs keep their expanded paths during cross-file navigation and background condition checks. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
 
 **Call sites** lists direct calls in source order, including repeated calls. Click a snippet to jump to the original line and column. Close the report to return to the graph.
 

@@ -76,6 +76,13 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         .unwrap();
         std::fs::write(&target, "int read_sensor(void) { return 35; }\nint read_channel(void) { return read_sensor(); }\n").unwrap();
     }
+    // Two callers, two direct callees, two deeper branches in a second file.
+    let pinned_main = "void ControlMode(void) { ApplyPins(); WakeRadio(); }\nvoid TimerTick(void) { ControlMode(); }\nvoid UserSwitch(void) { ControlMode(); }\n";
+    let pinned_driver = "void ApplyPins(void) { ConfigurePin(); }\nvoid ConfigurePin(void) { WriteRegister(); }\nvoid WriteRegister(void) {}\nvoid WakeRadio(void) { StartClock(); }\nvoid StartClock(void) {}\n";
+    if controls {
+        std::fs::write(dir.join("control.c"), pinned_main).unwrap();
+        std::fs::write(dir.join("driver.c"), pinned_driver).unwrap();
+    }
     // Exercise the same long, branched graph at several real content sizes.
     let mut cycle = String::from("void ProcessSensorCycle(void) {\n");
     if controls {
@@ -1080,29 +1087,31 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             reader_frame!("center-file");
             send(&press_named(&mut app,"collapse-all"));
             let closed=reader_frame!("reopen-graph");
-            assert!(closed.contains("center-file") && count_cards(&app)==1);
+            assert!(closed.contains("center-file") && closed.contains("RunMeasurementTask")
+                && closed.contains("StartChannelConversion") && !closed.contains("ConfigurePeripheralClock"));
             save(&app,&format!("folded-{locale}-{w}"));
             send(&press_named(&mut app,"expand-all"));
-            reader_frame!("relationships");
+            reader_frame!("ConfigurePeripheralClock");
             send(&press_named(&mut app,"graph-options"));
             reader_frame!("relationships");
         }
-        for (id,selection,label) in [("close-graph",1,"collapse"), ("reopen-graph",2,"expand")] {
-            let msg = if extended {
-                image_menu(&mut app,label,selection);
+        let bulk_click = |app: &mut App, selection:usize, label:&str| {
+            let id = if selection==1 {"close-graph"} else {"reopen-graph"};
+            if extended {
+                image_menu(app,label,selection);
                 app.code_fake_sent(plugin).into_iter().find(|m| m.contains("winc/click") && m.contains(id))
                     .unwrap_or_else(||panic!("image context menu did not send {id}"))
             } else {
-                graph_click(&mut app,id,"")
-            };
-            send(&msg);
+                graph_click(app,id,"")
+            }
+        };
+        for (selection,label) in [(1,"collapse"), (2,"expand")] {
+            send(&bulk_click(&mut app,selection,label));
             let frame = reader_frame!("relationships");
             assert!(frame.contains("ProcessSensorCycle") && frame.contains("center-file"));
-            if selection==1 {
-                assert_eq!(count_cards(&app),1);
-            } else {
-                assert!(count_cards(&app)>2 && frame.contains("StartChannelConversion"));
-            }
+            assert!(count_cards(&app)>2 && frame.contains("StartChannelConversion")
+                && frame.contains("RunMeasurementTask"));
+            assert_eq!(frame.contains("ConfigurePeripheralClock"), selection==2);
             save(&app,&format!("after-{label}-{locale}"));
         }
         send(&press_named(&mut app,"call-sites"));
@@ -1215,6 +1224,89 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         send(&action("auto-preview"));
         cycle_frame!("ProcessSensorCycle");
         eprintln!("CodeScope symbols {locale}: outline, real field input, preview, graph, 336 / 594");
+        // Test the complete interaction after the second, asynchronous render.
+        // Checking just the immediate highlight would miss the lost expansion.
+        app.palette=Arc::clone(&dark_palette);
+        send(&panel_size(&mut app,624,1040));
+        reader_frame!("relationships");
+        send(&action("maximize-graph"));
+        reader_frame!("relationships");
+        send(&action("live"));
+        reader_frame!("relationships");
+        macro_rules! switch_file {
+            ($id:expr, $file:expr, $src:expr, $line:expr) => {{
+                let pos = Json::object([("line", Json::Number($line)), ("column", Json::Number(6.))]);
+                let state = Json::object([
+                    ("path", text(&dir.join($file).to_string_lossy())),
+                    ("text", text($src)), ("document", Json::Number($id)),
+                    ("revision", Json::Number(1.)), ("language", text("c")),
+                    ("selections", Json::Array(vec![Json::object([("start", pos.clone()), ("end", pos)])])),
+                ]);
+                send(&notification("winc/selectionChanged",state.clone()));
+                loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    let msg=Json::parse(&body).unwrap();
+                    match msg.get("method").unwrap().as_str().unwrap() {
+                        "winc/getEditor" => {
+                            send(&Json::object([("jsonrpc",text("2.0")),("id",msg.get("id").unwrap().clone()),("result",state.clone())]).compact());
+                            break;
+                        }
+                        "winc/watchSelection" | "winc/render" => (),
+                        _ => panic!("unexpected document request {body}"),
+                    }
+                }
+            }}
+        }
+        switch_file!(91., "control.c", pinned_main, 1.);
+        reader_frame!("ControlMode");
+        send(&action("lock"));
+        reader_frame!(if zh {"已锁定"} else {"Locked"});
+        send(&action("profile-link"));
+        let settled = if zh {"按条件过滤调用"} else {"Conditional calls"};
+        reader_frame!(settled);
+        send(&graph_click(&mut app,"fold-","ApplyPins"));
+        reader_frame!("ConfigurePin");
+        send(&graph_click(&mut app,"fold-","ConfigurePin"));
+        reader_frame!("WriteRegister");
+        assert_eq!(count_cards(&app),7);
+        save(&app,&format!("pin-before-{locale}"));
+        send(&graph_click(&mut app,"go-","WriteRegister"));
+        let (request,ack)=received.recv_timeout(limit).expect("pinned nested call jump");
+        assert_eq!(request.targets.len(),1);
+        assert_eq!(request.targets[0].path,dir.join("driver.c"));
+        ack.send(true).unwrap();
+        app.open_files_for_caller(&request.targets,None);
+        let start=Instant::now();
+        while app.editor.active().unwrap().is_pending() {
+            app.poll_loads();
+            assert!(start.elapsed()<limit);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let tab=app.editor.active().unwrap();
+        assert_eq!(tab.path.as_ref(),Some(&dir.join("driver.c")));
+        assert_eq!(tab.selection.head,pinned_driver.find("WriteRegister(void)").unwrap());
+        reader_frame!("WriteRegister");
+        switch_file!(92., "driver.c", pinned_driver, 3.);
+        for stage in [if zh {"正在检查条件"} else {"Checking conditions"}, settled] {
+            let frame=reader_frame!(stage);
+            assert!(frame.contains("control.c") && frame.contains("ControlMode")
+                && frame.contains("WriteRegister") && frame.contains("ConfigurePin") && !frame.contains("StartClock"));
+            assert_eq!(count_cards(&app),7);
+        }
+        save(&app,&format!("pin-after-{locale}"));
+        for (selection,label) in [(1,"direct"), (2,"full")] {
+            send(&bulk_click(&mut app,selection,label));
+            let frame=reader_frame!("relationships");
+            for name in ["ControlMode","TimerTick","UserSwitch","ApplyPins","WakeRadio"] {
+                assert!(frame.contains(name), "missing {name} after {label}");
+            }
+            for name in ["ConfigurePin","WriteRegister","StartClock"] {
+                assert_eq!(frame.contains(name), selection==2, "{name} after {label}");
+            }
+            assert_eq!(count_cards(&app),if selection==1 {5} else {8});
+            save(&app,&format!("pin-{label}-{locale}"));
+        }
+        eprintln!("Pinned {locale}: clicked WriteRegister, verified editor location and both filtered renders, direct=5 full=8");
         // Optional larger fixture for capturing real in-progress frames, isolated
         // from the small graph whose exact positions are asserted above.
         if zh && std::env::var_os("CODESCOPE_CAPTURE_PROGRESS").is_some() {

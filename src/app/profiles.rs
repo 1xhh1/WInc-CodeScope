@@ -9,6 +9,7 @@ pub struct Profiles {
     pub map: Option<std::sync::Arc<Conditions>>,
     pub due: Option<Instant>,
     job: Option<Task>,
+    filter_changed: bool,
     snapshots: Vec<(u64, u64, String)>,
 }
 impl App {
@@ -17,6 +18,7 @@ impl App {
         p.map = None;
         p.unknown = false;
         p.job = None;
+        p.filter_changed = false;
         p.due = None;
         p.snapshots.clear();
         self.overlay_conditions();
@@ -51,13 +53,27 @@ impl App {
     }
     pub(super) fn poll_conditions(&mut self) {
         if let Some(map) = self.profiles.job.as_ref().and_then(Task::poll) {
+            self.profiles.filter_changed |= self
+                .profiles
+                .map
+                .as_ref()
+                .is_none_or(|old| !map.same_filter(old));
             self.profiles.map = Some(std::sync::Arc::new(map));
             self.profiles.job = None;
             self.profiles.due = None;
             // Coalesce edits made while the background scan was in flight.
             self.overlay_conditions();
             if self.profiles.job.is_none() {
-                self.rebuild_graph();
+                if std::mem::take(&mut self.profiles.filter_changed)
+                    && let Some(center) = self.graph.center.clone()
+                {
+                    self.reset_preserving_graph(Some(center.clone()));
+                    self.start_query(center, None, false);
+                    if self.locked {
+                        self.observe_cursor();
+                    }
+                }
+                self.render();
             }
         } else {
             self.profiles.due = Some(Instant::now() + Duration::from_millis(90));

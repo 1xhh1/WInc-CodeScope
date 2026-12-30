@@ -376,6 +376,24 @@ impl App {
             self.schedule(false);
         }
     }
+    // Snapshot-only hosts usually need one editor. Also retain the pinned
+    // definition so a jump cannot replace unsaved calls with the disk index.
+    fn replace_snapshot(&mut self, r: &Value) {
+        if !self.subscribed {
+            let path = r["path"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_start_matches(r"\\?\");
+            let pinned = self
+                .graph
+                .center
+                .as_ref()
+                .filter(|p| self.locked && !same_path(&p.path, path));
+            self.docs
+                .retain(|_, d| pinned.is_some_and(|p| same_path(&p.path, &d.path)));
+        }
+        self.upsert(r);
+    }
     fn upsert(&mut self, p: &Value) {
         if let Some(id) = p["document"].as_u64() {
             if let Some(doc) = Doc::from(p) {
@@ -717,13 +735,16 @@ impl App {
             if refresh_reader && (moved || self.reader.visible() && self.reader.file.is_none()) {
                 self.refresh_reader(false);
             }
-            if changed || self.selected != before || refresh_reader {
+            if changed
+                || self.selected != before
+                || refresh_reader
+                || (cursor_changed && self.profiles.due.is_some())
+            {
                 self.render();
             }
             return;
         }
-        self.save_paths(place.as_ref());
-        self.reset_graph(place.clone());
+        self.reset_preserving_graph(place.clone());
         let Some(center) = place else {
             self.locked = false;
             if refresh_reader {
@@ -784,9 +805,19 @@ impl App {
         q.parent
             .map_or_else(|| BOTH.to_vec(), |i| vec![self.graph.nodes[i].dir])
     }
-    fn save_paths(&mut self, place: Option<&Place>) {
+    // Editor snapshots and the later conditional-filter result can both
+    // refresh the same tree. Never interpret either as a new graph command.
+    fn reset_preserving_graph(&mut self, center: Option<Place>) {
         self.restore.clear();
-        if self.graph.center.as_ref() == place && place.is_some() {
+        let same = self
+            .graph
+            .center
+            .as_ref()
+            .zip(center.as_ref())
+            .is_some_and(|(a, b)| a.same(b));
+        let expansion = self.graph.expansion;
+        let offsets = self.offsets;
+        if same && expansion == Expansion::Manual {
             'paths: for node in self.graph.nodes.iter().filter(|n| n.expanded) {
                 let mut chain = vec![node.hit.place.clone()];
                 let mut parent = node.parent;
@@ -801,13 +832,14 @@ impl App {
                 self.restore.push((node.dir, chain));
             }
         }
+        self.reset_graph(center);
+        if same {
+            self.graph.expansion = expansion;
+            self.offsets = offsets;
+        }
     }
     fn restore_paths(&mut self) {
         if self.loading {
-            return;
-        }
-        if self.graph.collapsed {
-            self.restore.clear();
             return;
         }
         self.expand_levels();
@@ -1138,11 +1170,21 @@ impl App {
                     return;
                 }
                 self.snapshot_needed = false;
-                if !self.subscribed {
-                    self.docs.clear();
-                }
-                self.upsert(r);
-                self.force = true;
+                // Opening another clean file in a locked, indexed graph is
+                // navigation. In particular, don't restart an in-flight walk
+                // or replace a full tree with its first batch on each jump.
+                let navigating = self.locked
+                    && self.index.complete
+                    && !self.force
+                    && r["modified"] == false
+                    && r["document"].as_u64() != self.observed_at.map(|a| a.0)
+                    && self.graph.center.as_ref().is_some_and(|center| {
+                        r["path"]
+                            .as_str()
+                            .is_some_and(|path| !same_path(path, &center.path))
+                    });
+                self.replace_snapshot(r);
+                self.force = !navigating;
                 self.refresh();
                 return;
             }
@@ -1254,8 +1296,7 @@ impl App {
                         return;
                     }
                     let results = std::mem::take(&mut self.semantic_results);
-                    self.save_paths(Some(&q.target));
-                    self.reset_graph(Some(q.target.clone()));
+                    self.reset_preserving_graph(Some(q.target.clone()));
                     for (side, response) in BOTH.into_iter().zip(results) {
                         self.apply_calls(&q, side, response.as_ref().unwrap());
                     }
@@ -1399,10 +1440,7 @@ impl App {
                 );
                 return;
             }
-            if !self.subscribed {
-                self.docs.clear();
-            }
-            self.upsert(r);
+            self.replace_snapshot(r);
             if self.opened && !self.live && !self.subscribed {
                 self.selection(r);
             }
@@ -1587,11 +1625,12 @@ impl App {
         self.render();
     }
     fn expand(&mut self, i: usize, open: bool) {
-        self.graph.expanding = None;
         let node = &mut self.graph.nodes[i];
         if open && !node.expandable(&self.docs) {
             return;
         }
+        self.graph.expanding = None;
+        self.graph.expansion = Expansion::Manual;
         node.expanded = open;
         if open && !node.loaded && node.origin.is_empty() {
             node.origin = self.lang.text("Looking up…", "查询中…").into();
@@ -2052,6 +2091,11 @@ impl App {
             "lock" => {
                 self.locked = !self.locked;
                 if !self.locked {
+                    // Snapshot hosts stop tracking the old center on unlock.
+                    if !self.subscribed {
+                        self.docs
+                            .retain(|&id, _| self.active.is_some_and(|a| a.0 == id));
+                    }
                     self.schedule(true);
                 }
                 self.render();
