@@ -42,8 +42,14 @@ jobs:
           "WINC=$($exe.FullName)" >> $env:GITHUB_ENV
       - name: Test and package both editions
         run: |
-          ./build.ps1 -Winc $env:WINC
-          python tests/release_smoke.py $env:VERSION --winc $env:WINC
+          try {
+            ./build.ps1 -Winc $env:WINC
+          } catch {
+            Write-Output "::error file=build.ps1,line=$($_.InvocationInfo.ScriptLineNumber)::$($_.Exception.Message)"
+            throw
+          }
+      - name: Exercise Git delivery and verify both editions
+        run: python tests/release_smoke.py $env:VERSION --winc $env:WINC
       - name: Prepare dedicated Git channels
         if: github.event_name == 'push'
         env:

@@ -1,4 +1,4 @@
-# CodeScope 1.5.0 · 代码探索器
+# CodeScope 1.5.1 · 代码探索器
 
 推荐通过 Winc 的「从 Git 地址安装」订阅 https://github.com/1xhh1/CodeScope-colors.git ，可在编辑器灰显无效分支。原轻量版订阅继续保留。
 

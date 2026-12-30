@@ -42,31 +42,61 @@ def exercise(exe, base, colors):
             assert active == [spot(h.graph, word, "peek")]
             assert "已锁定" in h.screen and node(h, "center-file")["spans"][1]["text"] == "main.c"
 
-        def reply_file():
+        def close_write():
+            press(h.plugin, h.graph, "Write", "peek")
+            h.see(manual, "已锁定")
+            assert node(h, "preview-symbol") is None
+
+        def request_write():
+            press(h.plugin, h.graph, "Write", "peek")
             request = h.take("winc/readFile")
             assert Path(request["params"]["path"]) == board
-            h.send(id=request["id"], result={"text": board.read_text()})
+            h.see(manual, "已锁定")
+            preview("Write")
+            return request["id"]
 
-        press(h.plugin, h.graph, "Write", "peek")
-        reply_file()
-        h.see(manual, "工作区文件")
-        preview("Write")
+        def reply_file(req):
+            h.send(id=req, result={"text": board.read_text()})
+            h.see(manual, "工作区文件")
+            preview("Write")
+
+        # A completed preview must not blink or read again on either render.
+        reply_file(request_write())
         for enabled in [False, True]:
             h.click("profile-link")
-            reply_file()
             h.see(manual, "工作区文件")
             preview("Write")
             if enabled:
                 assert "正在检查条件" in h.screen
-                reply_file()
-                h.see(manual, "工作区文件")
+                h.see(manual, "按条件过滤调用")
                 preview("Write")
-                assert "按条件过滤调用" in h.screen
+                assert "工作区文件" in h.screen
             else:
                 assert "按条件过滤调用" not in h.screen and "正在检查条件" not in h.screen
-        press(h.plugin, h.graph, "Write", "peek")
-        h.see(manual, "已锁定")
-        assert node(h, "preview-symbol") is None
+        close_write()
+
+        # Hold the host response until after the worker finishes. Reject
+        # unexpected cancellation, duplicate reads and replies after closing.
+        for dismiss in (False, True):
+            req = request_write()
+            h.click("profile-link")
+            h.see(manual, "已锁定")
+            preview("Write")
+            h.click("profile-link")
+            for stage in ("正在检查条件", "按条件过滤调用"):
+                h.see(manual, stage)
+                preview("Write")
+            if dismiss:
+                press(h.plugin, h.graph, "Write", "peek")
+                assert h.take("$/cancelRequest")["params"]["id"] == req
+                h.see(manual, "已锁定")
+                h.send(id=req, result={"text": board.read_text()})
+                h.send("winc/pageResized", dict(page="explore", width=635, height=940))
+                h.see(manual, "已锁定")
+                assert node(h, "preview-symbol") is None
+            else:
+                reply_file(req)
+                close_write()
 
         def navigate(word, doc_id, path, line, expected):
             q = capture(h.user)

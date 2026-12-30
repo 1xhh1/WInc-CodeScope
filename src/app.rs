@@ -31,6 +31,19 @@ struct Query {
     parent: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    All,
+    Preview,
+    Graph,
+}
+
+#[derive(PartialEq, Eq)]
+enum Refresh {
+    Source,
+    Filter,
+}
+
 enum Waiting {
     Watch,
     Unwatch,
@@ -144,7 +157,7 @@ impl App {
         msg["id"] = json!(self.next);
         self.outbox.push(msg);
     }
-    fn cancel(&mut self, only_read: bool) {
+    fn cancel(&mut self, scope: Cancel) {
         let mut cancel = vec![];
         self.pending.retain(|&id, w| match w {
             Waiting::Mark
@@ -154,11 +167,12 @@ impl App {
             | Waiting::Defines
             | Waiting::Definition { .. }
             | Waiting::Pick(_) => true,
+            Waiting::Read if scope == Cancel::Graph => true,
             Waiting::Read => {
                 cancel.push(id);
                 false
             }
-            _ if only_read => true,
+            _ if scope == Cancel::Preview => true,
             Waiting::Servers(_) => false,
             _ => {
                 cancel.push(id);
@@ -463,7 +477,7 @@ impl App {
                 }
                 self.save_project();
                 self.cancel_navigation();
-                self.cancel(false);
+                self.cancel(Cancel::All);
                 self.clear_tint();
                 self.pending.clear();
                 self.docs.clear();
@@ -611,7 +625,7 @@ impl App {
                     )
                 });
                 self.stop_semantic();
-                self.cancel(false);
+                self.cancel(Cancel::All);
             }
             "winc/input" | "winc/submit"
                 if self.opened && p["page"] == "explore" && p["id"] == "exclude-names" =>
@@ -665,7 +679,10 @@ impl App {
         }
     }
     fn reset_graph(&mut self, center: Option<Place>) {
-        self.cancel(false);
+        self.reset_queries(center, Cancel::All);
+    }
+    fn reset_queries(&mut self, center: Option<Place>, scope: Cancel) {
+        self.cancel(scope);
         self.semantic_deadline = None;
         self.semantic_results = [None, None];
         self.index_refresh_pending = false;
@@ -758,7 +775,7 @@ impl App {
             }
             return;
         }
-        self.reset_preserving_graph(place.clone());
+        self.reset_preserving_graph(place.clone(), Refresh::Source);
         let Some(center) = place else {
             self.locked = false;
             if refresh_reader {
@@ -824,7 +841,7 @@ impl App {
     }
     // Editor snapshots and the later conditional-filter result can both
     // refresh the same tree. Never interpret either as a new graph command.
-    fn reset_preserving_graph(&mut self, center: Option<Place>) {
+    fn reset_preserving_graph(&mut self, center: Option<Place>, refresh: Refresh) {
         self.restore.clear();
         let same = self
             .graph
@@ -849,16 +866,28 @@ impl App {
             .filter(|v| same && v.target.is_some() && !self.reader.visible());
         let automatic = self.reader.automatic;
         let shown = self.graph_preview;
-        self.reset_graph(center);
+        // A filter only changes edges. Keep the snippet or outstanding read
+        // even when the condition worker finishes before the host replies.
+        let keep_read = saved.is_some() && refresh == Refresh::Filter;
+        self.reset_queries(
+            center,
+            if keep_read {
+                Cancel::Graph
+            } else {
+                Cancel::All
+            },
+        );
         if same {
             self.graph.expansion = expansion;
             self.offsets = offsets;
         }
         if let Some(view) = saved {
-            // reset_graph cancels pending reads. Reissue against the latest
-            // buffer and keep the original path even if indices have shifted.
-            self.load_preview(view.hit);
-            self.preview.as_mut().unwrap().target = view.target;
+            if keep_read {
+                self.preview = Some(view);
+            } else {
+                self.load_preview(view.hit);
+                self.preview.as_mut().unwrap().target = view.target;
+            }
             self.reader.automatic = automatic;
             self.graph_preview = shown;
         }
@@ -1321,7 +1350,7 @@ impl App {
                         return;
                     }
                     let results = std::mem::take(&mut self.semantic_results);
-                    self.reset_preserving_graph(Some(q.target.clone()));
+                    self.reset_preserving_graph(Some(q.target.clone()), Refresh::Source);
                     for (side, response) in BOTH.into_iter().zip(results) {
                         self.apply_calls(&q, side, response.as_ref().unwrap());
                     }
@@ -1734,7 +1763,7 @@ impl App {
     }
     fn close_preview(&mut self) {
         self.reader.clear_context();
-        self.cancel(true);
+        self.cancel(Cancel::Preview);
         self.preview = None;
         self.selected = None;
         self.graph_preview = false;
@@ -1803,7 +1832,7 @@ impl App {
     fn load_preview(&mut self, hit: Hit) {
         self.preview_id = self.preview_id.wrapping_add(1);
         self.reader.clear_context();
-        self.cancel(true);
+        self.cancel(Cancel::Preview);
         let mut view = Preview::new(hit, self.lang);
         let path = view.hit.place.path.clone();
         if let Some(d) = by_path(&self.docs, &path) {
@@ -1821,7 +1850,7 @@ impl App {
         self.preview = Some(view);
     }
     fn open_hit(&mut self, mut hit: Hit) {
-        self.cancel(true);
+        self.cancel(Cancel::Preview);
         self.preview = None;
         self.reader.clear_context();
         hit.resolve_open(&self.docs);
@@ -2342,7 +2371,7 @@ impl App {
                 self.profiles.linked ^= true;
                 self.update_conditions();
                 if let Some(center) = self.graph.center.clone() {
-                    self.reset_preserving_graph(Some(center.clone()));
+                    self.reset_preserving_graph(Some(center.clone()), Refresh::Filter);
                     self.start_query(center, None, false);
                 }
                 self.render();

@@ -1,12 +1,12 @@
 # WInc-CodeScope
 
-CodeScope 1.5.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
+CodeScope 1.5.1 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
 
 **推荐安装与更新 · 编辑器着色版**　在 Winc「设置 → 插件 → 从 Git 地址安装」粘贴下面的地址。已经订阅此地址时直接点「更新」。
 
 `https://github.com/1xhh1/CodeScope-colors.git`
 
-[下载编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.5.0/xhh.codescope-1.5.0-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
+[下载编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.5.1/xhh.codescope-1.5.1-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
 
 **把光标放在标识符上，点标签栏的 CodeScope 图标，或按 Ctrl+Alt+G / Ctrl+F9。** 在编辑器内右键也可选 **CodeScope · Toggle Panel**（中文为「CodeScope · 切换面板」），有无选区均可。窗口过窄时 Winc 可能隐藏右侧面板，可尝试拉宽窗口。
 
@@ -14,7 +14,7 @@ CodeScope 1.5.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 索引就绪后，数据库、文件夹、条件分支、宏配置、历史和帮助等图标移到图下。图上方显示「变量读写」「调用明细」「调用路径」「入口追踪」文字按钮。预览区和工程符号页也有「变量读写」入口。
 
-**1.5.0** 节点眼睛点亮时，当前分支显示实心眼睛，再点一次收起。预览里点「调用点」可逐处对照，点「回到定义」返回，编辑器光标保持原位。四角框是独立的自动预览开关，开启时显示勾号。锁定图切换条件联动时保留仍然存在的展开路径和预览。
+**1.5.1** 节点眼睛点亮时，当前分支显示实心眼睛，再点一次收起。预览里点「调用点」可逐处对照，点「回到定义」返回，编辑器光标保持原位。四角框是独立的自动预览开关，开启时显示勾号。锁定图切换条件联动时保留仍然存在的展开路径和预览。即使文件读取晚于条件检查完成，也无需重复请求。
 
 **1.4.1** 锁定后跨文件跳转，条件过滤完成时保留手动展开的分支。全部折叠回到直接调用，全部展开递归遍历当前图。
 
@@ -60,10 +60,10 @@ CodeScope 1.5.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
-| `xhh.codescope-1.5.0-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
-| `xhh.codescope-1.5.0-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
+| `xhh.codescope-1.5.1-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
+| `xhh.codescope-1.5.1-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
 
-可选轻量版更新源为 https://github.com/1xhh1/CodeScope-lite.git 。1.4.1 及以前无版本类型后缀的 ZIP 是轻量版。从 1.5.0 起两个安装包均明确标注版本类型。
+可选轻量版更新源为 https://github.com/1xhh1/CodeScope-lite.git 。1.4.1 及以前无版本类型后缀的 ZIP 是轻量版。从 1.5.1 起两个安装包均明确标注版本类型。
 
 1. 离线安装只选一个 ZIP。安装包文件名以 `xhh.codescope` 开头，插件 ID 沿用 `lh.codescope`，可覆盖升级旧版。在 Winc 打开 **Settings → Plugins → Add Plugin**，选择 ZIP，确认替换并重新启用。按 Winc 提示授权本地程序和工作区文件。
 2. 通过「打开文件夹」打开所有相关源码的**共同根目录**。例如应用代码和驱动分别位于 `app` 和 `drivers`，就打开它们的父目录。仅打开前者会漏掉另一目录里的调用关系。插件不向上搜索父目录。

@@ -1,4 +1,4 @@
-# CodeScope 1.5.0
+# CodeScope 1.5.1
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 

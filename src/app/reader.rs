@@ -96,14 +96,14 @@ impl Reader {
 impl App {
     pub(super) fn clear_auto(&mut self) {
         if self.reader.automatic {
-            self.cancel(true);
+            self.cancel(Cancel::Preview);
             self.preview = None;
             self.reader.clear_context();
         }
     }
     fn reload_symbols(&mut self, typing: bool) {
         self.reader.invalidate();
-        self.cancel(true);
+        self.cancel(Cancel::Preview);
         self.preview = None;
         self.reader.clear_context();
         self.reader.file = self
@@ -489,7 +489,7 @@ impl App {
     fn context_preview(&mut self) {
         self.clear_auto();
         self.preview = None;
-        self.cancel(true);
+        self.cancel(Cancel::Preview);
         // The normal split/details view already shows the macro inspector.
         // In the outline or graph-only view, keep its definition accessible.
         if self.inspector.is_some() && !self.reader.visible() && self.panel != Panel::Graph {

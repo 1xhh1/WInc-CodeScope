@@ -67,7 +67,7 @@ impl App {
                 if std::mem::take(&mut self.profiles.filter_changed)
                     && let Some(center) = self.graph.center.clone()
                 {
-                    self.reset_preserving_graph(Some(center.clone()));
+                    self.reset_preserving_graph(Some(center.clone()), Refresh::Filter);
                     self.start_query(center, None, false);
                     if self.locked {
                         self.observe_cursor();
