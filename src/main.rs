@@ -7,6 +7,7 @@ mod index;
 mod model;
 mod preproc;
 mod source;
+mod symbols;
 mod ui;
 #[cfg(windows)]
 mod winc040;

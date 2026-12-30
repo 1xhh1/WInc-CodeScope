@@ -5,7 +5,8 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
 
-const FORMAT: u32 = 3;
+use crate::symbols::{Extra, Kind};
+const FORMAT: u32 = 4;
 const LIMIT: u64 = 64 * 1024 * 1024;
 type Site = (String, usize, usize);
 #[derive(Deserialize)]
@@ -25,6 +26,8 @@ struct Snapshot<'a> {
     macros: BTreeMap<String, &'a RawValue>,
     #[serde(default, borrow)]
     declarations: BTreeMap<String, &'a RawValue>,
+    #[serde(default, borrow)]
+    symbols: BTreeMap<String, &'a RawValue>,
 }
 
 fn location(root: &Path) -> io::Result<PathBuf> {
@@ -88,6 +91,7 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
     let mut table = Catalog::new(saved.scope, saved.skipped);
     table.legacy = saved.format == 1;
     table.missing_declarations = saved.format < 3;
+    table.missing_extras = saved.format < 4;
     for (relative, symbols) in saved.files {
         let rel = Path::new(&relative);
         if relative.is_empty()
@@ -156,11 +160,36 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         {
             return Err(invalid());
         }
+        type SymbolData = (Site, Kind, bool, Option<String>);
+        let extras = saved
+            .symbols
+            .remove(&relative)
+            .map(|v| serde_json::from_str::<Vec<SymbolData>>(v.get()))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(s, kind, file_local, ty)| {
+                if !matches!(
+                    kind,
+                    Kind::Variable | Kind::Type | Kind::Constant | Kind::Macro
+                ) || ty.as_ref().is_some_and(|t| {
+                    t.is_empty() || t.len() > 160 || t.contains(['\0', '\n', '\r'])
+                }) {
+                    return Err(invalid());
+                }
+                Ok(Extra {
+                    place: place(s)?,
+                    kind,
+                    file_local,
+                    ty,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         table
-            .insert(path.to_owned(), functions, macros, declarations)
+            .insert(path.to_owned(), functions, macros, declarations, extras)
             .ok_or_else(invalid)?;
     }
-    if !saved.macros.is_empty() || !saved.declarations.is_empty() {
+    if !saved.macros.is_empty() || !saved.declarations.is_empty() || !saved.symbols.is_empty() {
         return Err(invalid());
     }
     drop(data);
@@ -183,7 +212,7 @@ impl Pending {
     }
 }
 
-// Stream the format-3 representation from borrowed data. Keep the old
+// Stream the format-4 representation from borrowed data. Keep the old
 // snapshot available for queries and only publish a fully synced replacement.
 #[derive(Serialize)]
 struct Output<'a> {
@@ -194,6 +223,20 @@ struct Output<'a> {
     files: Files<'a>,
     macros: BTreeMap<&'a str, Sites<'a>>,
     declarations: BTreeMap<&'a str, Prototypes<'a>>,
+    symbols: BTreeMap<&'a str, Extras<'a>>,
+}
+struct Extras<'a>(&'a Catalog, &'a [catalog::ExtraSite]);
+impl Serialize for Extras<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.1.iter().map(|x| {
+            (
+                self.0.location(x.at),
+                x.kind,
+                x.file_local,
+                self.0.type_of(x),
+            )
+        }))
+    }
 }
 struct Files<'a>(&'a Catalog, Vec<&'a str>);
 struct Functions<'a>(&'a Catalog, &'a [catalog::Entry]);
@@ -259,25 +302,20 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
     let mut names = Vec::with_capacity(table.files.len());
     let mut macros = BTreeMap::new();
     let mut declarations = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
     for file in &table.files {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        // Format 3 used the normalized path when there were no symbols.
-        let (path, base) = if file.macros.is_empty()
-            && file.declarations.is_empty()
-            && file.functions.is_empty()
-        {
-            (table.normalized_path(file), Path::new(&root_key))
-        } else {
-            (table.file_path(file), root)
-        };
-        let name = Path::new(path)
-            .strip_prefix(base)
+        let name = Path::new(table.file_path(file))
+            .strip_prefix(root)
             .ok()
             .and_then(Path::to_str)
             .ok_or_else(invalid)?;
         names.push(name);
+        if !file.extras.is_empty() {
+            symbols.insert(name, Extras(table, &table.extras[file.extras.clone()]));
+        }
         if !file.macros.is_empty() {
             macros.insert(name, Sites(table, &table.macros[file.macros.clone()]));
         }
@@ -296,6 +334,7 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
         files: Files(table, names),
         macros,
         declarations,
+        symbols,
     };
     let path = location(root)?;
     fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;

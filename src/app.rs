@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+mod reader;
+pub use reader::{FILTERS, Reader, View};
+
 enum Fallback {
     Empty,
     Unavailable(&'static str),
@@ -46,6 +49,7 @@ pub enum Panel {
 #[derive(Default)]
 pub struct App {
     pub panel: Panel,
+    pub reader: Reader,
     pub graph_preview: bool,
     observed_at: Option<(u64, usize, usize)>,
     pub folders: Option<Folders>,
@@ -152,8 +156,16 @@ impl App {
                 .get(&id)
                 .is_some_and(|d| d.lang != "rust" && !d.dirty)
         });
-        self.deadline =
-            Some(Instant::now() + Duration::from_millis(if local && !force { 55 } else { 170 }));
+        self.deadline = Some(
+            Instant::now()
+                + Duration::from_millis(if self.reader.auto && !force {
+                    190
+                } else if local && !force {
+                    55
+                } else {
+                    170
+                }),
+        );
     }
     pub fn render(&mut self) {
         if self.opened {
@@ -166,11 +178,12 @@ impl App {
     fn watch(&mut self) {
         // Collapsing a Winc 0.4 dock is not pageClosed. Default to taking
         // exactly one caret sample per explicit refresh, then detach.
-        self.once = !self.live;
+        self.once = !self.live && !self.reader.tracking();
         self.send("winc/watchSelection", json!({"enabled":true}));
     }
     fn workspace(&mut self, p: &Value) {
         self.panel = Panel::Split;
+        self.reader.reset();
         self.observed_at = None;
         self.folders = None;
         self.index.set_root(local_root(p));
@@ -215,6 +228,7 @@ impl App {
             .deadline
             .into_iter()
             .chain(self.index.due)
+            .chain(self.reader.due)
             .chain(self.semantic_deadline)
             .min();
         #[cfg(windows)]
@@ -253,8 +267,12 @@ impl App {
         if self.deadline.is_some_and(|at| at <= now) {
             self.refresh();
         }
+        if self.reader.due.is_some_and(|at| at <= now) {
+            self.reader_tick();
+        }
     }
     fn index_updated(&mut self) {
+        self.reader.invalidate();
         if self.opened
             && (self.graph.center.is_some() || self.active.is_some() && !self.snapshot_needed)
         {
@@ -273,6 +291,9 @@ impl App {
             self.force = true;
             self.refresh();
         } else {
+            if self.reader.visible() {
+                self.refresh_reader(true);
+            }
             self.render();
         }
     }
@@ -289,6 +310,11 @@ impl App {
             .map(|(id, (l, c))| (id, l, c));
         let revision = p["revision"].as_u64();
         if self.force || next != self.active || revision != self.selection_revision {
+            let doc_changed = next.map(|x| x.0) != self.active.map(|x| x.0)
+                || revision != self.selection_revision;
+            if doc_changed && self.reader.visible() {
+                self.reader.invalidate();
+            }
             self.active = next;
             self.selection_revision = revision;
             self.snapshot_needed = next.is_some_and(|(id, ..)| {
@@ -439,7 +465,8 @@ impl App {
                 }
             }
             "winc/selectionChanged"
-                if self.opened && (self.once || self.live || self.subscribed) =>
+                if self.opened
+                    && (self.once || self.live || self.subscribed || self.reader.tracking()) =>
             {
                 if std::mem::take(&mut self.once) && !self.live {
                     self.send("winc/watchSelection", json!({"enabled":false}));
@@ -460,6 +487,7 @@ impl App {
             }
             "winc/pageClosed" if self.opened => {
                 self.opened = false;
+                self.reader.reset();
                 self.folders = None;
                 self.clear_tint();
                 self.inspector = None;
@@ -480,6 +508,13 @@ impl App {
                     .retain(|_, w| !matches!(w, Waiting::Editor | Waiting::Defines));
                 self.stop_semantic();
                 self.cancel(false);
+            }
+            "winc/input" | "winc/key" | "winc/submit" | "winc/change"
+                if self.opened
+                    && p["page"] == "explore"
+                    && p["id"].as_str().is_some_and(|id| id.starts_with("symbol-")) =>
+            {
+                self.reader_event(method, p)
             }
             "winc/change" if self.opened && p["page"] == "explore" && p["property"] == "value" => {
                 if let (Some(folders), Some(id), Some(value)) =
@@ -522,6 +557,7 @@ impl App {
             ..Graph::default()
         };
         self.preview = None;
+        self.reader.clear_context();
         self.selected = None;
         self.chooser = None;
         self.offsets = [0; 2];
@@ -554,6 +590,8 @@ impl App {
         let force = std::mem::take(&mut self.force);
         self.parse_dirty();
         let changed = self.inspect_macros(None, force);
+        let refresh_reader = self.reader.visible() || self.reader.auto;
+        let moved = self.active != self.observed_at;
         let search = self.index.search(&self.docs);
         let cursor_changed = self.locked && self.active != self.observed_at;
         self.observed_at = self.active;
@@ -581,10 +619,16 @@ impl App {
         };
         if !force && self.graph.center == place {
             let before = self.selected;
-            if cursor_changed && self.preview.is_none() && self.chooser.is_none() {
+            if cursor_changed
+                && (self.preview.is_none() || self.reader.auto)
+                && self.chooser.is_none()
+            {
                 self.observe_cursor();
             }
-            if changed || self.selected != before {
+            if refresh_reader && (moved || self.reader.visible() && self.reader.file.is_none()) {
+                self.refresh_reader(false);
+            }
+            if changed || self.selected != before || refresh_reader {
                 self.render();
             }
             return;
@@ -593,6 +637,9 @@ impl App {
         self.reset_graph(place.clone());
         let Some(center) = place else {
             self.locked = false;
+            if refresh_reader {
+                self.refresh_reader(force);
+            }
             self.render();
             return;
         };
@@ -602,6 +649,9 @@ impl App {
         self.start_query(center, None, false);
         if self.locked {
             self.observe_cursor();
+        }
+        if refresh_reader {
+            self.refresh_reader(force);
         }
         self.render();
     }
@@ -1355,6 +1405,11 @@ impl App {
         self.render();
     }
     fn preview(&mut self, hit: Hit) {
+        self.load_preview(hit);
+        self.render();
+    }
+    fn load_preview(&mut self, hit: Hit) {
+        self.reader.clear_context();
         self.cancel(true);
         let mut view = Preview::new(hit, self.lang);
         let path = &view.hit.place.path;
@@ -1370,7 +1425,6 @@ impl App {
         }
         self.graph_preview = self.panel == Panel::Graph;
         self.preview = Some(view);
-        self.render();
     }
     fn open_hit(&mut self, mut hit: Hit) {
         self.cancel(true);
@@ -1489,6 +1543,9 @@ impl App {
         }
         if id != "semantic" && self.checking() {
             self.stop_semantic();
+        }
+        if self.reader_click(id, p) {
+            return;
         }
         if self.macro_click(id) {
             return;
@@ -1650,10 +1707,21 @@ impl App {
             }
             "open" => {
                 if let Some(v) = &self.preview {
-                    self.open_hit(v.hit.clone());
+                    let hit = v.hit.clone();
+                    let browsing = self.reader.visible();
+                    if browsing {
+                        self.reader.mode = None;
+                        self.reader.invalidate();
+                    }
+                    self.reader.clear_context();
+                    self.open_hit(hit);
+                    if browsing && !self.live && !self.subscribed {
+                        self.watch();
+                    }
                 }
             }
             "close" => {
+                self.reader.clear_context();
                 self.cancel(true);
                 self.preview = None;
                 self.selected = None;
@@ -1696,6 +1764,9 @@ impl App {
             "live" => {
                 self.authorize();
                 self.live = !self.live;
+                if !self.live {
+                    self.reader.auto = false;
+                }
                 if self.live {
                     self.watch();
                 } else {

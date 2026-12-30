@@ -1,5 +1,6 @@
 //! On-disk symbol table for one local Winc workspace. Only the worker reads
 //! files. Editor snapshots shadow entire files, including deleted functions.
+pub(crate) mod browse;
 mod cache;
 mod catalog;
 use crate::source::*;
@@ -324,7 +325,13 @@ fn build(
         let path = &input.path;
         let meta = fs::symlink_metadata(path).ok()?;
         let doc = parse_file(path, &real, &meta)?;
-        Some((doc.path, doc.functions, doc.macros, doc.declarations))
+        Some((
+            doc.path,
+            doc.functions,
+            doc.macros,
+            doc.declarations,
+            doc.symbols,
+        ))
     };
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -360,8 +367,8 @@ fn build(
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some((path, functions, macros, declarations)) = result {
-                catalog.insert(path, functions, macros, declarations)?;
+            if let Some((path, functions, macros, declarations, extras)) = result {
+                catalog.insert(path, functions, macros, declarations, extras)?;
             } else {
                 catalog.skipped += 1;
             }
@@ -383,7 +390,7 @@ pub struct Index {
     pub denied: bool,
     pub waiting: bool,
     pub due: Option<Instant>,
-    table: Catalog,
+    table: Arc<Catalog>,
     scan: Option<Scan>,
     pub complete: bool,
     pub authorized: bool,
@@ -485,7 +492,7 @@ impl Index {
         match cache::load(root) {
             Ok(Some(catalog)) => {
                 self.scope.clone_from(&catalog.scope);
-                self.table = catalog;
+                self.table = Arc::new(catalog);
                 self.complete = true;
                 self.notice = Some(self.lang.text("Index loaded", "已读取本地索引"));
             }
@@ -553,7 +560,7 @@ impl Index {
         if let Some((catalog, pending)) = result
             && pending.commit().is_ok()
         {
-            self.table = catalog;
+            self.table = Arc::new(catalog);
             self.complete = true;
             self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
             return true;
@@ -667,6 +674,9 @@ impl Index {
     }
     pub fn old_index(&self) -> bool {
         self.table.legacy
+    }
+    pub fn missing_symbols(&self) -> bool {
+        self.table.missing_extras
     }
     pub fn missing_declarations(&self) -> bool {
         self.table.missing_declarations

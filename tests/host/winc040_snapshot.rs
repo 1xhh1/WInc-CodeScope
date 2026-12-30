@@ -111,6 +111,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             defs.push_str(&format!("void {name}(void) {{ {body} }}\n"));
         }
         cycle.push_str("}\nvoid RunMeasurementTask(void) { ProcessSensorCycle(); }\n");
+        cycle.push_str("#define SAMPLE_RATE 100\n#ifndef PLATFORM_EXTERNAL\n#if ENABLE_DIAG\ntypedef struct { int state; } SamplingConfig;\nstatic SamplingConfig diagSettings;\n#endif\n#endif\nstatic const int Capacity = 32;\n");
         std::fs::write(dir.join("sampling.c"), &cycle).unwrap();
         std::fs::write(dir.join("channel.c"), defs).unwrap();
     }
@@ -842,7 +843,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             )
         };
         let light = Arc::clone(&app.palette);
-        app.palette = dark_palette;
+        app.palette = Arc::clone(&dark_palette);
         let count_cards = |app: &App| {
             let image = &app.hits.page_images[0];
             assert!(image.rect.bottom() <= app.panel_page_area().bottom());
@@ -1000,6 +1001,81 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         send(&action("lock"));
         cycle_frame!("StartChannelConversion");
         cycle_frame!("StartChannelConversion");
+        // Use Winc's own text field and input notifications. The search result
+        // is in the active buffer, so previewing must not request a disk read.
+        macro_rules! reader_frame {
+            ($wanted:expr) => {{
+                loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    let msg=Json::parse(&body).unwrap();
+                    match msg.get("method").unwrap().as_str().unwrap() {
+                        "winc/render" => {
+                            app.codescope_message(plugin, &body);
+                            if body.contains($wanted) {
+                                settle_icons(&mut app);
+                                break body;
+                            }
+                        }
+                        "winc/watchSelection" => (),
+                        _ => panic!("unexpected reader request {body}"),
+                    }
+                }
+            }};
+        }
+        for (view, expected) in [("outline","symbol-sort"), ("symbols","symbol-tree")] {
+            let xy=button(&app,view);
+            app.code_fake_sent(plugin);
+            click(&mut app,xy);
+            let tapped=app.code_fake_sent(plugin).into_iter()
+                .find(|b|b.contains("winc/click") && b.contains(view)).unwrap();
+            send(&tapped);
+            let tree=reader_frame!(expected);
+            assert!(tree.contains(if view=="outline" {"symbol-outline-query"} else {"symbol-query"}) && tree.contains("ProcessSensorCycle"));
+            app.on_mouse_move(0.,0.);
+            paint(&mut app);
+            if view=="outline"{
+                assert!(tree.contains("RunMeasurementTask"));
+                assert!(tree.contains("diagSettings") && tree.contains("#if ×2"));
+                draw_ready(&mut app);
+                save(&app,&format!("outline-{locale}"));
+            }
+        }
+        let doc_id=app.shown_panel_page().unwrap();
+        app.focus_page_field(doc_id,"symbol-query".into());
+        app.code_fake_sent(plugin);
+        app.insert_field_text("cycle process(");
+        app.flush_page_inputs();
+        let typed=app.code_fake_sent(plugin).into_iter().find(|b|b.contains("winc/input")).unwrap();
+        send(&typed);
+        let result=reader_frame!("preview-symbol");
+        assert!(result.contains("ProcessSensorCycle") && result.contains("relationships"));
+        assert!(app.hits.plugin_page.iter().any(|(_,hit)| &*hit.id=="symbol-tree"));
+        assert_eq!(app.focused_page_field().unwrap().field.text(),"cycle process(");
+        for (w,dark) in [(336,true),(594,false)] {
+            app.palette=if dark{Arc::clone(&dark_palette)}else{Arc::clone(&light)};
+            send(&panel_size(&mut app,w,1040));
+            reader_frame!("preview-symbol");
+            draw_ready(&mut app);
+            button(&app,"symbol-close");
+            save(&app,&format!("symbols-{locale}-{w}"));
+        }
+        // Verify Enter on the retained input sends exactly one real jump.
+        app.code_fake_sent(plugin);
+        app.focus_page_field(doc_id,"symbol-query".into());
+        assert!(app.page_field_key(&winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),false));
+        let submitted=app.code_fake_sent(plugin).into_iter().find(|b|b.contains("winc/submit")).unwrap();
+        send(&submitted);
+        let (request,ack)=received.recv_timeout(limit).expect("project query Enter did not open a symbol");
+        assert_eq!(request.targets.len(),1);
+        assert_eq!(request.targets[0].path,dir.join("sampling.c"));
+        ack.send(true).unwrap();
+        cycle_frame!("ProcessSensorCycle");
+        send(&action("auto-preview"));
+        cycle_frame!("preview-symbol");
+        save(&app,&format!("auto-preview-{locale}"));
+        send(&action("auto-preview"));
+        cycle_frame!("ProcessSensorCycle");
+        eprintln!("CodeScope symbols {locale}: outline, real field input, preview, graph, 336 / 594");
         // Optional larger fixture for capturing real in-progress frames, isolated
         // from the small graph whose exact positions are asserted above.
         if zh && std::env::var_os("CODESCOPE_CAPTURE_PROGRESS").is_some() {

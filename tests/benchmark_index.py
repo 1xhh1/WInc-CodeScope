@@ -38,6 +38,11 @@ def measure(exe, base, workspace, expected, check_bar):
         assert len(data["files"]) == expected and not data["skipped"]
         data["files"].sort()
         print(exe.name, f"{duration:.3f}s", "progress frames", bars, "samples", samples[:6], flush=True)
+        # This fixture contains only functions and macros. Compare their
+        # payload across v3/v4 without treating a format bump as a data change.
+        if data["format"] == 4:
+            assert data.pop("symbols") == {}
+            data["format"] = 3
         return duration, data
 
 

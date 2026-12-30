@@ -1623,3 +1623,222 @@ fn folder_drafts_require_permission_and_are_scoped_to_the_picker() {
     assert!(a.folders.is_none() && a.index.scope.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn reader_outline_covers_types_constants_locals_and_length() {
+    use crate::{
+        index::browse::{Filter, outline},
+        symbols::Kind,
+    };
+    let mut d = Doc::new(
+        r"D:\work\ctrl.c",
+        "c",
+        concat!(
+            "#define START 1\n",
+            "typedef struct { int enabled; } Mode;\n",
+            "enum State { Off, On };\n",
+            "static Mode config, *active;\n",
+            "const int MaxSize = 1;\n",
+            "void (*handler)(int);\n",
+            "int Step(int n);\n",
+            "int Step(int n) {\n    int j=0;\n    return n+j;\n}\n"
+        )
+        .into(),
+        1,
+    );
+    d.parse();
+    let f = Filter::default();
+    let data = outline(Some(&d), &f);
+    let items: Vec<_> = data
+        .rows
+        .iter()
+        .map(|r| (r.at.name.as_str(), r.kind))
+        .collect();
+    use Kind::*;
+    assert_eq!(
+        items,
+        vec![
+            ("START", Macro),
+            ("Mode", Type),
+            ("State", Type),
+            ("Off", Constant),
+            ("On", Constant),
+            ("config", Variable),
+            ("active", Variable),
+            ("MaxSize", Constant),
+            ("handler", Variable),
+            ("Step", Declaration),
+            ("Step", Function)
+        ]
+    );
+    assert_eq!(data.rows.last().unwrap().lines, 4);
+    assert_eq!(
+        d.locals
+            .iter()
+            .map(|s| s.symbol.place.name.as_str())
+            .collect::<Vec<_>>(),
+        ["n", "j"]
+    );
+    assert_eq!(
+        d.symbols
+            .iter()
+            .find(|s| s.place.name == "active")
+            .unwrap()
+            .ty
+            .as_deref(),
+        Some("Mode")
+    );
+    let f = Filter { sort: 2, ..f };
+    assert_eq!(outline(Some(&d), &f).rows[0].at.name, "Step");
+    d.change(&json!({"revision":2,"text":"int fresh;"}))
+        .unwrap();
+    d.parse();
+    assert_eq!(d.symbols.len(), 1);
+    assert_eq!(d.symbols[0].place.name, "fresh");
+    assert!(d.locals.is_empty());
+}
+#[test]
+fn reader_cpp_and_rust_shapes() {
+    use crate::symbols::Kind;
+    let cpp = doc(
+        "cpp",
+        "class Bus { public: void read(); }; using Alias = Bus; static Bus bus;",
+    );
+    assert!(
+        cpp.symbols
+            .iter()
+            .any(|s| s.place.name == "Bus" && s.kind == Kind::Type)
+    );
+    assert!(
+        cpp.symbols
+            .iter()
+            .any(|s| s.place.name == "Alias" && s.kind == Kind::Type)
+    );
+    assert!(
+        cpp.symbols
+            .iter()
+            .any(|s| s.place.name == "bus" && s.file_local)
+    );
+    let rust = doc(
+        "rust",
+        "struct Unit {} enum Mode { Run } const LIMIT: u8=8; static RUN:bool=true; fn sample(u:Unit){let v:Unit=u;}",
+    );
+    for (name, kind) in [
+        ("Unit", Kind::Type),
+        ("Mode", Kind::Type),
+        ("Run", Kind::Constant),
+        ("LIMIT", Kind::Constant),
+        ("RUN", Kind::Variable),
+    ] {
+        assert!(
+            rust.symbols
+                .iter()
+                .any(|s| s.place.name == name && s.kind == kind),
+            "{name}"
+        );
+    }
+    assert_eq!(rust.locals.len(), 2);
+}
+
+#[test]
+fn reader_automatic_context_prefers_lexical_scope_and_respects_pin() {
+    let mut a = App::default();
+    let text = "typedef struct {int state;} State;\nState state;\nvoid Run(void){\nint state=3;\n{ int state=8; state++; }\nstate++;\n}\nvoid Idle(void){ state.state++; }";
+    a.opened = true;
+    a.docs
+        .insert(1, Doc::new(r"D:\work\driver.c", "c", text.into(), 1));
+    a.active = Some((1, 3, 6));
+    a.refresh();
+    click(&mut a, "lock");
+    click(&mut a, "auto-preview");
+    assert!(a.reader.auto && a.live);
+    for (line, col, expected) in [(5, 18, 5), (6, 2, 4), (8, 20, 2)] {
+        a.active = Some((1, line, col));
+        a.refresh();
+        assert_eq!(a.preview.as_ref().unwrap().hit.place.line, expected);
+        assert_eq!(a.graph.center.as_ref().unwrap().name, "Run");
+    }
+    click(&mut a, "preview-type");
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.line, 1);
+    a.active = Some((1, 8, 26));
+    a.refresh();
+    assert!(
+        a.preview.is_none(),
+        "member must not resolve to global variable"
+    );
+    click(&mut a, "auto-preview");
+    assert!(!a.live);
+}
+#[test]
+fn reader_stale_results_and_cursor_updates_do_not_open_files() {
+    let mut a = App::default();
+    a.opened = true;
+    a.docs.insert(
+        1,
+        Doc::new(
+            r"D:\work\driver.c",
+            "c",
+            "void Ping(void) {} \nvoid Pong(void) { Ping(); }".into(),
+            1,
+        ),
+    );
+    a.active = Some((1, 2, 7));
+    a.refresh();
+    click(&mut a, "outline");
+    assert_eq!(a.reader.chosen, Some(1));
+    let old = a.reader.item(1);
+    a.receive(&event(
+        "winc/input",
+        json!({"page":"explore","id":"symbol-outline-query","value":"Ping("}),
+    ));
+    assert_eq!(a.reader.results.total, 1);
+    a.receive(&event(
+        "winc/click",
+        json!({"page":"explore","id":"symbol-tree","item":old}),
+    ));
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "Ping");
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "Ping");
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+    a.receive(&event(
+        "winc/submit",
+        json!({"page":"explore","id":"symbol-outline-query","value":"Ping("}),
+    ));
+    assert_eq!(
+        a.outbox
+            .iter()
+            .filter(|m| m["method"] == "winc/openFile")
+            .count(),
+        1
+    );
+    assert!(!a.reader.visible());
+}
+
+#[test]
+fn named_typedef_preview_and_outline_macro_follow_the_caret() {
+    let mut a = App::default();
+    a.opened = true;
+    let source = "#define MAX 10\ntypedef struct Motor { int value; } Motor;\nMotor motor;\nvoid Run(void){ motor.value = MAX; }\n";
+    a.docs
+        .insert(1, Doc::new(r"D:\work\motor.c", "c", source.into(), 1));
+    a.active = Some((1, 4, 18));
+    a.refresh();
+    click(&mut a, "auto-preview");
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "motor");
+    assert_eq!(a.reader.ty.as_ref().unwrap().1.as_ref().unwrap().line, 2);
+    click(&mut a, "outline");
+    assert_eq!(
+        a.reader
+            .results
+            .rows
+            .iter()
+            .filter(|r| r.at.name == "Motor")
+            .count(),
+        1
+    );
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "motor");
+    a.active = Some((1, 4, 32));
+    a.refresh();
+    assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "MAX");
+    click(&mut a, "symbol-close");
+    assert!(a.inspector.is_some() && a.preview.is_none());
+}

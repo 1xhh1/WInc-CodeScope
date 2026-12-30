@@ -1,10 +1,22 @@
-# CodeScope 0.3.10
+# CodeScope 0.4.0
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
-Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.8. Rebuild if the panel reports missing declarations or macros.
+Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage.
 
 Version 0.3.8 shares indexed names and paths, streams cache writes and limits concurrent parsing of large files. The compact index stays available to shortcuts when you close the panel. Changing workspaces releases it.
+
+## Search symbols and preview definitions
+
+**After upgrading from 0.3.x, rebuild each workspace index once** to include types, variables and constants. Functions in the old index remain searchable. You can use the file outline immediately. Searching, opening the panel and saving a file never trigger a workspace scan.
+
+1. Click **Project symbols** (magnifier). Try `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the graph. Selecting a function definition updates the graph unless you have locked its center.
+2. **File outline** follows the active buffer, including unsaved edits. Sort by line, name, function length or kind. Collapse groups in the kind view. `#if ×2` indicates two nested conditions. The outline and project search keep separate filters.
+3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Follow the **Type** link if the type has a unique match. For multiple matches, choose by path and line in **Project symbols**. While project search is open, the selected result takes priority over cursor previews.
+
+Space-separated fragments match in any order, ignoring case. Use `Power(` for function definitions and prototypes, `#MAX` for macros, `@Motor` for types, `$config` for file-level variables and `?^Read.*Temp$` for a regular expression. Select **Files** to search by filename. Queries allow up to 512 bytes. Project search lists up to 500 matches in pages of 100.
+
+Local variables stay in memory for the active editor. Type links rely on explicit declarations. Complex member access, overloads and conditional code may need manual verification.
 
 ## Find a function
 

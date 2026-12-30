@@ -1,6 +1,7 @@
 //! Compact workspace data. Editor buffers still use Place, but an indexed
 //! location shares its path and name with every other use in the catalog.
 use super::*;
+use crate::symbols::{Extra, Kind};
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
@@ -61,6 +62,7 @@ pub(super) struct File {
     pub functions: Range<usize>,
     pub macros: Range<usize>,
     pub declarations: Range<usize>,
+    pub extras: Range<usize>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Site {
@@ -80,6 +82,12 @@ impl Site {
     }
 }
 
+pub(super) struct ExtraSite {
+    pub at: Site,
+    pub kind: Kind,
+    pub file_local: bool,
+    ty: Option<SymbolId>,
+}
 pub(super) struct Entry {
     pub at: Site,
     pub file_local: bool,
@@ -119,6 +127,9 @@ pub(super) struct Catalog {
     pub calls: Vec<Site>,
     pub macros: Vec<Site>,
     pub declarations: Vec<Prototype>,
+    pub extras: Vec<ExtraSite>,
+    extra_names: Lookup,
+    pub missing_extras: bool,
     pub legacy: bool,
     pub missing_declarations: bool,
     pub skipped: usize,
@@ -146,6 +157,7 @@ impl Catalog {
         functions: Vec<Function>,
         macros: Vec<Place>,
         declarations: Vec<Declaration>,
+        extras: Vec<Extra>,
     ) -> Option<()> {
         let file = FileId(self.files.len().try_into().ok()?);
         let normalized = key(&path);
@@ -208,12 +220,30 @@ impl Catalog {
                 file_local: d.file_local,
             });
         }
+        let start_x = self.extras.len();
+        for x in extras {
+            let at = Site::pack(x.place, file, &mut self.names)?;
+            let ty = match x.ty {
+                Some(name) => Some(self.names.intern(&name)?),
+                None => None,
+            };
+            self.extra_names
+                .0
+                .push((at.name, self.extras.len().try_into().ok()?));
+            self.extras.push(ExtraSite {
+                at,
+                kind: x.kind,
+                file_local: x.file_local,
+                ty,
+            });
+        }
         self.files.push(File {
             path,
             normalized: lookup,
             functions: start_f..self.functions.len(),
             macros: start_m..self.macros.len(),
             declarations: start_d..self.declarations.len(),
+            extras: start_x..self.extras.len(),
         });
         Some(())
     }
@@ -222,6 +252,8 @@ impl Catalog {
         self.definitions.finish();
         self.macro_names.finish();
         self.declaration_names.finish();
+        self.extra_names.finish();
+        self.extras.shrink_to_fit();
         self.macro_count = self.macro_names.0.chunk_by(|a, b| a.0 == b.0).count();
         self.paths.shrink_to_fit();
         self.names.text.shrink_to_fit();
@@ -230,6 +262,20 @@ impl Catalog {
         self.calls.shrink_to_fit();
         self.macros.shrink_to_fit();
         self.declarations.shrink_to_fit();
+    }
+    pub fn type_of(&self, x: &ExtraSite) -> Option<&str> {
+        x.ty.map(|id| self.names.get(id))
+    }
+    pub fn extras(&self, name: &str) -> impl Iterator<Item = Extra> + '_ {
+        self.extra_names.matching(self.names.id(name)).map(|i| {
+            let x = &self.extras[i];
+            Extra {
+                place: self.place(x.at),
+                kind: x.kind,
+                file_local: x.file_local,
+                ty: self.type_of(x).map(str::to_owned),
+            }
+        })
     }
     pub fn location(&self, at: Site) -> (&str, u32, u32) {
         (self.names.get(at.name), at.line, at.column)
@@ -373,7 +419,13 @@ mod tests {
             assert!(doc.macros.iter().all(|m| m.path.is_empty()));
             assert_eq!(doc.macros.len(), 2);
             table
-                .insert(path, doc.functions, doc.macros, doc.declarations)
+                .insert(
+                    path,
+                    doc.functions,
+                    doc.macros,
+                    doc.declarations,
+                    doc.symbols,
+                )
                 .unwrap();
             names.push(name);
         }
@@ -403,7 +455,7 @@ mod tests {
         d.parse_index();
         let mut table = Catalog::default();
         table
-            .insert(d.path, d.functions, d.macros, d.declarations)
+            .insert(d.path, d.functions, d.macros, d.declarations, d.symbols)
             .unwrap();
         table.finish();
         assert_eq!(table.callers.0.len(), 1);

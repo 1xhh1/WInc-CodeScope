@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Panel},
+    app::{App, Panel, View},
     diagram::{fit, text_units},
     index::Folders,
     model::*,
@@ -374,6 +374,46 @@ fn follow_button(app: &App) -> Value {
     }
 }
 
+fn reader_tools(app: &App, tools: &mut Vec<Value>) {
+    let l = app.lang;
+    tools.push(tool(
+        "symbols",
+        l.text("Project symbols", "工程符号搜索"),
+        "icons/search.svg",
+        l.text(
+            "Search the index by name, file or pattern.",
+            "按名称片段、文件名或正则搜索索引。",
+        ),
+        app.reader.mode == Some(View::Project),
+    ));
+    tools.push(tool(
+        "outline",
+        l.text("File outline", "当前文件大纲"),
+        "icons/outline.svg",
+        l.text(
+            "Browse the active editor, including unsaved edits.",
+            "查看当前编辑器的符号，包含未保存的修改。",
+        ),
+        app.reader.mode == Some(View::Outline),
+    ));
+}
+fn automatic(app: &App) -> Value {
+    let l = app.lang;
+    tool(
+        "auto-preview",
+        l.text("Auto preview", "自动预览"),
+        "icons/context.svg",
+        if app.reader.auto {
+            l.text("Pause definition previews.", "停止自动预览定义。")
+        } else {
+            l.text(
+                "Follow the cursor and preview definitions. A locked graph stays in place.",
+                "跟随光标预览定义，保留锁定的调用图。",
+            )
+        },
+        app.reader.auto,
+    )
+}
 fn graph_controls(app: &App, out: &mut Vec<Value>) {
     let lang = app.lang;
     let mut tools = Vec::new();
@@ -385,7 +425,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         ));
     }
     let center = app.graph.center.as_ref();
-    if app.width >= 485 || center.is_none() && app.width >= 312 {
+    if app.width >= 550 || center.is_none() && app.width >= 378 {
         let title = if app.show_list {
             lang.text("Call list", "调用列表")
         } else {
@@ -395,9 +435,9 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             || title.to_owned(),
             |p| {
                 let available = app.width.saturating_sub(if app.trail.parent().is_some() {
-                    308
+                    370
                 } else {
-                    275
+                    337
                 });
                 if text_units(&p.name) * 8 + 16 < available {
                     p.name.clone()
@@ -496,6 +536,10 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
                 ),
             )
         });
+    }
+    reader_tools(app, &mut tools);
+    if app.panel == Panel::Graph {
+        tools.push(automatic(app));
     }
     tools.push(maximize(app, Panel::Graph));
     toolbar(app, tools, out);
@@ -626,7 +670,9 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
     let i = &app.index;
     let mut tools = vec![];
     index_tools(app, &mut tools);
+    tools.push(automatic(app));
     if app.panel == Panel::Details {
+        reader_tools(app, &mut tools);
         if !app.subscribed {
             tools.push(follow_button(app));
         }
@@ -777,9 +823,262 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
     toolbar(app, tools, out);
 }
 
+fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
+    use crate::{
+        app::FILTERS,
+        index::browse::{LIMIT, PAGE},
+        symbols::Kind,
+    };
+    let l = app.lang;
+    let s = &app.reader;
+    let f = s.filter();
+    let width = if app.width == 0 { 640 } else { app.width };
+    let mut out = Vec::new();
+    let mut tools = vec![];
+    if width >= 275 {
+        tools.push(json!({"type":"text","spans":[{"text":if file{l.text("File outline","文件大纲")}else{l.text("Project symbols","工程符号")},"bold":true}]}));
+    }
+    reader_tools(app, &mut tools);
+    tools.push(automatic(app));
+    tools.push(icon(
+        "symbol-refresh",
+        l.text("Read editor", "更新编辑器快照"),
+        "winc:refresh",
+    ));
+    tools.push(icon(
+        "symbol-close",
+        l.text("Return to graph", "返回调用关系"),
+        "icons/close.svg",
+    ));
+    out.push(strip(tools));
+    if file && let Some(doc) = app.active.and_then(|a| app.docs.get(&a.0)) {
+        let name = doc.path.rsplit(['\\', '/']).next().unwrap_or_default();
+        out.push(hint(fit(name, width / 8)));
+    }
+    let placeholder = if file {
+        l.text("Filter this file", "筛选当前文件")
+    } else {
+        l.text(
+            "Name, file, #macro, @type, $var, ?regex",
+            "名称片段、文件、#宏、@类型、$变量、?正则",
+        )
+    };
+    out.push(json!({"type":"input","id":s.query_id(),"value":f.text,"placeholder":placeholder,"keys":["up","down","escape"]}));
+    let label = |kind| match kind {
+        Kind::Function => l.text("Functions", "函数"),
+        Kind::Declaration => l.text("Prototypes", "声明"),
+        Kind::Macro => l.text("Macros", "宏"),
+        Kind::Type => l.text("Types", "类型"),
+        Kind::Variable => l.text("Variables", "变量"),
+        Kind::Constant => l.text("Constants", "常量"),
+        Kind::File => l.text("Files", "文件"),
+    };
+    let filters: Vec<_> = FILTERS
+        .iter()
+        .take(if file { 7 } else { 8 })
+        .map(|k| k.map_or(l.text("All kinds", "全部符号"), label))
+        .collect();
+    let mut controls = vec![
+        json!({"type":"select","id":"symbol-filter","options":filters,"value":FILTERS.iter().position(|k|*k==f.kind).unwrap_or_default()}),
+    ];
+    if file {
+        controls.push(json!({"type":"select","id":"symbol-sort","options":[l.text("Line","行号"),l.text("Name","名称"),l.text("Length","长度"),l.text("Kind","分类")],"value":f.sort}));
+    }
+    let total = s.results.total;
+    if s.due.is_none() && !s.results.error {
+        let count = if !file && total > LIMIT {
+            format!("{LIMIT} / {total}")
+        } else {
+            total.to_string()
+        };
+        if width >= 340 || !file {
+            controls.push(hint(count));
+        }
+    }
+    out.push(row(controls));
+    if !file
+        && (!app.index.complete
+            || app.index.missing_symbols()
+            || app.index.busy()
+            || app.index.failed
+            || app.index.scope_changed())
+    {
+        if !app.index.complete {
+            out.push(hint(l.text(
+                "Open files only. Build an index for project search.",
+                "尚未建索引，仅搜索已加载的编辑器。",
+            )));
+        } else if app.index.missing_symbols() && !app.index.busy() {
+            out.push(hint(l.text(
+                "Rebuild once to include types, variables and constants.",
+                "请重建一次索引，纳入类型、变量和常量。",
+            )));
+        }
+        let mut tools = vec![];
+        index_tools(app, &mut tools);
+        toolbar(app, tools, &mut out);
+        index_notice(app, &mut out);
+    }
+    if s.due.is_some() {
+        out.push(hint(l.text("Searching…", "正在搜索…")));
+    } else if s.results.error {
+        out.push(hint(l.text(
+            "Invalid or too complex pattern. Limit queries to 512 bytes.",
+            "表达式无效或过于复杂，查询限 512 字节。",
+        )));
+    } else if total == 0 {
+        out.push(hint(if file && s.file.is_none() {
+            l.text(
+                "Open a C, C++ or Rust file and refresh.",
+                "请打开 C、C++ 或 Rust 文件并刷新。",
+            )
+        } else {
+            l.text("No matching symbols", "没有匹配的符号")
+        }));
+    } else {
+        let mut items = vec![];
+        let mut group: Option<Kind> = None;
+        for (i, r) in s
+            .results
+            .rows
+            .iter()
+            .enumerate()
+            .skip(s.page * PAGE)
+            .take(PAGE)
+        {
+            let p = &r.at;
+            let icon = match r.kind {
+                Kind::Function => "icons/function.svg",
+                Kind::Declaration => "winc:code",
+                Kind::Type => "winc:layers",
+                Kind::Macro => "winc:tag",
+                Kind::Variable => "icons/variable.svg",
+                Kind::Constant => "icons/constant.svg",
+                Kind::File => "",
+            };
+            let relative = app
+                .index
+                .root
+                .as_ref()
+                .and_then(|root| std::path::Path::new(&p.path).strip_prefix(root).ok())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p.path);
+            let mut detail = if file {
+                if r.lines > 0 {
+                    if r.lines == 1 {
+                        localized!(l, "L{}  ·  1 line", "L{}  ·  1 行", p.line)
+                    } else {
+                        localized!(l, "L{}  ·  {} lines", "L{}  ·  {} 行", p.line, r.lines)
+                    }
+                } else {
+                    format!("L{}", p.line)
+                }
+            } else if r.kind == Kind::File {
+                relative.to_owned()
+            } else {
+                format!("{relative}:{}", p.line)
+            };
+            if file && let Some(doc) = app.active.and_then(|a| app.docs.get(&a.0)) {
+                let depth = doc.condition_depth(p.line);
+                if depth > 0 {
+                    detail.push_str(&format!("  ·  #if ×{depth}"));
+                }
+            }
+            let mut item = json!({"id":s.item(i),"text":p.name,"detail":detail,"tooltip":format!("{} · {}\n{}:{}:{}",label(r.kind),p.name,p.path,p.line,p.column).chars().take(480).collect::<String>()});
+            if icon.is_empty() {
+                item["file"] = json!(p.file());
+            } else {
+                item["icon"] = json!(icon);
+            }
+            if file && f.sort == 3 {
+                if group != Some(r.kind) {
+                    group = Some(r.kind);
+                    items.push(json!({"id":format!("group-{:?}",r.kind),"text":label(r.kind),"expanded":true,"items":[]}));
+                }
+                items.last_mut().unwrap()["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(item);
+            } else {
+                items.push(item);
+            }
+        }
+        let height = if app.height == 0 { 740 } else { app.height };
+        let max_height = if app.preview.is_some() {
+            (height / 3).clamp(132, 360)
+        } else {
+            height.saturating_sub(232).clamp(160, 900)
+        };
+        let tree = json!({"type":"tree","id":"symbol-tree","items":items,"selected":s.chosen.map(|i|s.item(i))});
+        out.push(json!({"type":"box","style":"flush","maxHeight":max_height,"children":[tree]}));
+        let pages = s.results.rows.len().div_ceil(PAGE);
+        if pages > 1 {
+            let mut prev = icon(
+                "symbol-prev",
+                l.text("Previous page", "上一页"),
+                "icons/prev.svg",
+            );
+            let mut next = icon(
+                "symbol-next",
+                l.text("Next page", "下一页"),
+                "icons/next.svg",
+            );
+            prev["disabled"] = json!(s.page == 0);
+            next["disabled"] = json!(s.page + 1 >= pages);
+            out.push(strip(vec![
+                prev,
+                hint(format!("{} / {pages}", s.page + 1)),
+                next,
+            ]));
+        }
+        if s.results.total > LIMIT && !file {
+            out.push(hint(l.text(
+                "Showing the first 500 matches. Refine your search.",
+                "仅列出前 500 项，可继续输入以缩小范围。",
+            )));
+        }
+        out.push(hint(if width < 320 {
+            l.text("↑ ↓ Preview · Enter Open", "↑ ↓ 预览 · 回车打开")
+        } else {
+            l.text(
+                "↑ ↓ Preview   ·   Enter Open   ·   Esc Back",
+                "↑ ↓ 预览   ·   回车打开   ·   Esc 返回",
+            )
+        }));
+    }
+    if app.preview.is_some() || s.ambiguous.is_some() {
+        out.push(json!({"type":"separator"}));
+        preview(app, &mut out);
+    }
+    if let Some(center) = &app.graph.center
+        && (app.locked
+            || s.chosen
+                .and_then(|i| s.results.rows.get(i))
+                .is_some_and(|r| r.kind == Kind::Function && r.at.same(center)))
+    {
+        out.push(json!({"type":"separator"}));
+        let title = if app.locked {
+            l.text("Locked", "已锁定")
+        } else {
+            l.text("Call graph", "调用关系")
+        };
+        out.push(hint(format!("{title}  ·  {}", center.name)));
+        let room = if app.preview.is_none() {
+            app.height.saturating_sub(400).clamp(240, 600)
+        } else {
+            240
+        };
+        graph_content(app, &mut out, Some(room as i32));
+    }
+    out
+}
+
 pub fn render(app: &App) -> Vec<Value> {
     if let Some(folders) = &app.folders {
         return folder_picker(app, folders);
+    }
+    if let Some(file) = app.reader.mode {
+        return symbol_browser(app, file == View::Outline);
     }
     let mut out = vec![];
     let graph = app.panel != Panel::Details;
@@ -969,7 +1268,10 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 "结果已截断。打开目标函数可继续探索。",
             )));
         }
-    } else if app.panel == Panel::Graph || app.inspector.is_none() && !app.show_branches {
+    } else if app.preview.is_none()
+        && app.reader.ambiguous.is_none()
+        && (app.panel == Panel::Graph || app.inspector.is_none() && !app.show_branches)
+    {
         let msg = match app.active {
             Some((id, _, _)) if app.docs.contains_key(&id) => {
                 app.lang.text("Choose a function body or a macro name in the editor.", "请在编辑器中选中函数体内的位置或宏名。")
@@ -986,6 +1288,9 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
 }
 
 fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
+    if app.show_help {
+        out.push(hint(app.lang.text("Project symbols: try motor init, Init(, #macro, @type, $var or ?^Read. Use ↑ ↓ and Enter in the search box. File outline follows edits while open. Auto preview follows the cursor without moving a locked graph.","点放大镜搜索工程符号。试试 motor init、Init(、#宏、@类型、$变量 或 ?^Read。搜索框内用上下键预览，按回车打开。文件大纲跟随当前编辑器，自动预览保留已锁定的调用图。")));
+    }
     if app.show_help && is_native(app) {
         let l = app.lang;
         out.push(section(vec![
@@ -1091,6 +1396,13 @@ fn preview_limit(app: &App) -> usize {
 }
 
 fn preview(app: &App, out: &mut Vec<Value>) {
+    if let Some(name) = &app.reader.ambiguous {
+        out.push(hint(localized!(
+            app.lang,
+            "Multiple matches for {name}. Choose in Project symbols.",
+            "{name} 有多个候选，请在工程符号中选择。"
+        )));
+    }
     let Some(view) = &app.preview else { return };
     let p = &view.hit.place;
     let l = app.lang;
@@ -1118,11 +1430,19 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     if app.width < 290 {
         items.push(hint(location));
     }
+    if let Some((name, target)) = &app.reader.ty {
+        let title = localized!(l, "Type  ·  {name}", "类型  ·  {name}");
+        items.push(if target.is_some() {
+            json!({"type":"link","text":title,"id":"preview-type"})
+        } else {
+            hint(title)
+        });
+    }
     items.push(hint(&view.info));
     if !view.snippet.is_empty() {
         items.push(json!({"type":"code","text":view.snippet,"language":view.lang}));
     }
-    if app.panel == Panel::Graph {
+    if app.panel == Panel::Graph || app.reader.visible() {
         out.push(
             json!({"type":"box", "id":"graph-peek", "style":"flush", "gap":7,
             "maxHeight":preview_limit(app), "children":items}),

@@ -98,6 +98,8 @@ try {
     Assert-CodeScopeSuccess 'Winc 0.4.0 jump compatibility'
     python .\tests\declaration_smoke.py --exe "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'C/C++ declaration and definition navigation'
+    python .\tests\reader_smoke.py --exe "$unpacked\codescope.exe"
+    Assert-CodeScopeSuccess 'project search, live outline and context preview'
     if ($Analyzer) {
         # The standalone Windows component depends on the toolchain's rustc_driver DLL.
         $previousPath = $env:Path

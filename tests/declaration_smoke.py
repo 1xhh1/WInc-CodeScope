@@ -48,7 +48,7 @@ def run(exe, base):
     cache, = (base / "CodeScope/indexes").glob("*.json")
     saved = cache.read_bytes()
     table = json.loads(saved)
-    assert table["format"] == 3
+    assert table["format"] == 4
     assert sum(len(rows) for rows in table["declarations"].values()) > 0
     with host(base, root, exe) as h:
         start(h, definition, "Index loaded")

@@ -1,0 +1,451 @@
+use super::*;
+use crate::index::browse::{Filter, Job, PAGE, Results, Row, outline};
+use crate::symbols::{Extra, Kind};
+
+pub const FILTERS: [Option<Kind>; 8] = [
+    None,
+    Some(Kind::Function),
+    Some(Kind::Declaration),
+    Some(Kind::Macro),
+    Some(Kind::Type),
+    Some(Kind::Variable),
+    Some(Kind::Constant),
+    Some(Kind::File),
+];
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    Project,
+    Outline,
+}
+
+#[derive(Default)]
+pub struct Reader {
+    pub mode: Option<View>,
+    pub filters: [Filter; 2],
+    pub results: Results,
+    pub chosen: Option<usize>,
+    pub page: usize,
+    pub stamp: u64,
+    pub due: Option<Instant>,
+    job: Option<Job>,
+    pub auto: bool,
+    pub ty: Option<(String, Option<Place>)>,
+    pub ambiguous: Option<String>,
+    automatic: bool,
+    enabled_follow: bool,
+    pending_open: bool,
+    pub file: Option<(u64, u64)>,
+}
+impl Reader {
+    pub fn reset(&mut self) {
+        let stamp = self.stamp.wrapping_add(1);
+        *self = Self {
+            stamp,
+            ..Self::default()
+        };
+    }
+    pub fn visible(&self) -> bool {
+        self.mode.is_some()
+    }
+    pub fn query_id(&self) -> &'static str {
+        if self.mode == Some(View::Outline) {
+            "symbol-outline-query"
+        } else {
+            "symbol-query"
+        }
+    }
+    pub fn tracking(&self) -> bool {
+        self.mode == Some(View::Outline)
+    }
+    pub fn filter(&self) -> &Filter {
+        &self.filters[usize::from(self.mode == Some(View::Outline))]
+    }
+    pub fn invalidate(&mut self) {
+        self.job = None;
+        self.due = None;
+        self.pending_open = false;
+        self.page = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        self.results = Results::default();
+        self.chosen = None;
+        self.file = None;
+    }
+    pub fn clear_context(&mut self) {
+        self.ambiguous = None;
+        self.ty = None;
+        self.automatic = false;
+    }
+    pub fn item(&self, i: usize) -> String {
+        format!("s{}-{i}", self.stamp)
+    }
+    fn decode(&self, value: &Value) -> Option<usize> {
+        let (stamp, id) = value.as_str()?.strip_prefix('s')?.split_once('-')?;
+        let i = id.parse::<usize>().ok()?;
+        (stamp.parse::<u64>().ok() == Some(self.stamp) && i < self.results.rows.len()).then_some(i)
+    }
+}
+impl App {
+    fn clear_auto(&mut self) {
+        if self.reader.automatic {
+            self.cancel(true);
+            self.preview = None;
+            self.reader.clear_context();
+        }
+    }
+    fn reload_symbols(&mut self, typing: bool) {
+        self.reader.invalidate();
+        self.clear_auto();
+        self.reader.file = self
+            .active
+            .and_then(|(id, ..)| Some((id, self.docs.get(&id)?.revision)));
+        match self.reader.mode {
+            Some(View::Outline) => {
+                let doc = self.active.and_then(|(id, ..)| self.docs.get(&id));
+                self.reader.results = outline(doc, self.reader.filter());
+                self.highlight_current();
+                if typing && !self.reader.filter().text.trim().is_empty() {
+                    self.select_symbol(0);
+                }
+            }
+            Some(View::Project) => {
+                self.reader.due =
+                    Some(Instant::now() + Duration::from_millis(if typing { 90 } else { 0 }))
+            }
+            None => {}
+        }
+    }
+    fn highlight_current(&mut self) {
+        let Some((id, l, c)) = self.active else {
+            return;
+        };
+        let Some(d) = self.docs.get(&id) else { return };
+        let location = d.enclosing(l, c).map(|f| &f.place);
+        self.reader.chosen = self
+            .reader
+            .results
+            .rows
+            .iter()
+            .position(|r| location.map_or(r.at.line == l, |p| r.at.same(p)));
+        self.reader.page = self.reader.chosen.unwrap_or(0) / PAGE;
+    }
+    pub(super) fn reader_tick(&mut self) {
+        self.reader.due = None;
+        if self.reader.mode != Some(View::Project) {
+            return;
+        }
+        if self.reader.job.is_none() {
+            self.reader.job = self.index.browse(&self.docs, self.reader.filter().clone());
+        }
+        let result = self.reader.job.as_ref().map(|job| job.rx.try_recv());
+        match result {
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                self.reader.due = Some(Instant::now() + Duration::from_millis(18));
+                return;
+            }
+            Some(Ok(data)) => self.reader.results = data,
+            _ => self.reader.results.error = true,
+        }
+        self.reader.job = None;
+        if std::mem::take(&mut self.reader.pending_open) && !self.reader.results.rows.is_empty() {
+            self.open_symbol(0);
+            return;
+        }
+        if !self.reader.filter().text.trim().is_empty() {
+            self.select_symbol(0);
+        }
+        self.render();
+    }
+    fn show_symbol(&mut self, place: Place, ty: Option<String>) {
+        self.load_preview(Hit::local(place.clone()));
+        self.reader.automatic = true;
+        self.reader.ty = ty.map(|name| {
+            let mut targets = self
+                .index
+                .search(&self.docs)
+                .extra_named(&place.path, &name, true);
+            let target = (targets.len() == 1).then(|| targets.remove(0).place);
+            (name, target)
+        });
+    }
+    fn select_symbol(&mut self, i: usize) {
+        let Some(Row { at, kind, ty, .. }) = self.reader.results.rows.get(i).cloned() else {
+            return;
+        };
+        self.reader.chosen = Some(i);
+        self.reader.page = i / PAGE;
+        if self.locked {
+            self.selected = self.graph.nodes.iter().position(|n| n.hit.place.same(&at));
+            if let Some(idx) = self.selected {
+                crate::diagram::anchor(self, idx);
+            }
+        } else if kind == Kind::Function && self.graph.center.as_ref() != Some(&at) {
+            self.restore.clear();
+            self.reset_graph(Some(at.clone()));
+            self.start_query(at.clone(), None, false);
+        }
+        self.show_symbol(at, ty);
+    }
+    fn open_symbol(&mut self, i: usize) {
+        if let Some(r) = self.reader.results.rows.get(i) {
+            let hit = Hit::local(r.at.clone());
+            self.cancel_navigation();
+            self.reader.mode = None;
+            self.reader.invalidate();
+            self.reader.clear_context();
+            self.open_hit(hit);
+            if !self.live && !self.subscribed {
+                self.watch();
+            }
+        }
+    }
+    fn stop_outline(&mut self) {
+        if self.reader.tracking() && !self.live && !self.subscribed {
+            self.send("winc/watchSelection", json!({"enabled":false}));
+        }
+    }
+    fn leave_reader(&mut self) {
+        self.stop_outline();
+        self.reader.mode = None;
+        self.reader.invalidate();
+        if self.reader.auto {
+            self.context_preview();
+        }
+        self.render();
+    }
+    pub(super) fn reader_click(&mut self, id: &str, p: &Value) -> bool {
+        match id {
+            "symbols" | "outline" => {
+                let mode = if id == "outline" {
+                    View::Outline
+                } else {
+                    View::Project
+                };
+                if self.reader.mode == Some(mode) {
+                    self.leave_reader();
+                    return true;
+                }
+                self.parse_dirty();
+                self.stop_outline();
+                self.reader.mode = Some(mode);
+                self.reload_symbols(false);
+                if self.reader.auto && mode == View::Outline {
+                    self.context_preview();
+                }
+                if !self.live && !self.subscribed {
+                    self.watch();
+                }
+            }
+            "auto-preview" => {
+                self.reader.auto = !self.reader.auto;
+                if self.reader.auto {
+                    self.reader.enabled_follow = !self.live && !self.subscribed;
+                    if self.reader.enabled_follow {
+                        self.live = true;
+                        self.watch();
+                    }
+                    if self.reader.mode != Some(View::Project) {
+                        self.context_preview();
+                    }
+                } else {
+                    if self.reader.mode != Some(View::Project) {
+                        self.clear_auto();
+                    }
+                    if std::mem::take(&mut self.reader.enabled_follow) && self.live {
+                        self.live = false;
+                        if !self.reader.tracking() {
+                            self.send("winc/watchSelection", json!({"enabled":false}));
+                        }
+                    }
+                }
+            }
+            "preview-type" => {
+                if let Some((_, Some(p))) = self.reader.ty.clone() {
+                    self.show_symbol(p, None);
+                }
+            }
+            "symbol-close" if self.reader.visible() => {
+                self.leave_reader();
+                return true;
+            }
+            "symbol-tree" if self.reader.visible() => {
+                if let Some(i) = self.reader.decode(&p["item"]) {
+                    if self.reader.chosen == Some(i)
+                        && self
+                            .preview
+                            .as_ref()
+                            .is_some_and(|v| v.hit.place.same(&self.reader.results.rows[i].at))
+                    {
+                        return true;
+                    }
+                    self.select_symbol(i);
+                } else {
+                    return true;
+                }
+            }
+            "symbol-prev" | "symbol-next" if self.reader.visible() => {
+                let page = if id == "symbol-prev" {
+                    self.reader.page.saturating_sub(1)
+                } else {
+                    self.reader.page + 1
+                };
+                self.select_symbol(page * PAGE);
+            }
+            "symbol-refresh" if self.reader.visible() => {
+                self.force = true;
+                self.watch();
+            }
+            _ => return false,
+        }
+        self.render();
+        true
+    }
+    pub(super) fn reader_event(&mut self, method: &str, p: &Value) {
+        let Some(mode) = self.reader.mode else { return };
+        let query = self.reader.query_id();
+        let filter = &mut self.reader.filters[usize::from(mode == View::Outline)];
+        let val = &p["value"];
+        match (p["id"].as_str().unwrap_or(""), method) {
+            (id, "winc/input" | "winc/submit") if id == query => {
+                let Some(text) = val.as_str() else { return };
+                if text != filter.text {
+                    filter.text = text.to_owned();
+                    self.reload_symbols(true);
+                }
+                if method == "winc/submit" {
+                    if self.reader.due.is_some() {
+                        self.reader.pending_open = true;
+                    } else if !self.reader.results.rows.is_empty() {
+                        self.open_symbol(self.reader.chosen.unwrap_or(0));
+                        return;
+                    }
+                }
+            }
+            (id, "winc/key") if id == query => {
+                let i = match p["key"].as_str() {
+                    Some("escape") => {
+                        self.leave_reader();
+                        return;
+                    }
+                    Some("down") => self.reader.chosen.map_or(0, |i| i + 1),
+                    Some("up") => self.reader.chosen.unwrap_or(0).saturating_sub(1),
+                    _ => return,
+                };
+                self.select_symbol(i);
+            }
+            ("symbol-filter", "winc/change") => {
+                let Some(k) = val.as_u64().and_then(|n| FILTERS.get(n as usize)) else {
+                    return;
+                };
+                filter.kind = *k;
+                self.reload_symbols(true);
+            }
+            ("symbol-sort", "winc/change") if mode == View::Outline => {
+                let Some(n) = val.as_u64().filter(|n| *n < 4) else {
+                    return;
+                };
+                filter.sort = n as usize;
+                self.reload_symbols(false);
+            }
+            ("symbol-tree", "winc/change") if p["property"] == "selected" => {
+                let Some(i) = self.reader.decode(val) else {
+                    return;
+                };
+                if self.reader.chosen == Some(i)
+                    && self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|v| v.hit.place.same(&self.reader.results.rows[i].at))
+                {
+                    return;
+                }
+                self.select_symbol(i);
+            }
+            _ => return,
+        }
+        self.render();
+    }
+
+    pub(super) fn refresh_reader(&mut self, force: bool) {
+        if self.reader.visible() {
+            let file = self
+                .active
+                .and_then(|(id, ..)| Some((id, self.docs.get(&id)?.revision)));
+            if force || self.reader.file != file {
+                self.reload_symbols(false);
+            } else if self.reader.mode == Some(View::Outline) {
+                self.highlight_current();
+            }
+        }
+        if self.reader.auto && self.reader.mode != Some(View::Project) {
+            self.context_preview();
+        }
+    }
+    fn context_preview(&mut self) {
+        self.clear_auto();
+        self.preview = None;
+        self.cancel(true);
+        // The normal split/details view already shows the macro inspector.
+        // In the outline or graph-only view, keep its definition accessible.
+        if self.inspector.is_some() && !self.reader.visible() && self.panel != Panel::Graph {
+            return;
+        }
+        let Some((id, line, column)) = self.active else {
+            return;
+        };
+        let Some(doc) = self.docs.get(&id) else {
+            return;
+        };
+        let Some((name, start)) = doc.word_offset(line, column) else {
+            return;
+        };
+        let search = self.index.search(&self.docs);
+        let Some(end) = doc.offset(line, column) else {
+            return;
+        };
+        let at = Place {
+            name: name.to_owned(),
+            path: doc.path.clone(),
+            line,
+            column: column.saturating_sub(doc.text[start..end].chars().count()),
+        };
+        if let Some(local) = doc
+            .locals
+            .iter()
+            .filter(|s| s.symbol.place.name == name && s.scope.contains(&start))
+            .max_by_key(|s| s.scope.start)
+            && !doc.is_field(start)
+        {
+            self.show_symbol(local.symbol.place.clone(), local.symbol.ty.clone());
+            return;
+        }
+        let mut candidates = Vec::new();
+        if !doc.is_field(start) {
+            for types in [false, true] {
+                candidates.extend(
+                    search
+                        .extra_named(&doc.path, name, types)
+                        .into_iter()
+                        .map(|Extra { place, ty, .. }| (place, ty)),
+                );
+            }
+        }
+        if !doc.is_field(start) || doc.functions.iter().any(|f| f.place.same(&at)) {
+            let mut functions = search.definitions(&at);
+            if functions.is_empty() && candidates.is_empty() {
+                functions = search.navigation(&at).1;
+            }
+            candidates.extend(functions.into_iter().map(|p| (p, None)));
+        }
+        if let Some((place, ty)) = candidates.iter().find(|(p, _)| p.same(&at)).cloned() {
+            self.show_symbol(place, ty);
+        } else if candidates.len() == 1 {
+            let (place, ty) = candidates.remove(0);
+            self.show_symbol(place, ty);
+        } else if candidates.len() > 1 {
+            self.reader.automatic = true;
+            self.graph_preview = self.panel == Panel::Graph;
+            self.reader.ambiguous = Some(name.into());
+        }
+    }
+}

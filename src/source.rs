@@ -51,6 +51,10 @@ pub struct Doc {
     pub functions: Vec<Function>,
     pub macros: Vec<Place>,
     pub declarations: Vec<Declaration>,
+    pub symbols: Vec<crate::symbols::Extra>,
+    pub locals: Vec<crate::symbols::Local>,
+    fields: Vec<usize>,
+    guards: Vec<(usize, i32)>,
     lines: Vec<usize>,
     // UTF-8 byte ranges into the current snapshot.
     names: Vec<(usize, usize)>,
@@ -194,6 +198,10 @@ impl Doc {
             functions: vec![],
             macros: vec![],
             declarations: vec![],
+            symbols: vec![],
+            locals: vec![],
+            fields: vec![],
+            guards: vec![],
             names: vec![],
             dirty: true,
         }
@@ -245,10 +253,14 @@ impl Doc {
         self.functions.clear();
         self.macros.clear();
         self.declarations.clear();
+        self.symbols.clear();
+        self.locals.clear();
+        self.fields.clear();
+        self.guards.clear();
         Some(())
     }
 
-    fn place(&self, node: Node, editor: bool) -> Place {
+    pub(crate) fn place(&self, node: Node, editor: bool) -> Place {
         let pos = node.start_position();
         Place {
             path: if editor {
@@ -316,7 +328,6 @@ impl Doc {
             }
         }
         self.dirty = false;
-        let parsed = masked.as_deref().unwrap_or(self.text.as_bytes());
         let mut cursor = tree.walk();
         let mut stack: Vec<usize> = Vec::new();
         loop {
@@ -328,7 +339,12 @@ impl Doc {
                 stack.pop();
             }
             if node.is_named() && !node.is_missing() {
+                crate::symbols::collect(self, node, editor, !stack.is_empty(), masked.as_deref());
                 match node.kind() {
+                    "preproc_if" | "preproc_ifdef" if editor && self.lang != "rust" => {
+                        self.guards.push((node.start_position().row + 1, 1));
+                        self.guards.push((node.end_position().row + 2, -1));
+                    }
                     "preproc_def" | "preproc_function_def" if self.lang != "rust" => {
                         if let Some(name) = node.child_by_field_name("name")
                             && (1..=1024).contains(&name.byte_range().len())
@@ -345,7 +361,10 @@ impl Doc {
                             self.declarations.push(Declaration {
                                 place: self.place(name, editor),
                                 file_local: owner.kind() != "field_declaration"
-                                    && has_static(owner, parsed),
+                                    && has_static(
+                                        owner,
+                                        masked.as_deref().unwrap_or(self.text.as_bytes()),
+                                    ),
                             });
                         }
                     }
@@ -366,7 +385,10 @@ impl Doc {
                             // header definitions visible to including translation units.
                             let file_local = self.lang != "rust"
                                 && !is_header(&self.path)
-                                && has_static(node, parsed);
+                                && has_static(
+                                    node,
+                                    masked.as_deref().unwrap_or(self.text.as_bytes()),
+                                );
                             stack.push(self.functions.len());
                             self.functions.push(Function {
                                 place: self.place(name, editor),
@@ -401,6 +423,12 @@ impl Doc {
                             && node.end_byte() > node.start_byte()
                             && node.byte_range().len() <= 1024 =>
                     {
+                        if matches!(
+                            node.kind(),
+                            "field_identifier" | "shorthand_field_identifier"
+                        ) {
+                            self.fields.push(node.start_byte());
+                        }
                         self.names.push((node.start_byte(), node.end_byte()));
                     }
                     _ => (),
@@ -420,6 +448,14 @@ impl Doc {
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
+                    if editor {
+                        self.guards.sort_unstable();
+                        let mut depth = 0;
+                        for (_, delta) in &mut self.guards {
+                            depth += *delta;
+                            *delta = depth;
+                        }
+                    }
                     if editor && masked.is_some() {
                         self.names.sort_unstable();
                         self.names.dedup();
@@ -428,6 +464,16 @@ impl Doc {
                 }
             }
         }
+    }
+    pub fn condition_depth(&self, line: usize) -> i32 {
+        let n = self.guards.partition_point(|&(row, _)| row <= line);
+        if n == 0 { 0 } else { self.guards[n - 1].1 }
+    }
+    pub fn is_field(&self, start: usize) -> bool {
+        self.fields.binary_search(&start).is_ok()
+    }
+    pub fn line_number(&self, offset: usize) -> usize {
+        self.lines.partition_point(|&b| b <= offset)
     }
     pub fn enclosing(&self, line: usize, col: usize) -> Option<&Function> {
         let at = self.offset(line, col)?;
@@ -475,7 +521,7 @@ impl Doc {
     }
 }
 
-fn has_static(node: Node, parsed: &[u8]) -> bool {
+pub(crate) fn has_static(node: Node, parsed: &[u8]) -> bool {
     node.children(&mut node.walk()).any(|child| {
         child.kind() == "storage_class_specifier"
             && parsed.get(child.byte_range()) == Some(b"static")
@@ -484,7 +530,7 @@ fn has_static(node: Node, parsed: &[u8]) -> bool {
 
 // Walk outwards from the function's own declarator. A pointer outside it
 // belongs to the return type. A pointer inside it declares a variable.
-fn prototype(node: Node) -> Option<(Node, Node)> {
+pub(crate) fn prototype(node: Node) -> Option<(Node, Node)> {
     let mut name = node.child_by_field_name("declarator")?;
     for _ in 0..32 {
         match name.kind() {
