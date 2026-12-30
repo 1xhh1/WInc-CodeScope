@@ -76,6 +76,44 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         .unwrap();
         std::fs::write(&target, "int read_sensor(void) { return 35; }\nint read_channel(void) { return read_sensor(); }\n").unwrap();
     }
+    // Exercise the same long, branched graph at several real content sizes.
+    let mut cycle = String::from("void ProcessSensorCycle(void) {\n");
+    if controls {
+        let calls = [
+            "StartChannelConversion",
+            "ReadCalibrationData",
+            "ValidateSample",
+            "FilterTransientNoise",
+            "UpdateChannelStatistics",
+            "CheckBoundaryConditions",
+            "CalculateRollingAverage",
+            "PublishSensorStatus",
+            "ResetSampleTimer",
+            "FlushMeasurementQueue",
+            "RecordDiagnosticEvent",
+            "NotifySubscribers",
+        ];
+        let mut defs = String::from(
+            "void ConfigurePeripheralClock(void) {}\n\
+            void EnableInputChannel(void) {}\nvoid StoreChannelStatistics(void) {}\n",
+        );
+        for name in calls
+            .iter()
+            .map(|s| s.to_string())
+            .chain((1..=27).map(|i| format!("UpdateChannel_{i:02}")))
+        {
+            cycle.push_str(&format!("    {name}();\n"));
+            let body = match name.as_str() {
+                "StartChannelConversion" => "ConfigurePeripheralClock(); EnableInputChannel();",
+                "UpdateChannelStatistics" => "StoreChannelStatistics();",
+                _ => "",
+            };
+            defs.push_str(&format!("void {name}(void) {{ {body} }}\n"));
+        }
+        cycle.push_str("}\nvoid RunMeasurementTask(void) { ProcessSensorCycle(); }\n");
+        std::fs::write(dir.join("sampling.c"), &cycle).unwrap();
+        std::fs::write(dir.join("channel.c"), defs).unwrap();
+    }
     if controls && !zh {
         for (file, src) in [
             ("device.c", "void write_device_register(void) {}\n"),
@@ -114,6 +152,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         }
         app.measure_fonts();
     }
+    let dark_palette = Arc::clone(&app.palette);
     let plugin = "lh.codescope";
     for _ in 0..30 {
         app.editor.new_untitled();
@@ -135,6 +174,11 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         let _ = forward.send((item, ack));
     })
     .unwrap();
+    let content_height = |app: &App| {
+        let page = app.plugin_page(app.shown_panel_page().unwrap()).unwrap();
+        let (top, bottom) = crate::plugin_page::page_pad(page);
+        app.panel_page_area().h - top - bottom
+    };
     let mut child = Command::new(std::env::var_os("CODESCOPE_PACKAGE_EXE").unwrap())
         .env(
             "USERNAME",
@@ -216,6 +260,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         Json::object([
             ("page", text("explore")),
             ("width", Json::Number(f64::from(width))),
+            ("height", Json::Number(content_height(&app).into())),
         ]),
     ));
     send(&notification("winc/selectionChanged", doc.clone()));
@@ -357,6 +402,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 Json::object([
                     ("page", text("explore")),
                     ("width", Json::Number(f64::from(width))),
+                    ("height", Json::Number(content_height(&app).into())),
                 ]),
             ));
             let body = rx.recv_timeout(limit).unwrap();
@@ -752,6 +798,168 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 }
             }
         }
+        // Switch to a tall panel with one caller and 39 direct calls. Expand
+        // two branches by clicking the rendered SVG, including the last sibling
+        // that was visible in the old eight-node page.
+        let pt = Json::object([("line", Json::Number(1.)), ("column", Json::Number(8.))]);
+        let cycle_doc = Json::object([
+            ("path", text(&dir.join("sampling.c").to_string_lossy())),
+            ("text", text(&cycle)),
+            ("document", Json::Number(90.)),
+            ("revision", Json::Number(1.)),
+            ("language", text("c")),
+            (
+                "selections",
+                Json::Array(vec![Json::object([("start", pt.clone()), ("end", pt)])]),
+            ),
+        ]);
+        let action = |id: &str| {
+            notification(
+                "winc/click",
+                Json::object([("page", text("explore")), ("id", text(id))]),
+            )
+        };
+        let panel_size = |app: &mut App, width: u32, height: u32| {
+            let frame = if width > 900 { 1920. } else { 1500. };
+            app.frame.renderer = Some(offscreen(app, (frame, height as f32), 1.));
+            app.drag_plugin_panel(width as f32 + 24.);
+            paint(app);
+            let area = app.panel_page_area();
+            let (_, w) = crate::plugin_page::page_column(area, false, true);
+            let h = content_height(app);
+            assert_eq!(w as u32, width);
+            eprintln!(
+                "Graph fixture {locale} {w} x {h}, panel {:?}",
+                app.layout.plugin_panel
+            );
+            notification(
+                "winc/pageResized",
+                Json::object([
+                    ("page", text("explore")),
+                    ("width", Json::Number(w.into())),
+                    ("height", Json::Number(h.into())),
+                ]),
+            )
+        };
+        let light = Arc::clone(&app.palette);
+        app.palette = dark_palette;
+        let count_cards = |app: &App| {
+            let image = &app.hits.page_images[0];
+            assert!(image.rect.bottom() <= app.panel_page_area().bottom());
+            assert!((image.scale - 1.).abs() < 0.01);
+            image
+                .spots
+                .iter()
+                .filter(|s| s.id.as_deref().is_some_and(|id| id.starts_with("go-")))
+                .count()
+        };
+        macro_rules! cycle_frame {
+            ($wanted:expr) => {{
+                loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    let msg = Json::parse(&body).unwrap();
+                    match msg.get("method").unwrap().as_str().unwrap() {
+                        "winc/getEditor" => send(
+                            &Json::object([
+                                ("jsonrpc", text("2.0")),
+                                ("id", msg.get("id").unwrap().clone()),
+                                ("result", cycle_doc.clone()),
+                            ])
+                            .compact(),
+                        ),
+                        "winc/render"
+                            if body.contains($wanted) && body.contains("relationships") =>
+                        {
+                            app.codescope_message(plugin, &body);
+                            draw_ready(&mut app);
+                            settle_icons(&mut app);
+                            break;
+                        }
+                        "winc/watchSelection" | "winc/render" => (),
+                        _ => panic!("{body}"),
+                    }
+                }
+            }};
+        }
+        send(&panel_size(&mut app, 684, 1024));
+        cycle_frame!("on_change");
+        send(&action("refresh"));
+        send(&notification("winc/selectionChanged", cycle_doc.clone()));
+        cycle_frame!("StartChannelConversion");
+        send(&action("lock"));
+        cycle_frame!("StartChannelConversion");
+        send(&action("maximize-graph"));
+        cycle_frame!("StartChannelConversion");
+        let graph_click = |app: &mut App, prefix: &str, word: &str| {
+            let image = &app.hits.page_images[0];
+            let spot = image
+                .spots
+                .iter()
+                .find(|s| {
+                    s.id.as_deref().is_some_and(|id| id.starts_with(prefix))
+                        && s.tip.as_deref().is_some_and(|tip| tip.contains(word))
+                })
+                .unwrap_or_else(|| panic!("Missing {prefix} {word}"));
+            let xy = (
+                image.rect.x + (spot.x as f32 + spot.w as f32 / 2.) * image.scale,
+                image.rect.y + (spot.y as f32 + spot.h as f32 / 2.) * image.scale,
+            );
+            let id = spot.id.clone().unwrap();
+            app.code_fake_sent(plugin);
+            click(app, xy);
+            app.on_mouse_move(0., 0.);
+            app.code_fake_sent(plugin)
+                .into_iter()
+                .find(|m| m.contains("winc/click") && m.contains(&*id))
+                .unwrap()
+        };
+        send(&graph_click(&mut app, "fold-", "StartChannelConversion"));
+        cycle_frame!("ConfigurePeripheralClock");
+        send(&graph_click(&mut app, "fold-", "UpdateChannelStatistics"));
+        cycle_frame!("StoreChannelStatistics");
+        assert_eq!(count_cards(&app), 16);
+        save(&app, &format!("cycle-{locale}-684"));
+        send(&graph_click(&mut app, "peek-", "RunMeasurementTask"));
+        cycle_frame!("preview-symbol");
+        assert!(count_cards(&app) < 16);
+        save(&app, &format!("peek-cycle-{locale}"));
+        send(&action("close"));
+        cycle_frame!("StartChannelConversion");
+        assert_eq!(count_cards(&app), 16);
+        send(&graph_click(&mut app, "right-", ""));
+        cycle_frame!(if zh { "上一组" } else { "Previous group" });
+        send(&graph_click(
+            &mut app,
+            "right-",
+            if zh { "上一组" } else { "Previous group" },
+        ));
+        cycle_frame!("StoreChannelStatistics");
+        for (width, height) in [
+            (684, 640),
+            (1060, 1040),
+            (594, 1040),
+            (336, 1040),
+            (256, 1040),
+            (728, 1040),
+        ] {
+            if width == 728 {
+                app.palette = Arc::clone(&light);
+            }
+            send(&panel_size(&mut app, width, height));
+            cycle_frame!("StartChannelConversion");
+            let count = count_cards(&app);
+            if width == 684 {
+                assert_eq!(count, 10);
+            } else {
+                assert!(count > 9, "underused panel {width} x {height}");
+            }
+            save(&app, &format!("cycle-{locale}-{width}-{height}"));
+        }
+        send(&action("maximize-graph"));
+        cycle_frame!("StoreChannelStatistics");
+        send(&action("lock"));
+        cycle_frame!("StartChannelConversion");
+        cycle_frame!("StartChannelConversion");
         // Optional larger fixture for capturing real in-progress frames, isolated
         // from the small graph whose exact positions are asserted above.
         if zh && std::env::var_os("CODESCOPE_CAPTURE_PROGRESS").is_some() {

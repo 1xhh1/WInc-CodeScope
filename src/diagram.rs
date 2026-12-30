@@ -1,13 +1,19 @@
 //! Winc scales SVG graphics and hotspot rectangles together. Keep all
 //! coordinates in the same logical pixel space, including after a resize.
-use crate::{app::App, model::*, source::Place};
+use crate::{
+    app::{App, Panel},
+    model::*,
+    source::Place,
+};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
 const NODE: i32 = 60;
 const STEP: i32 = NODE + 12;
 const NAME_H: i32 = 32;
-const FOOT_H: i32 = NODE - NAME_H;
+const MIN_STEP: i32 = NODE + 8;
+const MIN_COLUMN: i32 = 128;
+const MIN_GAP: i32 = 22;
 const PEEK_W: i32 = 27;
 const FOLD_W: i32 = 27;
 const INK: &str = "currentColor";
@@ -27,6 +33,9 @@ struct Drawing {
     svg: String,
     spots: Vec<Value>,
     epoch: u64,
+    full: bool,
+    step: i32,
+    top: i32,
 }
 
 fn escape(value: &str) -> String {
@@ -103,6 +112,48 @@ fn name_label(name: &str, width: i32) -> (i32, String) {
     (13, fit(name, room))
 }
 
+// Prefer a word boundary near the middle. Keep both lines in the same
+// navigation target, including a trailing underscore in the first line.
+fn wrap_name(name: &str, width: i32) -> Option<(i32, &str, &str)> {
+    let cells = text_units(name);
+    if cells * 13 * 56 <= width as usize * 100 {
+        return None;
+    }
+    let mut fallback = None;
+    for size in [14, 13, 12] {
+        let room = (width * 100 / (size * 56)) as usize;
+        if cells > 2 * room {
+            continue;
+        }
+        let mut used = 0;
+        let mut prev = ' ';
+        let mut best = None;
+        for (i, c) in name.char_indices() {
+            if used > room {
+                break;
+            }
+            if i > 0 && cells - used <= room {
+                let boundary = prev == '_'
+                    || prev == ':'
+                    || (prev.is_ascii_lowercase() && c.is_ascii_uppercase());
+                let cost = (2 * used).abs_diff(cells);
+                if boundary && best.is_none_or(|(min, _)| cost < min) {
+                    best = Some((cost, i));
+                }
+                if fallback.is_none_or(|(min, _, _)| cost < min) {
+                    fallback = Some((cost, size, i));
+                }
+            }
+            used += char_units(c);
+            prev = c;
+        }
+        if let Some((_, at)) = best {
+            return Some((size, &name[..at], &name[at..]));
+        }
+    }
+    fallback.map(|(_, size, at)| (size, &name[..at], &name[at..]))
+}
+
 impl Drawing {
     fn spot(&mut self, id: String, [x, y, w, h]: [i32; 4], tip: &str) {
         self.spots.push(json!({"id": id, "x":x,"y":y,"w":w,"h":h,
@@ -119,6 +170,28 @@ impl Drawing {
         let d = if up { "l-4 7h8Z" } else { "l-7 -4v8Z" };
         write!(self.svg, r#"<path d="M{x} {y}{d}" fill="{color}"/>"#).unwrap();
     }
+    fn connector(&mut self, sx: i32, sy: i32, ex: i32, ey: i32) {
+        let color = ACCENT;
+        let mid = (sx + ex) / 2;
+        if sy == ey {
+            self.line(&format!("M{sx} {sy}H{}", ex - 4), color);
+        } else {
+            let r = (ey - sy).signum() * 4;
+            self.line(
+                &format!(
+                    "M{sx} {sy}H{}Q{mid} {sy} {mid} {}V{}Q{mid} {ey} {} {ey}H{}",
+                    mid - 4,
+                    sy + r,
+                    ey - r,
+                    mid + 4,
+                    ex - 5
+                ),
+                color,
+            );
+        }
+        self.arrow(ex, ey, color, false);
+    }
+
     fn heading(&mut self, x: i32, y: i32, color: &str, title: &str) {
         let title = escape(title);
         write!(self.svg,r#"<text x="{x}" y="{y}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="13" font-weight="600" fill="{color}" fill-opacity="0.88">{title}</text>"#).unwrap();
@@ -151,8 +224,10 @@ impl Drawing {
             )
             .unwrap();
         }
-        let bottom = y + NAME_H;
-        let fy = bottom + FOOT_H / 2 - 2;
+        let title_h = if self.full { 36 } else { NAME_H };
+        let foot_h = NODE - title_h;
+        let bottom = y + title_h;
+        let fy = bottom + foot_h / 2 - if self.full { 1 } else { 2 };
         let mut right = x + w;
         if let Some(node) = b.filter(|node| node.expandable(&app.docs)) {
             right -= FOLD_W;
@@ -165,7 +240,7 @@ impl Drawing {
             }
             self.spot(
                 format!("fold-{suffix}"),
-                [right, bottom, FOLD_W, FOOT_H],
+                [right, bottom, FOLD_W, foot_h],
                 &format!(
                     "{}  ·  {}",
                     if node.expanded {
@@ -219,12 +294,37 @@ impl Drawing {
         } else {
             10
         };
-        let (size, name) = name_label(&place.name, w - 2 * pad);
+        let width = w - pad * 2;
         let weight = if root || chosen { "bold" } else { "normal" };
-        write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" font-size="{size}" font-weight="{weight}" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,y+23,escape(&name)).unwrap();
+        let mut title = |size, baseline: i32, name: &str| {
+            write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" font-size="{size}" font-weight="{weight}" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,y+baseline,escape(name)).unwrap();
+        };
+        // Very long names still use both lines, keeping the module and
+        // operation visible. The tooltip always carries the original name.
+        let shortened;
+        let name = if self.full && text_units(&place.name) > 2 * (width * 100 / (12 * 56)) as usize
+        {
+            shortened = fit(&place.name, 2 * (width * 100 / (13 * 56)) as usize);
+            shortened.as_str()
+        } else {
+            &place.name
+        };
+        if self.full
+            && let Some((size, first, last)) = wrap_name(name, width)
+        {
+            title(size, 15, first);
+            title(size, 30, last);
+        } else {
+            let (size, name) = name_label(&place.name, width);
+            title(size, 23, &name);
+        }
         right -= PEEK_W;
         let room = ((right - x - pad - 2) * 100 / 675).max(1) as usize;
-        let sub = location_label(&detail, room);
+        let sub = if self.full && text_units(&detail) > room && sites.len() > 1 {
+            location_label(&format!("{}× L{}", sites.len(), sites[0].line), room)
+        } else {
+            location_label(&detail, room)
+        };
         write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" fill-opacity="0.82" font-size="12" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,fy+4,escape(&sub)).unwrap();
         let ex = right + PEEK_W / 2 - 1;
         let ey = fy;
@@ -240,7 +340,7 @@ impl Drawing {
         write!(self.svg,r#"<g opacity="0.73"><path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}"/></g>"#,ex-7).unwrap();
         self.spot(
             format!("peek-{suffix}"),
-            [right, bottom, PEEK_W, FOOT_H],
+            [right, bottom, PEEK_W, foot_h],
             &localized!(app.lang, "Preview {}", "预览 {}", place.name),
         );
         let origin = b
@@ -258,13 +358,13 @@ impl Drawing {
         };
         self.spot(
             format!("go-{suffix}"),
-            [x, y, w, NAME_H],
+            [x, y, w, title_h],
             &format!(
                 "{}  ·  {}:{position}  {note} {origin}",
                 place.name, place.path
             ),
         );
-        let area = [x, bottom, right - x, FOOT_H];
+        let area = [x, bottom, right - x, foot_h];
         if let Some(site) = sites.first() {
             let caller = b
                 .and_then(|n| n.parent)
@@ -307,42 +407,145 @@ impl Drawing {
     }
 }
 
+fn visible_nodes(graph: &Graph, dir: Direction) -> Vec<usize> {
+    fn collect(graph: &Graph, ids: &[usize], result: &mut Vec<usize>) {
+        for &i in ids {
+            result.push(i);
+            let node = &graph.nodes[i];
+            if node.expanded {
+                collect(graph, &node.children, result);
+            }
+        }
+    }
+    let mut visible = Vec::new();
+    collect(graph, &graph.roots[dir.slot()], &mut visible);
+    visible
+}
+
+// Store a position in traversal order, independent of page size or layout.
+// Explicit page buttons set it to the first new row and override selection.
+pub fn anchor(app: &mut App, i: usize) {
+    let dir = app.graph.nodes[i].dir;
+    if let Some(at) = visible_nodes(&app.graph, dir)
+        .iter()
+        .position(|&id| id == i)
+    {
+        app.offsets[dir.slot()] = at;
+    }
+}
+
 struct Side {
     dir: Direction,
     visible: Vec<usize>,
-    start: usize,
-    end: usize,
     count: usize,
+    page: usize,
+    pages: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 impl Side {
-    fn new(app: &App, dir: Direction, limit: usize) -> Self {
-        fn collect(graph: &Graph, ids: &[usize], result: &mut Vec<usize>) {
-            for &i in ids {
-                result.push(i);
-                let node = &graph.nodes[i];
-                if node.expanded {
-                    collect(graph, &node.children, result);
-                }
-            }
-        }
-        let roots = &app.graph.roots[dir.slot()];
-        let mut visible = Vec::new();
-        if app.focus.is_none_or(|d| d == dir) {
-            collect(&app.graph, roots, &mut visible);
-        }
-        let start = (app.offsets[dir.slot()].min(visible.len().saturating_sub(1)) / limit) * limit;
-        let end = (start + limit).min(visible.len());
+    fn new(app: &App, dir: Direction) -> Self {
+        let visible = if app.focus.is_none_or(|d| d == dir) {
+            visible_nodes(&app.graph, dir)
+        } else {
+            vec![]
+        };
         Self {
             dir,
             visible,
-            start,
-            end,
-            count: roots.len(),
+            count: app.graph.roots[dir.slot()].len(),
+            page: 0,
+            pages: 1,
+            prev: None,
+            next: None,
         }
     }
+
+    fn depth(&self, app: &App) -> usize {
+        self.visible
+            .iter()
+            .map(|&i| app.graph.nodes[i].depth)
+            .max()
+            .unwrap_or(usize::from(app.focus.is_none_or(|dir| dir == self.dir)))
+    }
+
+    // A stacked branch needs a row for its parent. Repeat the closest
+    // ancestors, always leaving room for at least one new node.
+    fn stacked_page(&mut self, app: &App, limit: usize) {
+        let mut starts = vec![];
+        let mut at = 0;
+        while at < self.visible.len() {
+            let depth = app.graph.nodes[self.visible[at]].depth;
+            let repeat = (depth - 1).min(limit.saturating_sub(2));
+            let mut end = (at + limit - repeat).min(self.visible.len());
+            if end < self.visible.len()
+                && end > at + 1
+                && app.graph.nodes[self.visible[end]].parent == Some(self.visible[end - 1])
+            {
+                end -= 1;
+            }
+            starts.push((at, end, repeat));
+            at = end;
+        }
+        let offset = app.offsets[self.dir.slot()];
+        self.page = starts.partition_point(|&(at, _, _)| at <= offset) - 1;
+        self.pages = starts.len();
+        self.prev = self.page.checked_sub(1).map(|i| starts[i].0);
+        self.next = starts.get(self.page + 1).map(|s| s.0);
+        let (first, end, repeat) = starts[self.page];
+        self.window(app, first, end, repeat);
+    }
+
+    fn window(&mut self, app: &App, first: usize, end: usize, repeat: usize) {
+        self.visible.truncate(end);
+        self.visible.drain(..first);
+        for _ in 0..repeat {
+            let Some(i) = app.graph.nodes[self.visible[0]].parent else {
+                break;
+            };
+            self.visible.insert(0, i);
+        }
+    }
+
+    // In a layered tree only leaves cost a row. The first leaf of a new
+    // page can be deep inside a branch. Repeat its path, never an orphan.
+    fn paginate(&mut self, app: &App, limit: usize, layered: bool) {
+        if self.visible.len() <= limit {
+            return;
+        }
+        if !layered && app.panel == Panel::Graph {
+            self.stacked_page(app, limit);
+            return;
+        }
+        let rows: Vec<_> = self
+            .visible
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &i)| {
+                let n = &app.graph.nodes[i];
+                (!layered || !n.expanded || n.children.is_empty()).then_some(pos)
+            })
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let offset = app.offsets[self.dir.slot()];
+        let row = rows
+            .partition_point(|&pos| pos < offset)
+            .min(rows.len() - 1);
+        self.page = row / limit;
+        self.pages = rows.len().div_ceil(limit);
+        let at = self.page * limit;
+        self.prev = at.checked_sub(limit).map(|i| rows[i]);
+        self.next = rows.get(at + limit).copied();
+        let first = rows[at];
+        let last = rows[(at + limit).min(rows.len()) - 1];
+        self.window(app, first, last + 1, if layered { MAX_DEPTH } else { 0 });
+    }
+
     fn rows(&self) -> i32 {
-        (self.end - self.start).max(1) as i32
+        self.visible.len().max(1) as i32
     }
     fn header(&self, d: &mut Drawing, app: &App, area: Rect, wide: bool) {
         let Rect { x, y, w } = area;
@@ -350,15 +553,22 @@ impl Side {
         let color = ACCENT;
         let title = crate::ui::direction(app, self.dir);
         let hx = x + if wide { 0 } else { 17 };
-        let paged = self.end < self.visible.len() || self.start > 0;
-        let label = if paged && x + w - hx < 144 {
-            if incoming {
+        let paged = self.pages > 1;
+        let page_text = format!("{}/{}", self.page + 1, self.pages);
+        let label_width = page_text.len() as i32 * 6 + 5;
+        let room = x + w - hx - label_width - 54;
+        let label = if paged && room < 56 {
+            let short = if incoming {
                 app.lang.text("In", "上游")
             } else {
                 app.lang.text("Out", "下游")
+            };
+            if room >= 48 {
+                format!("{short}  {}", self.count)
+            } else {
+                short.to_owned()
             }
-            .to_owned()
-        } else if paged && x + w - hx < 165 {
+        } else if paged && room < 72 {
             title.to_owned()
         } else {
             crate::ui::heading(app, self.dir, self.count)
@@ -366,30 +576,20 @@ impl Side {
         d.heading(hx, y + 17, INK, &label);
         if paged {
             let action = if incoming { "left" } else { "right" };
-            let limit = if wide { 8 } else { 4 };
-            let pages = self.visible.len().div_ceil(limit);
-            let title = format!("{}/{pages}", self.start / limit + 1);
             let right = x + w;
-            let label_width = if pages >= 100 {
-                48
-            } else if pages >= 10 {
-                34
-            } else {
-                22
-            };
             let label_x = right - 26 - label_width;
-            d.label(label_x, y + 17, 11, INK, &title);
+            d.label(label_x, y + 17, 11, INK, &page_text);
             for (prev, x, offset, tooltip) in [
                 (
                     true,
                     label_x - 26,
-                    self.start.checked_sub(limit),
+                    self.prev,
                     app.lang.text("Previous group", "上一组"),
                 ),
                 (
                     false,
                     right - 24,
-                    (self.end < self.visible.len()).then_some(self.end),
+                    self.next,
                     app.lang.text("Next group", "下一组"),
                 ),
             ] {
@@ -420,7 +620,11 @@ impl Side {
         self.header(
             d,
             app,
-            if wide { Rect { y: 4, ..area } } else { area },
+            if wide {
+                Rect { y: d.top, ..area }
+            } else {
+                area
+            },
             wide,
         );
         let Rect { x, y, w } = area;
@@ -428,15 +632,16 @@ impl Side {
         let color = ACCENT;
         let y = y + 30;
         let mut drawn = Vec::new();
+        let levels = self.depth(app).saturating_sub(1).max(1) as i32;
         let cy = center.y + NODE / 2;
-        for (row, &i) in self.visible[self.start..self.end].iter().enumerate() {
+        for (row, &i) in self.visible.iter().enumerate() {
             let node = &app.graph.nodes[i];
             let gutter = if wide { 0 } else { 17 };
-            let shift = ((w - gutter - 128) / (MAX_DEPTH as i32 - 1)).clamp(2, 16);
+            let shift = ((w - gutter - 128) / levels).clamp(2, 16);
             let indent = gutter + (node.depth - 1) as i32 * shift;
             let card = Rect {
                 x: x + indent,
-                y: y + STEP * row as i32,
+                y: y + d.step * row as i32,
                 w: w - indent,
             };
             let ty = card.y + NODE / 2;
@@ -460,12 +665,7 @@ impl Side {
                 } else {
                     (center.x + center.w, cy, x, ty)
                 };
-                let mid = (sx + ex) / 2;
-                d.line(
-                    &format!("M{sx} {sy}C{mid} {sy} {mid} {ey} {} {ey}", ex - 5),
-                    color,
-                );
-                d.arrow(ex, ey, color, false);
+                d.connector(sx, sy, ex, ey);
             } else {
                 let (sx, sy, ex, ey) = if incoming {
                     (card.x, ty, center.x, cy)
@@ -490,7 +690,7 @@ struct Layered {
 }
 impl Layered {
     fn layout(app: &App, side: &Side) -> Self {
-        let shown = &side.visible[side.start..side.end];
+        let shown = &side.visible;
         let mut nodes = Vec::new();
         let mut rows = 0;
         let mut depth = usize::from(app.focus.is_none_or(|f| f == side.dir));
@@ -512,7 +712,7 @@ impl Layered {
             let y = if let (Some(a), Some(b)) = (children.first(), children.last()) {
                 (a + b) / 2
             } else {
-                let y = *rows * STEP;
+                let y = *rows * 2;
                 *rows += 1;
                 y
             };
@@ -541,13 +741,12 @@ impl Layered {
             return;
         }
         let incoming = side.dir == Direction::In;
-        let color = ACCENT;
-        let top = center.y - (self.rows - 1) * STEP / 2;
+        let top = center.y - (self.rows - 1) * d.step / 2;
         let col = |level: usize| columns[level - 1];
         // Keep depth labels on one baseline. A count for direct callers
         // belongs above the adjacent column, not the outermost leaves.
         let mut header = col(1);
-        header.y = 4;
+        header.y = d.top;
         side.header(d, app, header, true);
         for level in 2..=self.depth {
             let count = self.nodes.iter().filter(|(_, l, _)| *l == level).count();
@@ -556,19 +755,19 @@ impl Layered {
                 "{level} hops  ·  {count}",
                 "第 {level} 层  ·  {count}"
             );
-            d.heading(col(level).x, 21, INK, &title);
+            d.heading(col(level).x, d.top + 17, INK, &title);
         }
         for &(i, level, offset) in &self.nodes {
             let node = &app.graph.nodes[i];
             let card = Rect {
-                y: top + offset,
+                y: top + offset * d.step / 2,
                 ..col(level)
             };
             let parent = node
                 .parent
                 .and_then(|p| self.nodes.iter().find(|(j, _, _)| *j == p))
                 .map(|&(_, l, dy)| Rect {
-                    y: top + dy,
+                    y: top + dy * d.step / 2,
                     ..col(l)
                 });
             if node.parent.is_none() || parent.is_some() {
@@ -579,24 +778,7 @@ impl Layered {
                     (parent, card)
                 };
                 let (sx, sy, ex, ey) = (a.x + a.w, a.y + NODE / 2, b.x, b.y + NODE / 2);
-                let mid = (sx + ex) / 2;
-                if sy == ey {
-                    d.line(&format!("M{sx} {sy}H{}", ex - 4), color);
-                } else {
-                    let r = (ey - sy).signum() * 4;
-                    d.line(
-                        &format!(
-                            "M{sx} {sy}H{}Q{mid} {sy} {mid} {}V{}Q{mid} {ey} {} {ey}H{}",
-                            mid - 4,
-                            sy + r,
-                            ey - r,
-                            mid + 4,
-                            ex - 5
-                        ),
-                        color,
-                    );
-                }
-                d.arrow(ex, ey, color, false);
+                d.connector(sx, sy, ex, ey);
             } else {
                 d.label(card.x, card.y - 3, 11, INK, "…");
             }
@@ -616,11 +798,18 @@ fn columns(
 ) -> (Rect, [Vec<Rect>; 2]) {
     let root = trees[0].depth;
     let n = root + 1 + trees[1].depth;
-    let gap = (w / (n as i32 * 6)).clamp(24, 48);
+    let min = if app.panel == Panel::Graph {
+        MIN_COLUMN
+    } else {
+        124
+    };
+    let gap = (w / (n as i32 * 6))
+        .clamp(MIN_GAP, 48)
+        .min((w - n as i32 * min) / (n as i32 - 1));
     let available = w - gap * (n as i32 - 1);
-    let mut widths = vec![124; n];
-    let desired = |name: &str| (text_units(name) as i32 * 7 + 22).clamp(124, 235);
-    widths[root] = desired(&place.name).max(152);
+    let mut widths = vec![min; n];
+    let desired = |name: &str| (text_units(name) as i32 * 7 + 22).clamp(min, 235);
+    widths[root] = desired(&place.name).max(if app.panel == Panel::Graph { 172 } else { 152 });
     for (side, tree) in trees.iter().enumerate() {
         for &(i, level, _) in &tree.nodes {
             let j = if side == 0 {
@@ -632,14 +821,14 @@ fn columns(
         }
     }
     let total: i32 = widths.iter().sum();
-    let base = 124 * n as i32;
+    let base = min * n as i32;
     let mut x = pad;
     let mut cols = Vec::new();
     for (j, width) in widths.into_iter().enumerate() {
         let width = if j == n - 1 {
             pad + w - x
         } else if total > available {
-            124 + (width - 124) * (available - base) / (total - base).max(1)
+            min + (width - min) * (available - base) / (total - base).max(1)
         } else {
             width + (available - total) / n as i32
         };
@@ -651,38 +840,96 @@ fn columns(
     (cols[root], [left, right])
 }
 
-pub fn render(app: &App, place: &Place) -> Value {
+// The narrow layout stacks both directions and the center. Give spare
+// rows from a short direction to the busy side, excluding hidden groups.
+fn row_limits(app: &App, sides: &[Side; 2], wide: bool, height: Option<i32>) -> [usize; 2] {
+    let Some(height) = height else {
+        return [if wide { 8 } else { 4 }; 2];
+    };
+    let directions = if app.focus.is_some() { 1 } else { 2 };
+    let overhead = if wide {
+        34
+    } else {
+        34 + directions * 30 + MIN_STEP
+    };
+    let rows = ((height - overhead) / MIN_STEP).max(1) as usize;
+    if wide || app.focus.is_some() {
+        return [rows; 2];
+    }
+    let left = sides[0].rows() as usize;
+    let right = sides[1].rows() as usize;
+    let first = (rows / 2).min(left).max(rows.saturating_sub(right));
+    [first.max(1), rows.saturating_sub(first).max(1)]
+}
+
+pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
     let width = if app.width == 0 {
         640
     } else {
         app.width as i32
     };
+    let full = viewport.is_some();
     let wide = width >= 568 || (app.focus.is_some() && width >= 392);
-    let [left, right] = BOTH.map(|dir| Side::new(app, dir, if wide { 8 } else { 4 }));
     let pad = 4;
     let w = width - 2 * pad;
+    let mut sides = BOTH.map(|dir| Side::new(app, dir));
+    // Plan from the whole expanded tree in the maximized view so moving
+    // between pages cannot change what a row costs or hide a sibling.
+    let depth = sides.iter().map(|s| s.depth(app)).sum::<usize>() as i32;
+    let by_leaf = full && wide && w >= (depth + 1) * MIN_COLUMN + depth * MIN_GAP;
+    let limits = row_limits(app, &sides, wide, viewport);
+    for (side, mut limit) in sides.iter_mut().zip(limits) {
+        if by_leaf {
+            // Four hotspots per card plus the center and paging controls
+            // must fit Winc's 1,000-hotspot limit even on tall displays.
+            limit = limit.min(120 / side.depth(app).max(1));
+        }
+        side.paginate(app, limit, by_leaf);
+    }
+    let [left, right] = sides;
     let trees = [Layered::layout(app, &left), Layered::layout(app, &right)];
-    let sides = (trees[0].depth + trees[1].depth) as i32;
-    let layered = wide && w >= (sides + 1) * 136 + sides * 24;
+    let levels = (trees[0].depth + trees[1].depth) as i32;
+    let layered = by_leaf || (!full && wide && w >= (levels + 1) * 136 + levels * 24);
     let mut cols = [vec![], vec![]];
-    let (a, center, b, h) = if layered {
+    let rows = if layered {
+        trees[0].rows.max(trees[1].rows)
+    } else if wide {
+        left.rows().max(right.rows())
+    } else {
+        left.rows() + right.rows() + 1 - i32::from(app.focus.is_some())
+    };
+    let overhead = if wide {
+        34
+    } else if app.focus.is_some() {
+        64
+    } else {
+        94
+    };
+    let step = viewport.map_or(STEP, |h| ((h - overhead) / rows).clamp(MIN_STEP, 88));
+    let natural = overhead + rows * step;
+    let h = viewport.unwrap_or(natural).max(natural);
+    // Keep the header at the top on a short final page.
+    let top = if left.pages > 1 || right.pages > 1 {
+        4
+    } else {
+        4 + (h - natural) / 2
+    };
+    let (a, center, b) = if layered {
         let (mut center, layout) = columns(app, &trees, place, w, pad);
         cols = layout;
-        let n = trees[0].rows.max(trees[1].rows);
-        center.y = 34 + (n - 1) * STEP / 2;
-        (center, center, center, n * STEP + 34)
+        center.y = top + 30 + (rows - 1) * step / 2;
+        (center, center, center)
     } else if wide {
         let gap = (w / 18).clamp(30, 56);
-        let cw = w * 28 / 100;
+        let cw = (w * 28 / 100).max(MIN_COLUMN);
         let side = if app.focus.is_some() {
             w - cw - gap
         } else {
             (w - cw - 2 * gap) / 2
         };
-        let n = left.rows().max(right.rows());
-        let area = |x, rows| Rect {
+        let area = |x, count| Rect {
             x,
-            y: 4 + (n - rows) * STEP / 2,
+            y: top + (rows - count) * step / 2,
             w: side,
         };
         (
@@ -693,31 +940,28 @@ pub fn render(app: &App, place: &Place) -> Value {
                 } else {
                     pad + side + gap
                 },
-                y: 34 + (n - 1) * STEP / 2,
+                y: top + 30 + (rows - 1) * step / 2,
                 w: cw,
             },
             area(width - pad - side, right.rows()),
-            n * STEP + 34,
         )
     } else {
         let cy = if app.focus == Some(Direction::Out) {
-            34
+            top + 30
         } else {
-            34 + left.rows() * STEP + 30
+            top + 30 + left.rows() * step + 30
         };
-        let by = cy + NODE + 12;
         (
-            Rect { x: pad, y: 4, w },
+            Rect { x: pad, y: top, w },
             Rect {
                 x: pad + 17,
                 y: cy,
                 w: w - 17,
             },
-            Rect { x: pad, y: by, w },
-            if app.focus == Some(Direction::In) {
-                by
-            } else {
-                by + 30 + right.rows() * STEP
+            Rect {
+                x: pad,
+                y: cy + step,
+                w,
             },
         )
     };
@@ -727,6 +971,9 @@ pub fn render(app: &App, place: &Place) -> Value {
         ),
         spots: vec![],
         epoch: app.epoch,
+        full,
+        step,
+        top,
     };
     if layered {
         trees[0].paint(&mut d, app, &left, center, &cols[0]);
@@ -735,7 +982,7 @@ pub fn render(app: &App, place: &Place) -> Value {
         left.paint(&mut d, app, a, center, wide);
         right.paint(&mut d, app, b, center, wide);
     }
-    let baseline = if wide { 21 } else { center.y - 13 };
+    let baseline = if wide { top + 17 } else { center.y - 13 };
     if app.locked {
         let (px, py) = (center.x + 2, baseline - 11);
         write!(d.svg, r#"<path d="M{px} {py}h8m-7 0v5l-3 3h12l-3 -3v-5m-3 8v4" fill="none" stroke="{PINNED}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"#).unwrap();
@@ -758,7 +1005,26 @@ pub fn render(app: &App, place: &Place) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::location_label;
+    use super::{location_label, text_units, wrap_name};
+
+    #[test]
+    fn wrapped_identifiers_prefer_word_boundaries_and_preserve_unicode() {
+        for name in [
+            "ReadCalibrationData",
+            "控制器_发送数据_Channel17",
+            "Input_DriverStatus",
+            "abcdefghijklmnopqrstuvw",
+        ] {
+            let (size, a, b) = wrap_name(name, 114).unwrap();
+            assert_eq!(format!("{a}{b}"), name);
+            for part in [a, b] {
+                assert!(text_units(part) * size as usize * 56 <= 11400);
+            }
+            if name == "ReadCalibrationData" {
+                assert_eq!((a, b), ("Read", "CalibrationData"));
+            }
+        }
+    }
 
     #[test]
     fn narrow_labels_keep_the_exact_line_number() {

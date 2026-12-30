@@ -788,6 +788,22 @@ pub fn render(app: &App) -> Vec<Value> {
         graph_controls(app, &mut out);
         out.push(json!({"type":"separator"}));
     }
+    // Winc reports the content column after page padding. Each compact row
+    // is 28 px plus 12 px spacing. The separator takes another 1 + 12 px.
+    let viewport = (app.panel == Panel::Graph).then(|| {
+        let height = if app.height == 0 { 720 } else { app.height };
+        let mut used = (out.len() - 1) * 40 + 13;
+        if app.chooser.is_some() {
+            used += 232;
+        }
+        if app.loading || app.graph.clipped {
+            used += 40;
+        }
+        if app.graph_preview && app.preview.is_some() {
+            used += preview_limit(app) + 12;
+        }
+        height.saturating_sub(used) as i32
+    });
     let setup = !app.index.complete
         || app.index.busy()
         || app.index.failed
@@ -802,7 +818,7 @@ pub fn render(app: &App) -> Vec<Value> {
         if app.panel == Panel::Graph && app.graph_preview {
             preview(app, &mut out);
         }
-        graph_content(app, &mut out);
+        graph_content(app, &mut out, viewport);
     }
     if details {
         if !setup {
@@ -818,7 +834,7 @@ pub fn render(app: &App) -> Vec<Value> {
     out
 }
 
-fn graph_content(app: &App, out: &mut Vec<Value>) {
+fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
     if let Some(place) = &app.graph.center {
         if app.show_list {
             let title = fit(&place.name, (app.width.saturating_sub(48) / 8).max(8));
@@ -854,9 +870,11 @@ fn graph_content(app: &App, out: &mut Vec<Value>) {
                 }
                 branches(app, roots, &mut items);
             }
-            out.push(json!({"type":"box","id":"calls","style":"flush","gap":3,"maxHeight":520,"children":items}));
+            let max_height =
+                viewport.map_or(520, |h| (h - if separate { 80 } else { 40 }).max(128));
+            out.push(json!({"type":"box","id":"calls","style":"flush","gap":3,"maxHeight":max_height,"children":items}));
         } else {
-            out.push(crate::diagram::render(app, place));
+            out.push(crate::diagram::render(app, place, viewport));
         }
         if let Some((i, site)) = app.chooser {
             let b = &app.graph.nodes[i];
@@ -1060,6 +1078,18 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
     }
 }
 
+fn preview_limit(app: &App) -> usize {
+    let available = if app.height == 0 { 720 } else { app.height };
+    let limit = (available / 3).clamp(132, 352);
+    let lines = app
+        .preview
+        .as_ref()
+        .map_or(0, |v| v.snippet.lines().count());
+    // The native box only uses its natural height for short snippets.
+    let header = if app.width < 290 { 160 } else { 128 };
+    limit.min(header + lines * 22)
+}
+
 fn preview(app: &App, out: &mut Vec<Value>) {
     let Some(view) = &app.preview else { return };
     let p = &view.hit.place;
@@ -1092,7 +1122,14 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     if !view.snippet.is_empty() {
         items.push(json!({"type":"code","text":view.snippet,"language":view.lang}));
     }
-    out.push(section(items));
+    if app.panel == Panel::Graph {
+        out.push(
+            json!({"type":"box", "id":"graph-peek", "style":"flush", "gap":7,
+            "maxHeight":preview_limit(app), "children":items}),
+        );
+    } else {
+        out.push(section(items));
+    }
 }
 
 fn preprocessor(app: &App, out: &mut Vec<Value>) {

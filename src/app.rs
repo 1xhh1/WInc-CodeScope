@@ -92,6 +92,7 @@ pub struct App {
     pub active: Option<(u64, usize, usize)>,
     pub loading: bool,
     pub width: usize,
+    pub height: usize,
     pub offsets: [usize; 2],
     pub show_list: bool,
     pub show_help: bool,
@@ -506,6 +507,9 @@ impl App {
         if let Some(w) = p["width"].as_f64().filter(|w| *w > 0.) {
             self.width = (w.floor() as usize).clamp(180, 2400);
         }
+        if let Some(h) = p["height"].as_f64().filter(|h| *h > 0.) {
+            self.height = (h.floor() as usize).clamp(1, 4096);
+        }
     }
     fn reset_graph(&mut self, center: Option<Place>) {
         self.cancel(false);
@@ -630,6 +634,9 @@ impl App {
             }
             nodes.iter().position(|n| n.hit.place.same(&f.place))
         });
+        if let Some(i) = self.selected {
+            crate::diagram::anchor(self, i);
+        }
     }
     fn directions(&self, q: &Query) -> Vec<Direction> {
         q.parent
@@ -1534,6 +1541,11 @@ impl App {
             } else {
                 return;
             };
+            if let Some(i) = idx
+                && matches!(action, "site" | "defs" | "go" | "loc" | "peek" | "fold")
+            {
+                crate::diagram::anchor(self, i);
+            }
             match action {
                 "site" | "defs" => {
                     if let Some(i) = idx {
@@ -1586,7 +1598,6 @@ impl App {
                     "outgoing" => Some(Direction::Out),
                     _ => None,
                 };
-                self.offsets = [0; 2];
                 self.render();
             }
             "dismiss" => {

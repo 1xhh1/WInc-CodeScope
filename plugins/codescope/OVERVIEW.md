@@ -1,14 +1,16 @@
-# CodeScope 0.3.8
+# CodeScope 0.3.9
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
-Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.7. Rebuild if the panel reports missing declarations or macros.
+Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.8. Rebuild if the panel reports missing declarations or macros.
 
 Version 0.3.8 shares indexed names and paths, streams cache writes and limits concurrent parsing of large files. The compact index stays available to shortcuts when you close the panel. Changing workspaces releases it.
 
 ## Find a function
 
 Use the four-corner button at the end of either toolbar to maximize the call graph or details inside CodeScope. Press it again to restore both sections with the same pin, expanded nodes and preview. An amber pin marks the locked center. A teal accent and a ring around the eye mark the inspected node. The eye opens a source preview with a large function heading.
+
+Maximize the graph to fit more rows as the panel grows. Long names can wrap to two lines. Hover for the full identifier. Use the arrows beside a column heading to change pages. In a layered graph, each page repeats the parents of branches that continue from the previous page. The eye opens a scrollable preview above the graph. Close it to restore the space.
 
 The top row shows **Callers**, **Both**, **Callees**, **List** or **Graph**, **Refresh graph**, **Follow cursor** and **Lock** in that order. A back arrow appears when you can return to a previous function. Selected icons have a highlighted background. Refresh reads the cursor once. Enable following for continuous updates. Click the pin to unlock a fixed graph.
 

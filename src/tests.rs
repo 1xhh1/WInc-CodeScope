@@ -629,7 +629,7 @@ fn deep_graph_keeps_long_names_in_tips_and_actions_separate() {
             a.focus = focus;
             for offset in [0, 4] {
                 a.offsets = [offset; 2];
-                let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+                let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap(), None);
                 assert_spots(&node);
                 let svg = node["source"].as_str().unwrap();
                 if width <= 336 {
@@ -674,7 +674,7 @@ fn diagrams_bound_hotspots_escape_xml_and_page_large_groups() {
             "winc/pageResized",
             json!({"page":"explore","width":width}),
         ));
-        let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+        let node = crate::diagram::render(&a, a.graph.center.as_ref().unwrap(), None);
         let svg = node["source"].as_str().unwrap();
         assert!(svg.contains("a&lt;&amp;&gt;"));
         assert!(svg.contains(":1217"));
@@ -690,7 +690,7 @@ fn diagrams_bound_hotspots_escape_xml_and_page_large_groups() {
         let next = spots.iter().find(|s| s["tooltip"] == "Next group").unwrap();
         click(&mut a, next["id"].as_str().unwrap());
         assert_eq!(a.offsets[0], if width < 568 { 4 } else { 8 });
-        let page = crate::diagram::render(&a, a.graph.center.as_ref().unwrap());
+        let page = crate::diagram::render(&a, a.graph.center.as_ref().unwrap(), None);
         let previous = page["hotspots"]
             .as_array()
             .unwrap()
@@ -700,6 +700,199 @@ fn diagrams_bound_hotspots_escape_xml_and_page_large_groups() {
         assert!(previous["w"].as_i64().unwrap() >= 24);
         click(&mut a, previous["id"].as_str().unwrap());
         assert_eq!(a.offsets, [0; 2]);
+    }
+}
+
+fn sensor_graph() -> App {
+    let mut a = ready();
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[]}}));
+    a.graph = Graph::default();
+    a.graph.center = Some(location("ProcessSensorCycle", 1));
+    a.graph.populate(
+        None,
+        Direction::In,
+        vec![Hit::local(location("RunMeasurementTask", 2))],
+        "test",
+    );
+    let calls = (0..39)
+        .map(|k| Hit::local(location(&format!("SampleChannelMeasurement_{k:02}"), k + 3)))
+        .collect();
+    a.graph.populate(None, Direction::Out, calls, "test");
+    for (i, count) in [(1, 2), (5, 1)] {
+        let children = (0..count)
+            .map(|k| Hit::local(location(&format!("CheckSensor_{i}_{k}"), 60 + k)))
+            .collect();
+        a.graph.populate(Some(i), Direction::Out, children, "test");
+        a.graph.nodes[i].expanded = true;
+    }
+    for node in &mut a.graph.nodes {
+        node.indexed = true;
+        node.sites = vec![location("sample", 12345)];
+    }
+    a.receive(&event(
+        "winc/pageMoved",
+        json!({"page":"explore", "width":684.9, "height":934.9}),
+    ));
+    click(&mut a, "lock");
+    a
+}
+
+fn current_diagram(a: &App) -> Value {
+    let graph = crate::ui::render(a)
+        .into_iter()
+        .find(|v| v["id"] == "relationships")
+        .unwrap();
+    assert_spots(&graph);
+    graph
+}
+
+fn visible_cards(graph: &Value) -> Vec<usize> {
+    graph["hotspots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| {
+            let key = s["id"].as_str()?.strip_prefix("go-")?;
+            key.split_once('-')?.1.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn maximized_graph_uses_available_rows_and_wraps_the_whole_identifier() {
+    let mut a = sensor_graph();
+    assert_eq!((a.width, a.height), (684, 934));
+    let split = current_diagram(&a);
+    assert_eq!(visible_cards(&split).len(), 9);
+    click(&mut a, "maximize-graph");
+    let tall = current_diagram(&a);
+    assert_eq!(tall["height"], 881);
+    let titles = visible_cards(&tall);
+    assert_eq!(titles.len(), 15);
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|i| a.graph.roots[1].contains(i))
+            .count(),
+        11
+    );
+    let source = tall["source"].as_str().unwrap();
+    assert!(source.contains(">1/4</text>") && source.contains(">Measurement_00</text>"));
+    assert!(source.contains(">Process</text>") && source.contains(">SensorCycle</text>"));
+    a.receive(&event(
+        "winc/pageResized",
+        json!({"page":"explore","height":550}),
+    ));
+    let short = current_diagram(&a);
+    assert_eq!(short["height"], 497);
+    assert_eq!(visible_cards(&short).len(), 9);
+    a.receive(&event(
+        "winc/pageMoved",
+        json!({"page":"explore","width":null,"height":null}),
+    ));
+    assert_eq!(current_diagram(&a), short);
+    click(&mut a, "maximize-graph");
+    assert_eq!(current_diagram(&a), split);
+}
+
+#[test]
+fn maximized_graph_keeps_ancestors_and_visits_each_leaf_once() {
+    let mut a = sensor_graph();
+    // One branch spans several pages. It must reconnect to the center
+    // on every continuation, even if none of its siblings is visible.
+    let children = (0..24)
+        .map(|n| Hit::local(location(&format!("Filter_{n}"), 90 + n)))
+        .collect();
+    a.graph.populate(Some(2), Direction::Out, children, "test");
+    a.graph.nodes[2].expanded = true;
+    click(&mut a, "maximize-graph");
+    for width in [256, 336, 594, 684, 728, 1060] {
+        a.width = width;
+        a.offsets = [0; 2];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pages = vec![];
+        loop {
+            let graph = current_diagram(&a);
+            let cards = visible_cards(&graph);
+            for &i in &cards {
+                let node = &a.graph.nodes[i];
+                if let Some(parent) = node.parent {
+                    assert!(cards.contains(&parent), "{width}: {i}");
+                }
+                if node.dir == Direction::Out && node.children.is_empty() {
+                    assert!(seen.insert(i), "{width}: repeated leaf {i}");
+                }
+            }
+            pages.push(cards);
+            let Some(next) = graph["hotspots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tooltip"] == "Next group")
+            else {
+                break;
+            };
+            click(&mut a, next["id"].as_str().unwrap());
+        }
+        assert_eq!(seen.len(), 39 - 3 + 3 + 24);
+        pages.pop();
+        while let Some(expected) = pages.pop() {
+            let graph = current_diagram(&a);
+            let prev = graph["hotspots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tooltip"] == "Previous group")
+                .unwrap();
+            click(&mut a, prev["id"].as_str().unwrap());
+            assert_eq!(visible_cards(&current_diagram(&a)), expected);
+        }
+    }
+}
+
+#[test]
+fn preview_and_resize_keep_the_inspected_function_in_view() {
+    let mut a = sensor_graph();
+    click(&mut a, "maximize-graph");
+    let tall = current_diagram(&a);
+    let id = format!("peek-{}-11", a.epoch);
+    click(&mut a, &id);
+    let smaller = current_diagram(&a);
+    assert!(smaller["height"].as_i64() < tall["height"].as_i64());
+    assert!(visible_cards(&smaller).contains(&11));
+    assert!(smaller["source"].as_str().unwrap().contains("#20ad99"));
+    for (width, height) in [(256, 510), (336, 940), (728, 650), (1060, 1000)] {
+        a.receive(&event(
+            "winc/pageResized",
+            json!({"page":"explore","width":width,"height":height}),
+        ));
+        assert!(visible_cards(&current_diagram(&a)).contains(&11));
+    }
+    click(&mut a, "maximize-graph");
+    assert!(visible_cards(&current_diagram(&a)).contains(&11));
+    assert!(a.locked && a.graph.nodes[1].expanded && a.graph.nodes[5].expanded);
+    assert_eq!(a.selected, Some(11));
+}
+
+#[test]
+fn maximized_hotspots_fit_both_directions_and_wrapped_toolbars() {
+    let mut a = sensor_graph();
+    click(&mut a, "maximize-graph");
+    for width in [
+        180, 256, 336, 391, 392, 567, 568, 585, 586, 594, 684, 728, 1060, 1200,
+    ] {
+        for height in [410, 670, 934, 1320, 4096] {
+            a.width = width;
+            a.height = height;
+            for focus in [None, Some(Direction::In), Some(Direction::Out)] {
+                a.focus = focus;
+                let graph = current_diagram(&a);
+                assert!(graph["height"].as_u64().unwrap() <= (height - 53) as u64);
+                assert!(graph["hotspots"].as_array().unwrap().len() <= 1000);
+                assert!(graph["source"].as_str().unwrap().contains("12345"));
+            }
+        }
     }
 }
 
