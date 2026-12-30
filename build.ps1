@@ -52,8 +52,10 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $env:CARGO_TARGET_DIR = $buildDir
     $spec = Get-Content -LiteralPath "$plugin\plugin.json" -Raw -Encoding utf8 | ConvertFrom-Json
-    $package = Join-Path $dist "$($spec.id)-$($spec.version)-windows-x64.zip"
-    $editorPackage = Join-Path $dist "$($spec.id)-$($spec.version)-editor-colors-windows-x64.zip"
+    # The public ZIP name is independent of the installed Winc plugin ID.
+    $archiveBase = "xhh.codescope-$($spec.version)"
+    $package = Join-Path $dist "$archiveBase-windows-x64.zip"
+    $editorPackage = Join-Path $dist "$archiveBase-editor-colors-windows-x64.zip"
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     Assert-CodeScopeSuccess 'cargo metadata'
     if ($metadata.packages[0].version -ne $spec.version) { throw 'Manifest and crate versions must match.' }
