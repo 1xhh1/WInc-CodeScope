@@ -16,6 +16,17 @@ def jump(h, state, path, line, col, *, cold=False):
     check(pipe, path, line, col)
 
 
+def node(h, key):
+    def find(nodes):
+        for n in nodes:
+            if n.get("id") == key:
+                return n
+            result = find(n.get("children", []))
+            if result:
+                return result
+    return find(json.loads(h.screen))
+
+
 def run(exe, base):
     root = base / "project"
     name = "ReadTemp"
@@ -45,7 +56,7 @@ def run(exe, base):
         jump(h, declaration, *site, cold=True)
         jump(h, call, *site, cold=True)
         quiet(h)
-    cache, = (base / "CodeScope/indexes").glob("*.json")
+    cache = base / "project.codescope" / "index.json"
     saved = cache.read_bytes()
     table = json.loads(saved)
     assert table["format"] == 4
@@ -64,19 +75,34 @@ def run(exe, base):
         other = put(root, "other/api.h", "int ReadTemp(void);\n")
         h.click("reindex")
         h.take("winc/render", lambda _: "Index ready" in h.screen)
-        close(h)
         h.action(definition)
-        pick = h.take("winc/showPick")
-        assert pick["params"]["title"] == "Choose a declaration"
-        items = pick["params"]["items"]
+        h.take("winc/render", lambda _: node(h, "candidate-tree"))
+        assert "Choose a declaration" in h.screen
+        items = node(h, "candidate-tree")["items"]
         assert len(items) == 2
-        i = next(i for i, item in enumerate(items) if "other" in item["detail"])
+        item = next(item for item in items if "other" in item["detail"])
         pipe = capture(h.user)
-        h.send(id=pick["id"], result={"index": i})
+        h.send("winc/click", dict(page="explore", id="candidate-tree", item=item["id"]))
         check(pipe, other, 1, 5)
+        h.take("winc/render", lambda _: not node(h, "candidate-tree"))
         h.action(definition)
-        h.send(id=h.take("winc/showPick")["id"], result=None)
+        h.take("winc/render", lambda _: node(h, "candidate-tree"))
+        h.click("candidate-close")
+        h.take("winc/render", lambda _: not node(h, "candidate-tree"))
         quiet(h)
+    legacy_dir = base / "CodeScope" / "indexes"
+    legacy_dir.mkdir(parents=True)
+    tag = 14695981039346656037
+    for byte in str(root).lower().encode("utf8"):
+        tag = ((tag ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    legacy_file = legacy_dir / f"{tag:016x}.json"
+    legacy_file.write_bytes(saved)
+    cache.unlink()
+    with host(base, root, exe) as h:
+        start(h, definition, "Index loaded")
+        close(h)
+    assert cache.read_bytes() == saved
+    print("PASS legacy LocalAppData cache migrates beside the opened project")
     del table["declarations"]
     for version in (1, 2):
         table["format"] = version

@@ -44,7 +44,7 @@ impl Job {
 }
 
 impl Doc {
-    fn binding(&self, name: &str, offset: usize) -> Option<&Extra> {
+    pub(crate) fn binding(&self, name: &str, offset: usize) -> Option<&Extra> {
         self.locals
             .iter()
             .filter(|l| l.scope.contains(&offset) && l.symbol.place.name == name)
@@ -180,16 +180,15 @@ impl Target {
     }
 }
 impl Index {
-    pub fn references(&self, docs: &Docs, at: (u64, usize, usize)) -> Option<(String, Job)> {
-        let doc = docs.get(&at.0)?;
-        let mut target = Target::at(doc, at.1, at.2)?;
+    pub fn references(&self, docs: &Docs, doc: &Doc, at: (usize, usize)) -> Option<(String, Job)> {
+        let mut target = Target::at(doc, at.0, at.1)?;
         if target.local.is_none() && !target.field {
             let search = self.search(docs);
             let p = Place {
                 name: target.name.clone(),
                 path: doc.path.clone(),
-                line: at.1,
-                column: at.2,
+                line: at.0,
+                column: at.1,
             };
             target.ambiguous = search.definitions(&p).len() > 1
                 || search.extra_named(&doc.path, &target.name, false).len() > 1;

@@ -1,11 +1,32 @@
 use crate::{
-    app::{App, Panel, View},
+    app::{App, Panel, RefFilter, View},
     diagram::{fit, text_units},
     index::Folders,
     model::*,
+    source::Place,
 };
 use serde_json::{Value, json};
 
+// Give active switches a visible dot in addition to the theme's selected
+// background. The dark theme's subtle state alone is too easy to miss.
+fn on_glyph(glyph: &str) -> &str {
+    match glyph {
+        "icons/follow.svg" => "icons/follow-on.svg",
+        "icons/context.svg" => "icons/context-on.svg",
+        "icons/filter.svg" => "icons/filter-on.svg",
+        "icons/search.svg" => "icons/search-on.svg",
+        "icons/outline.svg" => "icons/outline-on.svg",
+        "icons/callers.svg" => "icons/callers-on.svg",
+        "icons/both.svg" => "icons/both-on.svg",
+        "icons/callees.svg" => "icons/callees-on.svg",
+        "icons/unpin.svg" => "icons/unpin-on.svg",
+        "icons/apply.svg" => "icons/apply-on.svg",
+        "icons/tint.svg" => "icons/tint-on.svg",
+        "icons/constant.svg" => "icons/constant-on.svg",
+        "icons/function.svg" => "icons/function-on.svg",
+        _ => glyph,
+    }
+}
 // Winc keeps the name for keyboard navigation while compact draws only the
 // 16 px icon. Native hover / focus and the selected background follow its theme.
 fn tool(id: &str, name: &str, glyph: &str, tip: &str, active: bool) -> Value {
@@ -14,6 +35,8 @@ fn tool(id: &str, name: &str, glyph: &str, tip: &str, active: bool) -> Value {
     } else {
         format!("{name}  ·  {tip}")
     };
+    let glyph = if active { on_glyph(glyph) } else { glyph };
+    let tip = if active { format!("✓ {tip}") } else { tip };
     json!({"type":"button", "id":id, "text":name, "icon":glyph, "compact":true,
         "subtle":!active, "tooltip":tip.chars().take(480).collect::<String>()})
 }
@@ -354,7 +377,7 @@ fn follow_button(app: &App) -> Value {
         tool(
             "live",
             lang.text("Stop following", "停止跟随"),
-            "winc:pause",
+            "icons/follow.svg",
             lang.text(
                 "Cursor tracking is on, even when collapsed.",
                 "正在跟随光标，收起面板仍会继续。",
@@ -546,11 +569,17 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     if app.panel == Panel::Graph {
         tools.push(automatic(app));
     }
-    tools.push(icon(
-        "references",
-        lang.text("Find references at cursor", "查找光标符号的引用"),
-        "icons/line.svg",
-    ));
+    if app.panel == Panel::Graph {
+        tools.push(action(
+            "references",
+            lang.text("Find references at cursor", "查找光标符号的引用"),
+            "icons/line.svg",
+            lang.text(
+                "Find definitions, reads and writes of the cursor symbol.",
+                "查找光标符号的定义、读取和写入位置。",
+            ),
+        ));
+    }
     let f = &app.options;
     tools.push(tool(
         "graph-options",
@@ -561,6 +590,9 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     ));
     tools.push(maximize(app, Panel::Graph));
     toolbar(app, tools, out);
+    if center.is_some() && app.panel != Panel::Graph {
+        analysis_entries(app, out);
+    }
     if f.visible {
         out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
         let depth = f.levels + 1;
@@ -595,9 +627,27 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             ),
         ];
         toolbar(app, controls, out);
-        if center.is_some() {
-            out.push(strip(vec![json!({"type":"button","id":"call-path","text":lang.text("Find path","调用路径")}),json!({"type":"button","id":"entry-points","text":lang.text("Entry points","入口追踪")})]));
+        if center.is_some() && app.panel == Panel::Graph {
+            out.push(strip(vec![
+                json!({"type":"button","id":"call-path","text":lang.text("Find path","调用路径")}),
+                json!({"type":"button","id":"entry-points","text":lang.text("Entry points","入口追踪")}),
+            ]));
         }
+    }
+}
+
+fn analysis_entries(app: &App, out: &mut Vec<Value>) {
+    let l = app.lang;
+    let entries = vec![
+        json!({"type":"button","id":"references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of the cursor or selected symbol.","查找光标或所选符号的定义、读取和写入位置。")}),
+        json!({"type":"button","id":"call-path","text":l.text("Call path","调用路径"),"icon":"icons/next.svg","tooltip":l.text("Find the shortest static call path to a function.","查找到达目标函数的最短静态调用路径。")}),
+        json!({"type":"button","id":"entry-points","text":l.text("Entry points","入口追踪"),"icon":"icons/callers.svg","tooltip":l.text("Trace callers back to candidate entry functions.","反向追踪没有上游调用者的候选入口。")}),
+    ];
+    if app.width == 0 || app.width >= 320 {
+        out.push(strip(entries));
+    } else {
+        out.push(strip(entries[..2].to_vec()));
+        out.push(strip(entries[2..].to_vec()));
     }
 }
 
@@ -928,6 +978,7 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         "icons/close.svg",
     ));
     out.push(strip(tools));
+    candidates(app, &mut out);
     if file && let Some(doc) = app.active.and_then(|a| app.docs.get(&a.0)) {
         let name = doc.path.rsplit(['\\', '/']).next().unwrap_or_default();
         out.push(hint(fit(name, width / 8)));
@@ -973,6 +1024,16 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         }
     }
     out.push(row(controls));
+    out.push(strip(vec![json!({"type":"button","id":"references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of the cursor or selected symbol.","查找光标或所选符号的定义、读取和写入位置。")})]));
+    if s.auto {
+        out.push(hint(l.text("✓ Auto preview is on", "✓ 自动预览已开启")));
+    }
+    if !file && f.text.trim().is_empty() {
+        out.push(hint(l.text(
+            "Current file symbols. Type to search all indexed symbols.",
+            "显示当前文件符号；输入名称可搜索整个工程。",
+        )));
+    }
     if !file
         && (!app.index.complete
             || app.index.missing_symbols()
@@ -1150,12 +1211,123 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
     out
 }
 
+fn active_summary(app: &App) -> Option<String> {
+    let l = app.lang;
+    let mut on = Vec::new();
+    if app.live {
+        on.push(l.text("Follow cursor", "跟随光标"));
+    }
+    if app.reader.auto {
+        on.push(l.text("Auto preview", "自动预览"));
+    }
+    if app.locked {
+        on.push(l.text("Locked", "已锁定"));
+    }
+    if let Some(dir) = app.focus {
+        on.push(direction(app, dir));
+    }
+    if app.show_list {
+        on.push(l.text("List", "列表"));
+    }
+    if app.options.active() {
+        on.push(l.text("Call filters", "调用过滤"));
+    }
+    if app.profiles.linked {
+        on.push(l.text("#if linked", "条件联动"));
+    }
+    if app.index.on_save {
+        on.push(l.text("Index on save", "保存后更新"));
+    }
+    if app.show_branches {
+        on.push(l.text("#if branches", "#if 分支"));
+    }
+    if app.tint {
+        on.push(l.text("Dim code", "灰显代码"));
+    }
+    if app.show_help {
+        on.push(l.text("Help", "操作说明"));
+    }
+    if app.show_trail {
+        on.push(l.text("History", "阅读路径"));
+    }
+    if app.show_marks {
+        on.push(l.text("Marks", "标记"));
+    }
+    if on.is_empty() {
+        None
+    } else {
+        Some(localized!(l, "✓ On: {}", "✓ 已开启：{}", on.join(" · ")))
+    }
+}
+
+fn candidates(app: &App, out: &mut Vec<Value>) {
+    let Some(pick) = &app.candidates else { return };
+    let l = app.lang;
+    let total = pick.targets.len();
+    let limit = total.min(100);
+    let items: Vec<Value> = pick
+        .targets
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, p)| {
+            let relative = app
+                .index
+                .root
+                .as_ref()
+                .and_then(|root| std::path::Path::new(&p.path).strip_prefix(root).ok())
+                .and_then(|path| path.to_str())
+                .unwrap_or(&p.path);
+            json!({
+                "id": i.to_string(),
+                "text": format!("{}  ·  L{}:{}", p.name, p.line, p.column),
+                "detail": relative,
+                "tooltip": format!("{}:{}:{}", p.path, p.line, p.column)
+            })
+        })
+        .collect();
+    let mut children = vec![
+        strip(vec![
+            json!({"type":"text","spans":[
+                {"text":pick.title,"bold":true},
+                {"text":format!("  ·  {total}"),"dim":true}
+            ]}),
+            icon(
+                "candidate-close",
+                l.text("Close candidates", "关闭候选"),
+                "icons/close.svg",
+            ),
+        ]),
+        hint(l.text(
+            "Select a candidate to jump. This list stays in the panel instead of the top picker.",
+            "在下方候选中选择要跳转的位置，不再使用窗口顶部选择器。",
+        )),
+        json!({"type":"box","style":"flush","maxHeight":260,"children":[
+            {"type":"tree","id":"candidate-tree","items":items}
+        ]}),
+    ];
+    if total > limit {
+        children.push(hint(localized!(
+            l,
+            "Showing the first {limit} of {total} candidates. Refine the expression with explicit types.",
+            "显示前 {limit}/{total} 个候选，可用显式类型缩小范围。"
+        )));
+    }
+    out.push(json!({
+        "type":"box", "id":"candidate-card", "style":"card", "selected":true,
+        "gap":6, "children":children
+    }));
+}
+
 pub fn render(app: &App) -> Vec<Value> {
     if let Some(folders) = &app.folders {
         return folder_picker(app, folders);
     }
     if !app.research.title.is_empty() {
-        return report(app);
+        let mut out = vec![];
+        candidates(app, &mut out);
+        out.extend(report(app));
+        return out;
     }
     if let Some(file) = app.reader.mode {
         return symbol_browser(app, file == View::Outline);
@@ -1182,6 +1354,12 @@ pub fn render(app: &App) -> Vec<Value> {
         }
         out.push(json!({"type":"separator"}));
     }
+    if app.panel != Panel::Graph
+        && let Some(summary) = active_summary(app)
+    {
+        out.push(hint(summary));
+    }
+    candidates(app, &mut out);
     // Winc reports the content column after page padding. Each compact row
     // is 28 px plus 12 px spacing. The separator takes another 1 + 12 px.
     let viewport = (app.panel == Panel::Graph).then(|| {
@@ -1523,14 +1701,28 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
 
 fn preview_limit(app: &App) -> usize {
     let available = if app.height == 0 { 720 } else { app.height };
-    let limit = (available / 3).clamp(132, 352);
+    let limit = (available * 2 / 5).clamp(176, 432);
     let lines = app
         .preview
         .as_ref()
         .map_or(0, |v| v.snippet.lines().count());
     // The native box only uses its natural height for short snippets.
-    let header = if app.width < 290 { 160 } else { 128 };
+    let header = if app.width < 290 { 196 } else { 164 };
     limit.min(header + lines * 22)
+}
+
+fn kind_label(l: crate::locale::Lang, kind: &str) -> &'static str {
+    match kind {
+        "function" => l.text("Function", "函数"),
+        "declaration" => l.text("Prototype", "函数声明"),
+        "macro" => l.text("Macro", "宏"),
+        "type" => l.text("Type", "类型"),
+        "variable" => l.text("Global variable", "全局变量"),
+        "constant" => l.text("Constant", "常量"),
+        "member" => l.text("Member", "成员"),
+        "local" => l.text("Local variable", "局部变量"),
+        _ => l.text("Symbol", "符号"),
+    }
 }
 
 fn preview(app: &App, out: &mut Vec<Value>) {
@@ -1544,13 +1736,14 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     let Some(view) = &app.preview else { return };
     let p = &view.hit.place;
     let l = app.lang;
-    let mut controls = vec![
+    let controls = vec![
         action(
             "open",
             l.text("Open source", "打开源码"),
             "winc:open",
             &format!("{}:{}:{}", p.path, p.line, p.column),
         ),
+        json!({"type":"button","id":"preview-references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of this symbol.","查找此符号的定义、读取和写入位置。")}),
         icon(
             "close",
             l.text("Hide preview", "收起预览"),
@@ -1558,16 +1751,14 @@ fn preview(app: &App, out: &mut Vec<Value>) {
         ),
     ];
     let location = format!("{}  ·  L{}:{}", p.file(), p.line, p.column);
-    if app.width >= 290 {
-        controls.insert(0, hint(fit(&location, app.width.saturating_sub(92) / 8)));
-    }
     let mut items = vec![
         json!({"type":"heading","id":"preview-symbol","text":p.name}),
+        json!({"type":"text","spans":[
+            {"text":format!("◆ {}  ", kind_label(l, view.kind)),"bold":true,"fg":"#20A7A7"},
+            {"text":location,"dim":true}
+        ]}),
         strip(controls),
     ];
-    if app.width < 290 {
-        items.push(hint(location));
-    }
     if let Some((name, target)) = &app.reader.ty {
         let title = localized!(l, "Type  ·  {name}", "类型  ·  {name}");
         items.push(if target.is_some() {
@@ -1578,15 +1769,34 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     }
     items.push(hint(&view.info));
     if !view.snippet.is_empty() {
-        items.push(json!({"type":"code","text":view.snippet,"language":view.lang}));
+        let lines: Vec<Value> = view
+            .snippet
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let number = view.start.saturating_add(i);
+                let target = number == p.line;
+                let mut node = json!({"type":"text","spans":[
+                    {"text":format!("{number:>4} │ "),"dim":!target},
+                    {"text":line,"bold":target}
+                ]});
+                if target {
+                    node["tone"] = json!("info");
+                }
+                node
+            })
+            .collect();
+        items.push(json!({"type":"box","style":"flush","gap":2,"children":lines}));
     }
     if app.panel == Panel::Graph || app.reader.visible() {
-        out.push(
-            json!({"type":"box", "id":"graph-peek", "style":"flush", "gap":7,
-            "maxHeight":preview_limit(app), "children":items}),
-        );
+        out.push(json!({
+            "type":"box", "id":"graph-peek", "style":"card", "selected":true, "gap":8,
+            "maxHeight":preview_limit(app), "children":items
+        }));
     } else {
-        out.push(section(items));
+        out.push(
+            json!({"type":"box","id":"preview-card","style":"card","selected":true,"gap":8,"children":items}),
+        );
     }
 }
 
@@ -1671,7 +1881,7 @@ fn preprocessor(app: &App, out: &mut Vec<Value>) {
     let Some(b) = &app.branches else {
         return;
     };
-    let mut profiles:Vec<_>=["A","B","C"].iter().enumerate().map(|(i,n)|json!({"type":"button","id":(["profile-a","profile-b","profile-c"][i]),"text":n,"subtle":app.profiles.selected!=i,"tooltip":format!("{}  {}",n,app.profiles.values[i]).chars().take(450).collect::<String>()})).collect();
+    let mut profiles:Vec<_>=["A","B","C"].iter().enumerate().map(|(i,n)|json!({"type":"button","id":(["profile-a","profile-b","profile-c"][i]),"text":if app.profiles.selected==i{format!("✓ {n}")}else{(*n).to_owned()},"subtle":app.profiles.selected!=i,"tooltip":format!("{}  {}",n,app.profiles.values[i]).chars().take(450).collect::<String>()})).collect();
     profiles.push(tool(
         "profile-link",
         lang.text("Apply to call graph", "联动调用图"),
@@ -1747,12 +1957,14 @@ fn report(app: &App) -> Vec<Value> {
     use crate::index::references::Access::*;
     let r = &app.research;
     let l = app.lang;
+    let count = r.result.rows.len();
+    let visible = r.visible();
+    let mut out = vec![];
     let mut buttons = vec![icon(
         "report-close",
         l.text("Close", "关闭"),
         "icons/close.svg",
     )];
-    let count = r.result.rows.len();
     if r.page > 0 {
         buttons.push(icon(
             "report-prev",
@@ -1760,7 +1972,7 @@ fn report(app: &App) -> Vec<Value> {
             "icons/prev.svg",
         ));
     }
-    if (r.page + 1) * 32 < count {
+    if (r.page + 1) * 32 < visible {
         buttons.push(icon(
             "report-next",
             l.text("Next", "下一页"),
@@ -1769,7 +1981,7 @@ fn report(app: &App) -> Vec<Value> {
     }
     let title = fit(&r.title, app.width.saturating_sub(110).max(120) / 8);
     buttons.push(json!({"type":"text","spans":[{"text":title,"bold":true}]}));
-    let mut out = vec![strip(buttons)];
+    out.push(strip(buttons));
     if r.due.is_some() {
         out.push(hint(l.text("Searching…", "正在查找…")));
         return out;
@@ -1785,11 +1997,47 @@ fn report(app: &App) -> Vec<Value> {
             out.push(hint(l.text("No reachable match", "未找到可达结果")));
         }
     } else {
-        out.push(hint(localized!(
-            l,
-            "{count} locations · {files} files checked",
-            "{count} 处位置 · 已检查 {files} 个文件"
-        )));
+        let summary = if r.filter == RefFilter::All || visible == count {
+            localized!(
+                l,
+                "{count} locations · {files} files checked",
+                "{count} 处位置 · 已检查 {files} 个文件"
+            )
+        } else {
+            localized!(
+                l,
+                "{visible}/{count} locations · {files} files checked",
+                "{visible}/{count} 处位置 · 已检查 {files} 个文件"
+            )
+        };
+        out.push(hint(summary));
+        let filters = [
+            (RefFilter::All, "report-all", "All", "全部"),
+            (RefFilter::Read, "report-read", "Read", "读取"),
+            (RefFilter::Write, "report-write", "Write", "写入"),
+            (RefFilter::Both, "report-both", "Read + write", "读写"),
+            (
+                RefFilter::Definition,
+                "report-definition",
+                "Definition",
+                "定义",
+            ),
+            (RefFilter::Ambiguous, "report-candidate", "Check", "待确认"),
+        ];
+        let buttons: Vec<Value> = filters
+            .iter()
+            .map(|&(filter, id, en, zh)| {
+                let label = format!("{} {}", l.text(en, zh), r.count(filter));
+                json!({"type":"button","id":id,"text":format!("{}{}",if r.filter == filter { "✓ " } else { "" },label),"subtle":r.filter!=filter,"tooltip":format!("{}  {}",l.text(en,zh),r.count(filter))})
+            })
+            .collect();
+        if app.width == 0 || app.width >= 460 {
+            out.push(strip(buttons));
+        } else {
+            for chunk in buttons.chunks(3) {
+                out.push(strip(chunk.to_vec()));
+            }
+        }
     }
     if r.result.partial {
         out.push(hint(l.text(
@@ -1797,12 +2045,36 @@ fn report(app: &App) -> Vec<Value> {
             "结果不完整，请检查范围、索引或数量上限",
         )));
     }
-    let items:Vec<_>=r.result.rows.iter().enumerate().skip(r.page*32).take(32).map(|(i,(p,k))|{
-        let label=match k{Step(n)=>&format!("{n}"),Entry=>l.text("Entry?","可能入口"),Definition=>l.text("Definition","定义"),Read=>l.text("Read","读"),Write=>l.text("Write","写"),Both=>l.text("Read + write","读写"),Candidate=>l.text("Candidate","待确认")};
-        json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
-    }).collect();
+    let visible_rows: Vec<(usize, &(Place, crate::index::references::Access))> = r
+        .result
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, access))| r.shows(*access))
+        .collect();
+    let items: Vec<Value> = visible_rows
+        .iter()
+        .skip(r.page * 32)
+        .take(32)
+        .map(|(i, (p, k))| {
+            let label = match k {
+                Step(n) => format!("{n}"),
+                Entry => l.text("Entry?", "可能入口").to_owned(),
+                Definition => l.text("Definition", "定义").to_owned(),
+                Read => l.text("Read", "读").to_owned(),
+                Write => l.text("Write", "写").to_owned(),
+                Both => l.text("Read + write", "读写").to_owned(),
+                Candidate => l.text("Candidate", "待确认").to_owned(),
+            };
+            json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
+        })
+        .collect();
     if !items.is_empty() {
         out.push(json!({"type":"tree","id":"report-tree","items":items}));
+    } else if !r.path {
+        out.push(hint(
+            l.text("No locations in this category.", "该分类下没有位置。"),
+        ));
     }
     out
 }

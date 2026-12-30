@@ -1,4 +1,4 @@
-use crate::app::App;
+use crate::app::{App, View};
 use crate::model::*;
 use crate::source::*;
 use serde_json::{Value, json};
@@ -512,7 +512,16 @@ fn panel_actions_have_labels_and_visible_states_in_both_languages() {
                 let id = node["id"].as_str().unwrap();
                 assert!(result.insert(id, node).is_none(), "duplicate {id}");
                 assert!(!node["text"].as_str().unwrap().trim().is_empty());
-                assert_eq!(node["compact"], true, "expected an icon for {id}");
+                if ![
+                    "references",
+                    "preview-references",
+                    "call-path",
+                    "entry-points",
+                ]
+                .contains(&id)
+                {
+                    assert_eq!(node["compact"], true, "expected an icon for {id}");
+                }
                 assert_ne!(node["primary"], true, "{id} primary");
                 assert!(!node["tooltip"].as_str().unwrap().is_empty());
                 let glyph = node["icon"].as_str().unwrap();
@@ -1456,6 +1465,141 @@ fn jump_prototypes_and_implementations_by_exact_location() {
 }
 
 #[test]
+fn navigation_resolves_globals_struct_types_and_members() {
+    let header = Doc::new(
+        r"D:\work\include\motor.h",
+        "c",
+        "typedef struct Motor { int value; int count; } Motor;\nextern int g_speed;\n".into(),
+        1,
+    );
+    let mut source = Doc::new(
+        r"D:\work\app\main.c",
+        "c",
+        "int g_speed = 0;\nstatic bool g_flag;\nMotor motor;\nvoid Run(void) { motor.value = g_speed; int local = g_flag; local += motor.count; Motor *ptr = &motor; ptr->count = 1; }\n"
+            .into(),
+        1,
+    );
+    source.parse();
+    let mut header = header;
+    header.parse();
+    let docs = Docs::from([(1, source), (2, header)]);
+    let index = crate::index::Index::default();
+    let search = index.search(&docs);
+    let at = |word: &str, occurrence: usize, path: &str| {
+        let d = by_path(&docs, path).unwrap();
+        let mut seen = 0;
+        for (line, text) in d.text.lines().enumerate() {
+            let mut from = 0;
+            while let Some(col) = text[from..].find(word) {
+                let column = from + col + 1;
+                if seen == occurrence {
+                    return Place {
+                        path: path.into(),
+                        name: word.into(),
+                        line: line + 1,
+                        column,
+                    };
+                }
+                seen += 1;
+                from += col + word.len();
+            }
+        }
+        panic!("missing {word}");
+    };
+    let main = r"D:\work\app\main.c";
+    let glob = at("g_speed", 1, main);
+    assert_eq!(
+        search.navigation(&glob),
+        (
+            false,
+            vec![Place {
+                path: main.into(),
+                name: "g_speed".into(),
+                line: 1,
+                column: 5,
+            }]
+        )
+    );
+    let typ = at("Motor", 0, main);
+    let defs = search.navigation(&typ).1;
+    assert!(
+        defs.iter()
+            .any(|p| p.path.ends_with("motor.h") && p.name == "Motor" && p.line == 1),
+        "{defs:?}"
+    );
+    let member = at("value", 0, main);
+    let defs = search.navigation(&member).1;
+    assert!(
+        defs.iter()
+            .any(|p| p.path.ends_with("motor.h") && p.name == "Motor.value" && p.line == 1),
+        "{defs:?}"
+    );
+    let pointer_member = at("count", 1, main);
+    let defs = search.navigation(&pointer_member).1;
+    assert!(
+        defs.iter()
+            .any(|p| p.path.ends_with("motor.h") && p.name == "Motor.count" && p.line == 1),
+        "{defs:?}"
+    );
+    let local_decl = at("local", 0, main);
+    let local_use = at("local", 1, main);
+    assert_eq!(search.navigation(&local_use).1, vec![local_decl]);
+}
+
+#[test]
+fn ambiguous_definition_uses_panel_candidates_instead_of_top_picker() {
+    let mut a = App::default();
+    a.opened = true;
+    let main_path = r"D:\work\main.c";
+    let text = "void Run(void) { shared = 1; }\n";
+    a.docs.insert(1, {
+        let mut d = Doc::new(main_path, "c", text.into(), 1);
+        d.parse();
+        d
+    });
+    for (id, path) in [(2, r"D:\work\a.h"), (3, r"D:\work\b.h")] {
+        let mut d = Doc::new(path, "c", "extern int shared;\n".into(), 1);
+        d.parse();
+        a.docs.insert(id, d);
+    }
+    a.receive(&event(
+        "winc/action",
+        json!({"action":"definition","context":{"target":"editor"}}),
+    ));
+    let request = query(&a, "winc/getEditor");
+    let column = text.find("shared").unwrap() + 1;
+    let mut state = snapshot("c", main_path, text);
+    state["selections"] = json!([{
+        "start":{"line":1,"column":column},
+        "end":{"line":1,"column":column}
+    }]);
+    a.receive(&json!({"id":request,"result":state}));
+    let pick = a.candidates.as_ref().expect("panel candidates");
+    assert_eq!(pick.title, "Choose a definition");
+    assert_eq!(pick.targets.len(), 2);
+    let chosen = pick
+        .targets
+        .iter()
+        .position(|p| p.path.ends_with("b.h"))
+        .unwrap();
+    let screen = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(screen.contains("\"id\":\"candidate-tree\""));
+    assert!(!a.outbox.iter().any(|m| m["method"] == "winc/showPick"));
+    a.receive(&event(
+        "winc/click",
+        json!({"page":"explore","id":"candidate-tree","item":chosen.to_string()}),
+    ));
+    assert!(a.candidates.is_none());
+    let open = a
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "winc/openFile")
+        .unwrap();
+    assert_eq!(open["params"]["path"], r"D:\work\b.h");
+}
+
+#[test]
 fn shortcut_from_middle_end_and_selected_identifier_switches_only_function_names() {
     let mut app = App::default();
     let mut state = snapshot(
@@ -1841,6 +1985,80 @@ fn named_typedef_preview_and_outline_macro_follow_the_caret() {
     assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "MAX");
     click(&mut a, "symbol-close");
     assert!(a.inspector.is_some() && a.preview.is_none());
+}
+
+#[test]
+fn project_search_starts_with_current_file_and_shows_read_write_entry() {
+    let mut a = App::default();
+    a.lang = crate::locale::Lang::Zh;
+    a.opened = true;
+    let mut d = Doc::new(
+        r"D:\work\main.c",
+        "c",
+        "int value;\nvoid Run(void){ value = 1; other(); }\nvoid other(void){}\n".into(),
+        1,
+    );
+    d.parse();
+    a.docs.insert(1, d);
+    a.active = Some((1, 1, 7));
+    a.refresh();
+    click(&mut a, "symbols");
+    assert_eq!(a.reader.mode, Some(View::Project));
+    assert_eq!(a.reader.results.total, 3);
+    assert!(
+        a.reader
+            .results
+            .rows
+            .iter()
+            .all(|r| r.at.path == r"D:\work\main.c")
+    );
+    let screen = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(screen.contains("\"id\":\"references\""));
+    assert!(screen.contains("变量读写"));
+    assert!(screen.contains("当前文件符号"));
+    assert!(!screen.contains("Showing the first 500"));
+}
+
+#[test]
+fn selected_toggles_show_checked_state_and_glyph() {
+    let mut a = App::default();
+    a.opened = true;
+    a.docs.insert(
+        1,
+        Doc::new(
+            r"D:\work\main.c",
+            "c",
+            "int value;\nvoid Run(void){ value = 1; }\n".into(),
+            1,
+        ),
+    );
+    a.active = Some((1, 2, 19));
+    a.refresh();
+    click(&mut a, "auto-preview");
+    click(&mut a, "lock");
+    let screen = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(screen.contains("icons/context-on.svg"));
+    assert!(screen.contains("icons/unpin-on.svg"));
+    assert!(screen.contains("✓ "));
+    assert!(screen.contains("\"id\":\"references\""));
+}
+
+#[test]
+fn preview_read_write_reads_an_unopened_target_file() {
+    let mut a = App::default();
+    a.opened = true;
+    let place = Place {
+        path: r"D:\work\other.c".into(),
+        name: "value".into(),
+        line: 1,
+        column: 5,
+    };
+    a.preview = Some(Preview::new(Hit::local(place), a.lang));
+    click(&mut a, "preview-references");
+    let request = query(&a, "winc/readFile");
+    a.receive(&json!({"id":request,"result":{"text":"int value;\nvoid f(void){ value = 1; }\n"}}));
+    assert!(a.research.due.is_some());
+    assert_eq!(a.research.title, "value");
 }
 
 #[test]

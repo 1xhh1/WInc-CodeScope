@@ -82,7 +82,7 @@ def exercise(exe, base, locale):
         h.send("winc/submit", dict(page="explore", id="symbol-query", value="?^cycle.*ower$"))
         check(q, power, 2, 6)
         h.take("winc/render", lambda _: not node(h, "symbol-query"))
-    cache, = (base / "CodeScope/indexes").glob("*.json")
+    cache = base / "project.codescope" / "index.json"
     data = json.loads(cache.read_bytes())
     assert data["format"] == 4 and "unsaved" not in cache.read_text(encoding="utf8")
     with host(base, root, exe, locale=locale) as h:

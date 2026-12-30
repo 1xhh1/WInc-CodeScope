@@ -15,7 +15,7 @@ pub use project::Project;
 mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
-pub use research::Research;
+pub use research::{RefFilter, Research};
 
 enum Fallback {
     Empty,
@@ -38,6 +38,7 @@ enum Waiting {
     Editor,
     Mark,
     References,
+    ReferencesAt(Place),
     Path(Place),
     Definition { start: Instant, full: bool },
     Pick(Vec<Place>),
@@ -56,11 +57,17 @@ pub enum Panel {
     Details,
 }
 
+pub struct Candidates {
+    pub title: String,
+    pub targets: Vec<Place>,
+}
+
 #[derive(Default)]
 pub struct App {
     pub panel: Panel,
     pub reader: Reader,
     pub graph_preview: bool,
+    pub candidates: Option<Candidates>,
     observed_at: Option<(u64, usize, usize)>,
     pub folders: Option<Folders>,
     folder_generation: u64,
@@ -211,6 +218,7 @@ impl App {
         self.branches = None;
         self.branch_version = None;
         self.followed.clear();
+        self.candidates = None;
         self.show_branches = false;
         self.tint = false;
         self.pending_definition = false;
@@ -534,6 +542,7 @@ impl App {
                 self.opened = false;
                 self.update_conditions();
                 self.research = Research::default();
+                self.candidates = None;
                 self.reader.reset();
                 self.folders = None;
                 self.clear_tint();
@@ -552,7 +561,13 @@ impl App {
                 self.selection_revision = None;
                 self.snapshot_needed = false;
                 self.pending.retain(|_, w| {
-                    !matches!(w, Waiting::Editor | Waiting::Defines | Waiting::References)
+                    !matches!(
+                        w,
+                        Waiting::Editor
+                            | Waiting::Defines
+                            | Waiting::References
+                            | Waiting::ReferencesAt(_)
+                    )
                 });
                 self.stop_semantic();
                 self.cancel(false);
@@ -1072,6 +1087,18 @@ impl App {
                 }
                 return;
             }
+            Waiting::ReferencesAt(place) => {
+                if let Some(text) = r["text"].as_str() {
+                    let lang =
+                        crate::index::language(std::path::Path::new(&place.path)).unwrap_or("c");
+                    let mut doc = Doc::new(&place.path, lang, text.to_owned(), 0);
+                    doc.parse();
+                    self.start_references_doc(&doc, place.line, place.column);
+                } else {
+                    self.no_symbol();
+                }
+                return;
+            }
             Waiting::Mark => {
                 self.mark(r);
                 return;
@@ -1134,12 +1161,14 @@ impl App {
                 return;
             }
             Waiting::Read => {
+                let mut resolved = None;
                 if let Some(preview) = self.preview.as_mut() {
                     if let Some(text) = r["text"].as_str() {
                         preview.fill(
                             text.trim_start_matches('\u{feff}'),
                             self.lang.text("Workspace file", "工作区文件"),
                         );
+                        resolved = Some(preview.hit.place.clone());
                     } else {
                         preview.info = self
                             .lang
@@ -1148,6 +1177,12 @@ impl App {
                                 "无法预览，请检查工作区权限及 UTF-8 编码",
                             )
                             .into();
+                    }
+                }
+                if let Some(place) = resolved {
+                    let kind = self.preview_kind(&place);
+                    if let Some(preview) = self.preview.as_mut() {
+                        preview.kind = kind;
                     }
                 }
             }
@@ -1300,6 +1335,7 @@ impl App {
     fn ask_definition(&mut self) {
         self.cancel_navigation();
         self.stop_semantic();
+        self.candidates = None;
         self.ask(
             "winc/getEditor",
             json!({"text":false}),
@@ -1350,12 +1386,13 @@ impl App {
         else {
             self.send(
                 "winc/notify",
-                json!({"message":self.lang.text("Place the cursor on a C/C++ function or macro, or select its full name.", "请把光标放在 C/C++ 函数名或宏上，或选中完整名称")}),
+                json!({"message":self.lang.text("Place the cursor on a C/C++ function, macro, variable, type or member, or select its full name.", "请把光标放在 C/C++ 函数、宏、变量、类型或成员上，或选中完整名称")}),
             );
             return;
         };
         let search = self.index.search(&self.docs);
         let (to_declaration, mut targets) = search.navigation(&at);
+        self.candidates = None;
         match targets.len() {
             0 => {
                 let status = self.index.status();
@@ -1389,21 +1426,45 @@ impl App {
                 } else {
                     localized!(
                         self.lang,
-                        "No local definition for {} · {status}",
-                        "本地未找到 {} 的定义 · {status}",
+                        "No definition for {} in the indexed files · {status}",
+                        "已索引文件中未找到 {} 的定义 · {status}",
                         at.name
                     )
                 };
                 self.send("winc/notify", json!({"message":message}));
             }
+            1 if targets[0].same(&at) => {
+                self.send(
+                    "winc/notify",
+                    json!({"message":localized!(self.lang, "Already at the definition of {}", "当前已在 {} 的定义处", at.name)}),
+                );
+            }
             1 => self.jump(targets.pop().unwrap()),
             _ => {
+                let same: Vec<_> = targets
+                    .iter()
+                    .filter(|p| same_path(&p.path, &at.path))
+                    .cloned()
+                    .collect();
+                if same.len() == 1 {
+                    self.jump(same.into_iter().next().unwrap());
+                    return;
+                }
                 let title = if to_declaration {
                     self.lang.text("Choose a declaration", "选择函数声明")
                 } else {
                     self.lang.text("Choose a definition", "选择定义")
                 };
                 targets.truncate(1000);
+                if self.opened {
+                    self.folders = None;
+                    self.candidates = Some(Candidates {
+                        title: title.to_owned(),
+                        targets,
+                    });
+                    self.render();
+                    return;
+                }
                 let items: Vec<_> = targets.iter().map(|p| {
                     let detail = self.index.root.as_ref()
                         .and_then(|r| std::path::Path::new(&p.path).strip_prefix(r).ok())
@@ -1513,12 +1574,63 @@ impl App {
         self.load_preview(hit);
         self.render();
     }
+    fn preview_kind(&self, p: &Place) -> &'static str {
+        if let Some(d) = by_path(&self.docs, &p.path) {
+            if let Some(offset) = d.offset(p.line, p.column) {
+                if d.is_field(offset) {
+                    return "member";
+                }
+                if let Some((word, start)) = d.word_offset(p.line, p.column)
+                    && d.binding(word, start).is_some()
+                {
+                    return "local";
+                }
+            }
+            if d.functions.iter().any(|f| f.place.same(p)) {
+                return "function";
+            }
+            if d.declarations.iter().any(|f| f.place.same(p)) {
+                return "declaration";
+            }
+            if d.macros.iter().any(|m| m.same(p)) {
+                return "macro";
+            }
+            if let Some(s) = d.symbols.iter().find(|s| s.place.same(p)) {
+                return match s.kind {
+                    crate::symbols::Kind::Type => "type",
+                    crate::symbols::Kind::Constant => "constant",
+                    crate::symbols::Kind::Macro => "macro",
+                    crate::symbols::Kind::Variable => "variable",
+                    _ => "symbol",
+                };
+            }
+        }
+        let search = self.index.search(&self.docs);
+        if search
+            .extra_named(&p.path, &p.name, true)
+            .iter()
+            .any(|s| s.place.same(p))
+        {
+            return "type";
+        }
+        if search
+            .extra_named(&p.path, &p.name, false)
+            .iter()
+            .any(|s| s.place.same(p))
+        {
+            return "variable";
+        }
+        if search.find(p).is_some_and(|f| f.place.same(p)) {
+            return "function";
+        }
+        "symbol"
+    }
     fn load_preview(&mut self, hit: Hit) {
         self.reader.clear_context();
         self.cancel(true);
         let mut view = Preview::new(hit, self.lang);
-        let path = &view.hit.place.path;
-        if let Some(d) = by_path(&self.docs, path) {
+        let path = view.hit.place.path.clone();
+        if let Some(d) = by_path(&self.docs, &path) {
             view.lang = d.lang.clone();
             view.fill(&d.text, self.lang.text("Editor buffer", "编辑器缓冲区"));
         } else {
@@ -1528,6 +1640,7 @@ impl App {
                 Waiting::Read,
             );
         }
+        view.kind = self.preview_kind(&view.hit.place);
         self.graph_preview = self.panel == Panel::Graph;
         self.preview = Some(view);
     }
@@ -1613,6 +1726,22 @@ impl App {
         }
     }
     fn click(&mut self, p: &Value) {
+        let raw_id = p["id"].as_str().unwrap_or_default();
+        if raw_id == "candidate-close" {
+            self.candidates = None;
+            self.render();
+            return;
+        }
+        if raw_id == "candidate-tree" {
+            let chosen = p["item"].as_str().and_then(|s| s.parse::<usize>().ok());
+            if let Some(c) = self.candidates.as_ref()
+                && let Some(place) = chosen.and_then(|i| c.targets.get(i)).cloned()
+            {
+                self.candidates = None;
+                self.open_hit(Hit::local(place));
+            }
+            return;
+        }
         self.cancel_navigation();
         let id = p["id"].as_str().unwrap_or_default();
         if let Some(folders) = &mut self.folders {

@@ -84,3 +84,23 @@ with tempfile.TemporaryDirectory() as tmp:
         h.click("bookmark")
         h.take("winc/render",lambda _:not node(h,"bookmarks"))
         print("PASS bookmarks, saved flags and reading history across restart")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        root = base/"nav"
+        header = put(root, "include/motor.h",
+                     "typedef struct Motor { int value; int count; } Motor;\nextern int g_speed;\n")
+        main = put(root, "app/main.c",
+                   "void Run(void){ Motor motor; motor.value = g_speed; }\nint g_speed = 0;\n")
+        head_text = header.read_text(encoding="utf8")
+        with session(Path(sys.argv[1]).resolve(), base, root) as h:
+            panel(h, snapshot(1, main, "value"), "建立工程索引")
+            h.rebuild()
+            h.take("winc/render", lambda _: "工程索引完成" in h.screen)
+            h.action(snapshot(1, main, "value"))
+            h.jump(at(header, 1, head_text.index("value") + 1))
+            h.action(snapshot(1, main, "g_speed"))
+            h.jump(at(main, 2, 5))
+            h.action(snapshot(1, main, "Motor"))
+            h.jump(at(header, 1, head_text.rindex("Motor") + 1))
+        print("PASS global variable, struct type and member jumps")

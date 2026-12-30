@@ -30,6 +30,7 @@ pub struct Reader {
     pub due: Option<Instant>,
     job: Option<Job>,
     pub auto: bool,
+    pub chosen_by_user: bool,
     pub ty: Option<(String, Option<Place>)>,
     pub ambiguous: Option<String>,
     automatic: bool,
@@ -69,6 +70,7 @@ impl Reader {
         self.stamp = self.stamp.wrapping_add(1);
         self.results = Results::default();
         self.chosen = None;
+        self.chosen_by_user = false;
         self.file = None;
     }
     pub fn clear_context(&mut self) {
@@ -109,11 +111,25 @@ impl App {
                 }
             }
             Some(View::Project) => {
-                self.reader.due =
-                    Some(Instant::now() + Duration::from_millis(if typing { 90 } else { 0 }))
+                if self.reader.filter().text.trim().is_empty() {
+                    self.show_file_symbols();
+                } else {
+                    self.reader.due =
+                        Some(Instant::now() + Duration::from_millis(if typing { 90 } else { 0 }))
+                }
             }
             None => {}
         }
+    }
+    fn show_file_symbols(&mut self) {
+        let doc = self.active.and_then(|(id, ..)| self.docs.get(&id));
+        let filter = Filter {
+            text: String::new(),
+            kind: self.reader.filter().kind,
+            sort: 0,
+        };
+        self.reader.results = outline(doc, &filter);
+        self.highlight_current();
     }
     fn highlight_current(&mut self) {
         let Some((id, l, c)) = self.active else {
@@ -132,6 +148,12 @@ impl App {
     pub(super) fn reader_tick(&mut self) {
         self.reader.due = None;
         if self.reader.mode != Some(View::Project) {
+            return;
+        }
+        if self.reader.filter().text.trim().is_empty() {
+            self.reader.job = None;
+            self.show_file_symbols();
+            self.render();
             return;
         }
         if self.reader.job.is_none() {
@@ -173,6 +195,7 @@ impl App {
             return;
         };
         self.reader.chosen = Some(i);
+        self.reader.chosen_by_user = true;
         self.reader.page = i / PAGE;
         if self.locked {
             self.selected = self.graph.nodes.iter().position(|n| n.hit.place.same(&at));

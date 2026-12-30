@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as temp:
             h.take("winc/render", lambda _: "停止索引" in h.screen)
             h.take("winc/render", lambda _: "工程索引完成" in h.screen and "停止索引" not in h.screen,timeout=180)
             elapsed = perf_counter() - t
-            file, = (base / "CodeScope/indexes").glob("*.json")
+            file = root.parent / f"{root.name}.codescope" / "index.json"
             data = json.loads(file.read_bytes())
             data["files"].sort()
             print(key, f"{elapsed:.3f}s", len(data["files"]), "files",

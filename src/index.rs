@@ -380,7 +380,8 @@ fn build(
                     .and_then(|(p, s)| old.matching_file(p, s))
                     .is_some()
         })
-        && cache::location(root).is_ok_and(|p| p.is_file())
+        && (cache::location(root).is_ok_and(|p| p.is_file())
+            || cache::legacy_location(root).is_ok_and(|p| p.is_file()))
     {
         progress.parsed.store(count, Ordering::Relaxed);
         return Some(Build::Unchanged);
@@ -530,13 +531,7 @@ impl Index {
     }
 
     pub fn settings_path(&self) -> Option<PathBuf> {
-        let file = cache::location(self.root.as_ref()?).ok()?;
-        Some(
-            file.parent()?
-                .parent()?
-                .join("projects")
-                .join(file.file_name()?),
-        )
+        cache::settings_location(self.root.as_ref()?).ok()
     }
     pub fn includes(&self, path: &str) -> bool {
         self.root
@@ -979,8 +974,84 @@ impl<'a> Search<'a> {
         matches
     }
 
+    fn sorted_symbols(&self, at: &Place, mut symbols: Vec<crate::symbols::Extra>) -> Vec<Place> {
+        symbols.retain(|s| {
+            s.place.name == at.name
+                || s.place
+                    .name
+                    .strip_suffix(&format!(".{}", at.name))
+                    .is_some()
+                || s.place.name.ends_with(&format!(".{}", at.name))
+        });
+        let type_like = symbols.iter().any(|s| s.kind == crate::symbols::Kind::Type);
+        symbols.sort_by_key(|s| {
+            let same = same_path(&at.path, &s.place.path);
+            let header = is_header(&s.place.path);
+            (
+                !same,
+                if type_like { !header } else { header },
+                s.place.path.clone(),
+                s.place.line,
+                s.place.column,
+            )
+        });
+        let mut places: Vec<Place> = symbols.into_iter().map(|s| s.place).collect();
+        places.dedup();
+        places
+    }
+    fn member_navigation(
+        &self,
+        at: &Place,
+        doc: &Doc,
+        word: &str,
+        offset: usize,
+    ) -> Option<Vec<Place>> {
+        let mut symbols = Vec::new();
+        if let Some(key) = doc.member_key(word, offset) {
+            symbols.extend(self.extra_named(&at.path, &key, false));
+        }
+        if symbols.is_empty() {
+            let suffix = format!(".{word}");
+            symbols.extend(
+                doc.symbols
+                    .iter()
+                    .filter(|s| {
+                        s.place.name.ends_with(&suffix)
+                            && matches!(
+                                s.kind,
+                                crate::symbols::Kind::Variable | crate::symbols::Kind::Constant
+                            )
+                    })
+                    .cloned(),
+            );
+        }
+        if symbols.is_empty() {
+            None
+        } else {
+            Some(self.sorted_symbols(at, symbols))
+        }
+    }
+    fn symbol_navigation(&self, at: &Place) -> Vec<Place> {
+        let mut symbols = self.extra_named(&at.path, &at.name, false);
+        symbols.extend(self.extra_named(&at.path, &at.name, true));
+        if symbols.is_empty() {
+            return vec![];
+        }
+        self.sorted_symbols(at, symbols)
+    }
     pub fn navigation(&self, at: &Place) -> (bool, Vec<Place>) {
         let doc = by_path(self.docs, &at.path);
+        if let Some(d) = doc
+            && let Some((word, start)) = d.word_offset(at.line, at.column)
+        {
+            if d.is_field(start) {
+                if let Some(targets) = self.member_navigation(at, d, word, start) {
+                    return (false, targets);
+                }
+            } else if let Some(local) = d.binding(word, start) {
+                return (false, vec![local.place.clone()]);
+            }
+        }
         if let Some(f) = doc.and_then(|d| d.functions.iter().find(|f| f.place.same(at))) {
             return (true, self.declarations(at, f.file_local));
         }
@@ -995,6 +1066,9 @@ impl<'a> Search<'a> {
                 if !targets.contains(&p) {
                     targets.push(p);
                 }
+            }
+            if targets.is_empty() {
+                targets = self.symbol_navigation(at);
             }
             if targets.is_empty() {
                 let declarations = self.declarations(at, false);

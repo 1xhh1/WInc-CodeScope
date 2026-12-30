@@ -1,4 +1,5 @@
 """Include the runtime SVGs that Winc 0.4.0's manifest-based packer skips."""
+import json
 from pathlib import Path
 import re
 import sys
@@ -12,8 +13,14 @@ def add_icons(folder, archive):
     files = sorted(icons.glob("*.svg"))
     source = (Path(__file__).resolve().parents[1] / "src/ui.rs").read_text(encoding="utf8")
     required = set(re.findall(r'"(icons/[^"]+\.svg)"', source))
+    manifest = json.loads((folder / "plugin.json").read_text(encoding="utf8"))
+    for group in ("buttons", "pages", "fileIcons"):
+        for item in manifest.get("contributes", {}).get(group, []):
+            icon = item.get("icon") if isinstance(item, dict) else None
+            if isinstance(icon, str) and not icon.startswith("winc:"):
+                required.add(icon)
     if not required or required != {f"icons/{p.name}" for p in files}:
-        raise ValueError("Icon set differs from src/ui.rs")
+        raise ValueError("Icon set differs from src/ui.rs and plugin.json")
     with ZipFile(archive, "a") as package:
         existing = {name.lower() for name in package.namelist()}
         for path in files:

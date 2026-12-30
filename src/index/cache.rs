@@ -32,20 +32,49 @@ struct Snapshot<'a> {
     symbols: BTreeMap<String, &'a RawValue>,
 }
 
-pub(super) fn location(root: &Path) -> io::Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
+fn tag(root: &Path) -> u64 {
+    key(&root.to_string_lossy())
+        .bytes()
+        .fold(14695981039346656037u64, |n, b| {
+            (n ^ u64::from(b)).wrapping_mul(1099511628211)
+        })
+}
+
+fn app_data() -> io::Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound.into())
+}
+
+/// Keep the index next to the opened project so it survives plugin upgrades.
+pub(super) fn location(root: &Path) -> io::Result<PathBuf> {
+    let name = root
+        .file_name()
+        .filter(|name| !name.is_empty())
         .ok_or(io::ErrorKind::NotFound)?;
-    let name = key(&root.to_string_lossy());
-    // Stable filename only. Also verify the full workspace key on every read.
-    let tag = name.bytes().fold(14695981039346656037u64, |n, b| {
-        (n ^ u64::from(b)).wrapping_mul(1099511628211)
-    });
-    Ok(base
+    let parent = root.parent().ok_or(io::ErrorKind::NotFound)?;
+    if parent.as_os_str().is_empty() {
+        return legacy_location(root);
+    }
+    let folder = format!("{}.codescope", name.to_string_lossy());
+    Ok(parent.join(folder).join("index.json"))
+}
+
+/// Older releases stored caches under LocalAppData. Read them as a fallback
+/// and keep per-project reading preferences there as well.
+pub(super) fn legacy_location(root: &Path) -> io::Result<PathBuf> {
+    Ok(app_data()?
         .join("CodeScope")
         .join("indexes")
-        .join(format!("{tag:016x}.json")))
+        .join(format!("{:016x}.json", tag(root))))
+}
+
+pub(super) fn settings_location(root: &Path) -> io::Result<PathBuf> {
+    Ok(app_data()?
+        .join("CodeScope")
+        .join("projects")
+        .join(format!("{:016x}.json", tag(root))))
 }
 
 fn invalid() -> io::Error {
@@ -67,10 +96,34 @@ fn place((name, line, column): Site) -> io::Result<Place> {
     })
 }
 
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
-    let file = match fs::File::open(location(root)?) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let primary = location(root)?;
+    let (file, legacy) = match fs::File::open(&primary) {
+        Ok(f) => (f, false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match legacy_location(root).and_then(fs::File::open) {
+                Ok(f) => (f, true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
         Err(e) => return Err(e),
     };
     let size = file.metadata()?.len();
@@ -196,6 +249,10 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
     }
     if !saved.macros.is_empty() || !saved.declarations.is_empty() || !saved.symbols.is_empty() {
         return Err(invalid());
+    }
+    // Migrate an older LocalAppData cache beside the project for later upgrades.
+    if legacy {
+        let _ = write_atomic(&primary, &data);
     }
     drop(data);
     table.finish();
@@ -347,8 +404,15 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
         declarations,
         symbols,
     };
-    let path = location(root)?;
-    fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
+    let primary = location(root)?;
+    let path = if let Some(parent) = primary.parent() {
+        match fs::create_dir_all(parent) {
+            Ok(()) => primary,
+            Err(_) => legacy_location(root)?,
+        }
+    } else {
+        legacy_location(root)?
+    };
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -390,6 +454,29 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert!(out.write_all(b"Z").is_err());
         assert_eq!(out.inner, b"one");
+    }
+
+    #[test]
+    fn cache_lives_beside_the_project_with_legacy_fallback() {
+        let root = Path::new(r"D:\work\project");
+        assert_eq!(
+            location(root).unwrap(),
+            Path::new(r"D:\work\project.codescope\index.json")
+        );
+        if let Ok(path) = legacy_location(root) {
+            assert!(
+                path.to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/CodeScope/indexes/")
+            );
+        }
+        if let Ok(path) = settings_location(root) {
+            assert!(
+                path.to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/CodeScope/projects/")
+            );
+        }
     }
 
     #[test]

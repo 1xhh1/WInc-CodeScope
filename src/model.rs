@@ -296,6 +296,8 @@ pub struct Preview {
     pub snippet: String,
     pub lang: String,
     pub info: String,
+    pub start: usize,
+    pub kind: &'static str,
 }
 impl Preview {
     pub fn new(hit: Hit, ui_lang: crate::locale::Lang) -> Self {
@@ -310,6 +312,8 @@ impl Preview {
             lang: lang.into(),
             snippet: String::new(),
             info: ui_lang.text("Reading…", "正在读取…").into(),
+            start: 0,
+            kind: "symbol",
         }
     }
     pub fn fill(&mut self, text: &str, source: &str) {
@@ -319,6 +323,7 @@ impl Preview {
             let p = &self.hit.place;
             let start = p.line.saturating_sub(2).max(1);
             let end = p.line.saturating_add(13).min(starts.len());
+            self.start = start;
             let lines: Vec<String> = (start..=end)
                 .map(|n| {
                     let line = row(text, &starts, n).unwrap_or_default();

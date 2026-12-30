@@ -1,21 +1,65 @@
 use super::*;
-use crate::index::references::{Job, Report};
+use crate::index::references::{Access, Job, Report};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefFilter {
+    #[default]
+    All,
+    Read,
+    Write,
+    Both,
+    Definition,
+    Ambiguous,
+}
+impl RefFilter {
+    pub fn accepts(self, access: Access) -> bool {
+        matches!(
+            (self, access),
+            (Self::All, _)
+                | (Self::Read, Access::Read)
+                | (Self::Write, Access::Write)
+                | (Self::Both, Access::Both)
+                | (Self::Definition, Access::Definition)
+                | (Self::Ambiguous, Access::Candidate)
+        )
+    }
+}
 
 #[derive(Default)]
 pub struct Research {
     pub title: String,
     pub path: bool,
     pub page: usize,
+    pub filter: RefFilter,
     pub due: Option<Instant>,
     pub result: Report,
     job: Option<Job>,
+}
+impl Research {
+    pub fn shows(&self, access: Access) -> bool {
+        self.path || self.filter.accepts(access)
+    }
+    pub fn count(&self, filter: RefFilter) -> usize {
+        self.result
+            .rows
+            .iter()
+            .filter(|(_, access)| filter.accepts(*access))
+            .count()
+    }
+    pub fn visible(&self) -> usize {
+        self.result
+            .rows
+            .iter()
+            .filter(|(_, access)| self.shows(*access))
+            .count()
+    }
 }
 impl App {
     pub(super) fn no_symbol(&mut self) {
         self.send("winc/notify",json!({"message":self.lang.text("Select an identifier first.","请先将光标放在标识符上。")}));
     }
-    pub(super) fn start_references(&mut self, at: (u64, usize, usize)) {
-        if let Some((title, job)) = self.index.references(&self.docs, at) {
+    fn begin_references(&mut self, found: Option<(String, Job)>) {
+        if let Some((title, job)) = found {
             self.research = Research {
                 title,
                 job: Some(job),
@@ -25,6 +69,32 @@ impl App {
             self.render();
         } else {
             self.no_symbol();
+        }
+    }
+    pub(super) fn start_references_doc(&mut self, doc: &Doc, line: usize, column: usize) {
+        let found = self.index.references(&self.docs, doc, (line, column));
+        self.begin_references(found);
+    }
+    pub(super) fn start_references(&mut self, at: (u64, usize, usize)) {
+        let found = self
+            .docs
+            .get(&at.0)
+            .and_then(|doc| self.index.references(&self.docs, doc, (at.1, at.2)));
+        self.begin_references(found);
+    }
+    pub(super) fn start_references_place(&mut self, place: Place) {
+        let open = self.docs.values().find(|d| same_path(&d.path, &place.path));
+        if let Some(doc) = open {
+            let found = self
+                .index
+                .references(&self.docs, doc, (place.line, place.column));
+            self.begin_references(found);
+        } else {
+            self.ask(
+                "winc/readFile",
+                json!({"path":place.path,"unsaved":true}),
+                Waiting::ReferencesAt(place),
+            );
         }
     }
     pub(super) fn start_path(&mut self, origin: Place, goal: String) {
@@ -55,6 +125,12 @@ impl App {
             self.research.due = Some(Instant::now() + Duration::from_millis(90));
         }
     }
+    fn set_filter(&mut self, filter: RefFilter) {
+        self.research.filter = filter;
+        self.research.page = 0;
+        let pages = self.research.visible().div_ceil(32).max(1);
+        self.research.page = self.research.page.min(pages - 1);
+    }
     pub(super) fn research_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
             "call-path" | "entry-points" => {
@@ -70,15 +146,42 @@ impl App {
                 return true;
             }
             "references" => {
+                if self.reader.visible()
+                    && self.reader.chosen_by_user
+                    && let Some(place) = self
+                        .reader
+                        .chosen
+                        .and_then(|i| self.reader.results.rows.get(i))
+                        .map(|r| r.at.clone())
+                {
+                    self.start_references_place(place);
+                    return true;
+                }
                 self.pending
                     .retain(|_, w| !matches!(w, Waiting::References));
                 self.ask("winc/getEditor", json!({"text":true}), Waiting::References);
                 return true;
             }
+            "preview-references" => {
+                if let Some(place) = self.preview.as_ref().map(|v| v.hit.place.clone()) {
+                    self.start_references_place(place);
+                } else {
+                    self.no_symbol();
+                }
+                return true;
+            }
             "report-close" => self.research = Research::default(),
-            "report-prev" => self.research.page = self.research.page.saturating_sub(1),
-            "report-next" if (self.research.page + 1) * 32 < self.research.result.rows.len() => {
-                self.research.page += 1
+            "report-all" => self.set_filter(RefFilter::All),
+            "report-read" => self.set_filter(RefFilter::Read),
+            "report-write" => self.set_filter(RefFilter::Write),
+            "report-both" => self.set_filter(RefFilter::Both),
+            "report-definition" => self.set_filter(RefFilter::Definition),
+            "report-candidate" => self.set_filter(RefFilter::Ambiguous),
+            "report-prev" => {
+                self.research.page = self.research.page.saturating_sub(1);
+            }
+            "report-next" if (self.research.page + 1) * 32 < self.research.visible() => {
+                self.research.page += 1;
             }
             "report-tree" => {
                 if let Some((at, _)) = p["item"]
@@ -94,5 +197,45 @@ impl App {
         }
         self.render();
         true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::references::Access;
+    #[test]
+    fn reference_filters_count_and_select_access_kinds() {
+        let at = |line| Place {
+            path: r"D:\work\x.c".into(),
+            name: "value".into(),
+            line,
+            column: 1,
+        };
+        let report = Report {
+            rows: vec![
+                (at(1), Access::Definition),
+                (at(2), Access::Read),
+                (at(3), Access::Write),
+                (at(4), Access::Both),
+                (at(5), Access::Candidate),
+            ],
+            partial: false,
+            examined: 1,
+        };
+        let mut r = Research {
+            result: report,
+            ..Default::default()
+        };
+        assert_eq!(r.visible(), 5);
+        assert_eq!(r.count(RefFilter::Read), 1);
+        assert_eq!(r.count(RefFilter::Write), 1);
+        assert_eq!(r.count(RefFilter::Both), 1);
+        assert_eq!(r.count(RefFilter::Definition), 1);
+        assert_eq!(r.count(RefFilter::Ambiguous), 1);
+        r.filter = RefFilter::Write;
+        assert_eq!(r.visible(), 1);
+        assert!(r.shows(Access::Write) && !r.shows(Access::Read));
+        r.path = true;
+        assert!(r.shows(Access::Read));
     }
 }

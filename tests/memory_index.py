@@ -55,7 +55,7 @@ def fixture(root):
 
 
 def exercise(exe, base, root, state, rounds, editor):
-    cache = base / "CodeScope" / "indexes"
+    cache = base / "project.codescope"
     highest = 0
     timings = []
     reference = None

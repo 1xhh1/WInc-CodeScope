@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import uuid
 from index_smoke import Peer, Harness, ROOT, put, snapshot, spot
@@ -52,7 +53,10 @@ def verify(h,action,path,line,col):
     h.take("winc/render")
 
 def exercise_tutorial(exe,base,editor):
-    root = ROOT / "demo/macros"
+    root = base / "macros"
+    if root.exists():
+        shutil.rmtree(root)
+    shutil.copytree(ROOT / "demo/macros", root)
     src = root / "app/check.c"
     state = snapshot(1, src, "STATUS")
     with host(base, root, exe, editor) as h:
@@ -91,9 +95,11 @@ def exercise(exe,base,editor):
         assert manifest['main'].get('documents',[])==(['c','cpp'] if editor else [])
         ui = manifest['contributes']
         tab, = [b for b in ui['buttons'] if b['where'] == 'tabBar']
-        assert tab['icon'] == 'winc:layers' and tab['title'] == '%command.panelTooltip%'
+        assert tab['icon'] == 'icons/codescope.svg' and tab['title'] == '%command.panelTooltip%'
+        assert any(p['icon'] == tab['icon'] and p['where'] == 'panel' for p in ui['pages'])
+        assert (exe.parent/tab['icon']).is_file()
         panel, = [m for m in ui['menus'] if m['command'] == tab['command']]
-        assert set(panel['where']) == {'editor', 'selection'} and panel['icon'] == tab['icon']
+        assert set(panel['where']) == {'editor', 'selection'} and panel['icon'] == 'winc:layers'
         keys = {k['key']: k['command'] for k in ui['keybindings']}
         assert keys['ctrl+alt+g'] == keys['ctrl+f9'] == tab['command']
         assert keys['ctrl+alt+d'] == 'main:lh.codescope.definition'
@@ -117,7 +123,7 @@ def exercise(exe,base,editor):
             idle(h)
         start(h,state,"Build index")
         assert not re.search("[一-鿿]",h.screen),h.screen[:240]
-        assert not (base/"CodeScope").exists()
+        assert not (base/"workspace.codescope").exists()
         h.click("reindex")
         h.take("winc/render",lambda _:h.graph and "Index ready" in h.screen and "Expansion preview" in h.screen)
         assert not re.search("[一-鿿]",h.screen)
@@ -177,7 +183,7 @@ def exercise(exe,base,editor):
             h.click("layout")
             h.take("winc/render",lambda _:'"id": "calls"' in h.screen)
             assert not re.search("[一-鿿]",h.screen)
-    cache,=(base/'CodeScope/indexes').glob('*.json')
+    cache=base/'workspace.codescope'/'index.json'
     raw=cache.read_bytes()
     assert b"87U" not in raw and b"return STATUS" not in raw and b"BOARD=2" not in raw
     with host(base,root,exe,editor,locale="zh-CN")as h:
@@ -195,9 +201,10 @@ def exercise(exe,base,editor):
         h.take("winc/render",lambda _:"Expansion preview" in h.screen)
         assert "((t + 1) < 9)" in h.screen
         h.action(state)
-        pick=h.take("winc/showPick")
-        assert len(pick["params"]["items"])==2 and pick["params"]["title"]=="Choose a definition"
-        h.send(id=pick["id"],result=None)
+        h.take("winc/render", lambda _: '"id": "candidate-tree"' in h.screen)
+        assert "Choose a definition" in h.screen and h.screen.count('"detail"') >= 2
+        h.click("candidate-close")
+        h.take("winc/render", lambda _: '"id": "candidate-tree"' not in h.screen)
         h.send("winc/workspaceChanged",{"path":str(base/"empty")})
         h.take("winc/render",lambda _:"Workspace changed" in h.screen)
         assert 'Motor.h' not in h.screen and 'BOARD=2' not in h.screen

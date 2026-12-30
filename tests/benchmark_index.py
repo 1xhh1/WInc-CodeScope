@@ -33,7 +33,12 @@ def measure(exe, base, workspace, expected, check_bar):
         duration = perf_counter() - started
         if check_bar:
             assert bars and samples == sorted(samples)
-        cache, = (base/"CodeScope/indexes").glob("*.json")
+        candidates = list((base / "CodeScope/indexes").glob("*.json")) if (base / "CodeScope/indexes").is_dir() else []
+        sibling = workspace.parent / f"{workspace.name}.codescope" / "index.json"
+        if sibling.is_file():
+            candidates.append(sibling)
+        assert candidates, (base, sibling)
+        cache = max(candidates, key=lambda p: p.stat().st_mtime_ns)
         data = json.loads(cache.read_bytes())
         assert len(data["files"]) == expected and not data["skipped"]
         data["files"].sort()

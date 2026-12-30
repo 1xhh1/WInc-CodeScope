@@ -86,7 +86,7 @@ def tests(exe, base):
     main = put(root,"main.c","int App(){return Leaf();}")
     leaf = put(root,"lib/leaf.c","// NEVER_PERSIST_THIS_COMMENT\nint Leaf(){return 5;}")
     caller = put(root,"caller.c","void Original(){App();}")
-    cache = base/"CodeScope/indexes"
+    cache = base/"project.codescope"
     state = snapshot(1, main, "App")
     old = {"Original","App","Leaf"}
     with session(exe, base, root) as h:

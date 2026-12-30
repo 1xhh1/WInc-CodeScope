@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as tmp:
         panel(h,state,"已读取本地索引")
         h.click("sync-index")
         h.see({"Changed","App","Leaf"},"复用 1")
-        cache, = (base / "CodeScope/indexes").glob("*.json")
+        cache = base / "project.codescope" / "index.json"
         identity = cache.stat()
         h.click("sync-index")
         h.see({"Changed","App","Leaf"},"复用 3")
