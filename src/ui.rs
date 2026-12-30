@@ -1,6 +1,7 @@
 use crate::{
-    app::App,
+    app::{App, Panel},
     diagram::{fit, text_units},
+    index::Folders,
     model::*,
 };
 use serde_json::{Value, json};
@@ -166,8 +167,213 @@ fn trail(app: &App, parent: Option<usize>, depth: usize) -> Vec<Value> {
     out
 }
 
-// Group controls by task. At 256 px seven 28 px icons and six 3 px gaps fit
-// on one line. A Winc text cell takes at least 160 px, so omit it on small docks.
+// Compact buttons measure 28 px in Winc. Wrap before a narrow dock clips
+// the final control, keeping navigation and view actions grouped.
+fn toolbar(app: &App, mut tools: Vec<Value>, out: &mut Vec<Value>) {
+    let width = if app.width == 0 { 640 } else { app.width };
+    let slots = ((width.saturating_sub(6) + 3) / 31).max(1);
+    if tools.len() > slots {
+        let second = tools.split_off(tools.len().div_ceil(2));
+        out.push(strip(tools));
+        out.push(strip(second));
+    } else {
+        out.push(strip(tools));
+    }
+}
+
+fn maximize(app: &App, panel: Panel) -> Value {
+    let l = app.lang;
+    let graph = panel == Panel::Graph;
+    let id = if graph {
+        "maximize-graph"
+    } else {
+        "maximize-details"
+    };
+    if app.panel == panel {
+        tool(
+            id,
+            l.text("Restore split view", "恢复上下分区"),
+            "icons/restore.svg",
+            l.text(
+                "Show the graph and details together.",
+                "同时显示调用关系与下方详情。",
+            ),
+            true,
+        )
+    } else if graph {
+        action(
+            id,
+            l.text("Maximize call graph", "最大化调用关系"),
+            "icons/maximize.svg",
+            l.text(
+                "Use the entire panel for callers and callees.",
+                "只看调用关系，保留锁定和展开状态。",
+            ),
+        )
+    } else {
+        action(
+            id,
+            l.text("Maximize details", "最大化详情"),
+            "icons/maximize.svg",
+            l.text(
+                "Focus on the preview, macros and history.",
+                "只看源码预览、宏、阅读路径和索引。",
+            ),
+        )
+    }
+}
+
+// Winc truncates a checkbox's native caption at 40% of the panel width.
+// Align the boxes on the left and give long names the remainder of the row.
+fn folder_row(app: &App, key: &str, label: &str, tip: &str, checked: bool) -> Value {
+    let width = if app.width == 0 { 640 } else { app.width };
+    let name = fit(label, width.saturating_sub(48) / 8);
+    row(vec![
+        json!({"type":"checkbox","id":format!("folder-{key}"),"tooltip":tip,"value":checked}),
+        json!({"type":"link","id":format!("pickfolder-{key}"),"text":name}),
+    ])
+}
+
+fn folder_picker(app: &App, folders: &Folders) -> Vec<Value> {
+    let l = app.lang;
+    let count = folders.count();
+    let total = folders.options.len();
+    let stamp = folders.generation;
+    let pages = total.div_ceil(Folders::PAGE_SIZE);
+    let valid = folders.all || count > 0;
+    let mut apply = icon(
+        "scope-apply",
+        l.text("Apply without building", "应用范围，稍后手动建索引"),
+        "icons/apply.svg",
+    );
+    let mut build = tool(
+        "scope-build",
+        l.text("Apply and build index", "应用并建立索引"),
+        "icons/database.svg",
+        l.text(
+            "Keep the previous index until this build succeeds.",
+            "完成前保留原索引。",
+        ),
+        valid,
+    );
+    apply["disabled"] = json!(!valid);
+    build["disabled"] = json!(!valid);
+    let mut out = vec![
+        json!({"type":"heading","text":l.text("Index folders","索引范围")}),
+        hint(
+            app.index
+                .root
+                .as_ref()
+                .and_then(|r| r.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        strip(vec![
+            build,
+            apply,
+            icon(
+                "scope-clear",
+                l.text("Clear selection", "清空勾选"),
+                "icons/clear.svg",
+            ),
+            icon("scope-cancel", l.text("Cancel", "取消"), "icons/close.svg"),
+        ]),
+        folder_row(
+            app,
+            &format!("{stamp}-all"),
+            l.text("Entire workspace", "整个工作区"),
+            l.text(
+                "Include root files and future folders",
+                "包括根目录文件和以后新增的目录",
+            ),
+            folders.all,
+        ),
+    ];
+    out.push(hint(if folders.all {
+        localized!(
+            l,
+            "All {total} folders and root files",
+            "全部 {total} 个目录及根目录文件"
+        )
+    } else if !valid {
+        l.text(
+            "Select a folder or the entire workspace.",
+            "请选择目录或勾选整个工作区。",
+        )
+        .into()
+    } else {
+        localized!(
+            l,
+            "{count}/{total} folders · Subfolders included",
+            "已选 {count}/{total} 个目录 · 含子目录"
+        )
+    }));
+    out.push(json!({"type":"separator"}));
+    if total == 0 {
+        out.push(hint(l.text(
+            "No eligible subfolders. Use the entire workspace to index files at the root.",
+            "没有可选子目录。勾选整个工作区可索引根目录文件。",
+        )));
+    }
+    if pages > 1 {
+        out.push(row(vec![
+            icon(
+                "scope-prev",
+                l.text("Previous folders", "上一页目录"),
+                "icons/prev.svg",
+            ),
+            hint(format!("{} / {pages}", folders.page + 1)),
+            icon(
+                "scope-next",
+                l.text("Next folders", "下一页目录"),
+                "icons/next.svg",
+            ),
+        ]));
+    }
+    for (n, name) in folders
+        .options
+        .iter()
+        .enumerate()
+        .skip(folders.page * Folders::PAGE_SIZE)
+        .take(Folders::PAGE_SIZE)
+    {
+        out.push(folder_row(
+            app,
+            &format!("{stamp}-{n}"),
+            name,
+            name,
+            folders.chosen[n],
+        ));
+    }
+    out
+}
+
+fn follow_button(app: &App) -> Value {
+    let lang = app.lang;
+    if app.live {
+        tool(
+            "live",
+            lang.text("Stop following", "停止跟随"),
+            "winc:pause",
+            lang.text(
+                "Cursor tracking is on, even when collapsed.",
+                "正在跟随光标，收起面板仍会继续。",
+            ),
+            true,
+        )
+    } else {
+        action(
+            "live",
+            lang.text("Follow cursor", "跟随光标"),
+            "icons/follow.svg",
+            lang.text(
+                "Keep tracking the cursor until paused, even when collapsed.",
+                "持续跟随光标，收起面板后仍会跟随，直到主动停止。",
+            ),
+        )
+    }
+}
+
 fn graph_controls(app: &App, out: &mut Vec<Value>) {
     let lang = app.lang;
     let mut tools = Vec::new();
@@ -179,7 +385,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         ));
     }
     let center = app.graph.center.as_ref();
-    if app.width >= 445 || center.is_none() && app.width >= 290 {
+    if app.width >= 485 || center.is_none() && app.width >= 312 {
         let title = if app.show_list {
             lang.text("Call list", "调用列表")
         } else {
@@ -189,9 +395,9 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             || title.to_owned(),
             |p| {
                 let available = app.width.saturating_sub(if app.trail.parent().is_some() {
-                    268
+                    308
                 } else {
-                    234
+                    275
                 });
                 if text_units(&p.name) * 8 + 16 < available {
                     p.name.clone()
@@ -265,28 +471,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         },
     ));
     if !app.subscribed {
-        tools.push(if app.live {
-            tool(
-                "live",
-                lang.text("Stop following", "停止跟随"),
-                "winc:pause",
-                lang.text(
-                    "Cursor tracking is on, even when collapsed.",
-                    "正在跟随光标，收起面板仍会继续。",
-                ),
-                true,
-            )
-        } else {
-            action(
-                "live",
-                lang.text("Follow cursor", "跟随光标"),
-                "icons/follow.svg",
-                lang.text(
-                    "Keep tracking the cursor until paused, even when collapsed.",
-                    "持续跟随光标，收起面板后仍会跟随，直到主动停止。",
-                ),
-            )
-        });
+        tools.push(follow_button(app));
     }
     if center.is_some() {
         tools.push(if app.locked {
@@ -312,7 +497,8 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             )
         });
     }
-    out.push(strip(tools));
+    tools.push(maximize(app, Panel::Graph));
+    toolbar(app, tools, out);
 }
 
 // Full status and scope are available on hover. Errors, a pending folder
@@ -390,7 +576,25 @@ fn index_tools(app: &App, items: &mut Vec<Value>) {
 fn index_notice(app: &App, out: &mut Vec<Value>) {
     let i = &app.index;
     let l = app.lang;
-    if !i.complete || i.busy() || i.failed || !i.authorized {
+    if let Some((done, total)) = i.progress() {
+        let fraction = (total > 0).then(|| done as f64 / total as f64);
+        let label = match (done * 100).checked_div(total) {
+            Some(percent) => {
+                let stage = if done == total {
+                    l.text("Saving", "正在保存")
+                } else {
+                    l.text("Indexing", "正在索引")
+                };
+                localized!(
+                    l,
+                    "{stage} · {done}/{total} files   {percent}%",
+                    "{stage} · {done}/{total} 文件   {percent}%"
+                )
+            }
+            None => i.status(),
+        };
+        out.push(json!({"type":"progress","kind":"bar","id":"index-progress","value":fraction,"text":label}));
+    } else if !i.complete || i.failed || !i.authorized {
         out.push(hint(i.status()));
     }
     if i.scope_changed() && !i.busy() {
@@ -422,6 +626,20 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
     let i = &app.index;
     let mut tools = vec![];
     index_tools(app, &mut tools);
+    if app.panel == Panel::Details {
+        if !app.subscribed {
+            tools.push(follow_button(app));
+        }
+        tools.push(action(
+            "refresh",
+            l.text("Refresh", "刷新"),
+            "winc:refresh",
+            l.text(
+                "Read the current cursor position for macros.",
+                "读取当前光标处的宏和编译条件。",
+            ),
+        ));
+    }
     if is_native(app) {
         tools.push(tool(
             "branches",
@@ -513,6 +731,7 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
         l.text("Navigation and index details.", "查看操作和索引说明。"),
         app.show_help,
     ));
+    tools.push(maximize(app, Panel::Details));
     let (files, skipped) = i.file_counts();
     if i.complete && !i.busy() && !i.failed {
         let scope = if i.scope.is_empty() {
@@ -538,7 +757,7 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
         };
         let stats = format!("{via} · {stats}");
         let available = app.width.saturating_sub(tools.len() * 31);
-        let room = if available >= 180 {
+        let room = if available >= 207 {
             available
         } else {
             app.width
@@ -549,30 +768,57 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
         } else {
             stats
         };
-        if available >= 180 {
+        if available >= 207 && text_units(&label) * 8 <= available {
             tools.insert(0, hint(label));
         } else {
             out.push(hint(label));
         }
     }
-    out.push(strip(tools));
+    toolbar(app, tools, out);
 }
 
 pub fn render(app: &App) -> Vec<Value> {
+    if let Some(folders) = &app.folders {
+        return folder_picker(app, folders);
+    }
     let mut out = vec![];
-    graph_controls(app, &mut out);
-    out.push(json!({"type":"separator"}));
-    let needs_setup = !app.index.complete
+    let graph = app.panel != Panel::Details;
+    let details = app.panel != Panel::Graph;
+    if graph {
+        graph_controls(app, &mut out);
+        out.push(json!({"type":"separator"}));
+    }
+    let setup = !app.index.complete
         || app.index.busy()
         || app.index.failed
         || app.index.scope_changed()
         || app.index.old_index()
         || app.index.missing_declarations();
-    if needs_setup {
+    if details && setup {
         utilities(app, &mut out);
         index_notice(app, &mut out);
     }
-    preprocessor(app, &mut out);
+    if graph {
+        if app.panel == Panel::Graph && app.graph_preview {
+            preview(app, &mut out);
+        }
+        graph_content(app, &mut out);
+    }
+    if details {
+        if !setup {
+            if graph {
+                out.push(json!({"type":"separator"}));
+            }
+            utilities(app, &mut out);
+        }
+        preview(app, &mut out);
+        preprocessor(app, &mut out);
+        detail_content(app, &mut out, setup);
+    }
+    out
+}
+
+fn graph_content(app: &App, out: &mut Vec<Value>) {
     if let Some(place) = &app.graph.center {
         if app.show_list {
             let title = fit(&place.name, (app.width.saturating_sub(48) / 8).max(8));
@@ -662,7 +908,8 @@ pub fn render(app: &App) -> Vec<Value> {
             };
             // Keep a short, honest provenance on the graph. An unusual mix
             // (e.g. one empty language-server direction) deserves a full line.
-            if !origin.is_empty()
+            if app.panel != Panel::Graph
+                && !origin.is_empty()
                 && (app.show_help
                     || left != right
                     || !app.index.complete
@@ -674,7 +921,7 @@ pub fn render(app: &App) -> Vec<Value> {
                 out.push(hint(origin));
             }
         }
-        if app.show_help {
+        if app.show_help && app.panel != Panel::Graph {
             if app.compat_040 {
                 out.push(hint(app.lang.text("Winc 0.4.0 opens files in the current process. If the connection fails, check the location and preview.", "Winc 0.4.0 兼容跳转 · 使用当前 Winc 进程打开工作区文件，连接失败时显示位置和预览。")));
             }
@@ -704,7 +951,7 @@ pub fn render(app: &App) -> Vec<Value> {
                 "结果已截断。打开目标函数可继续探索。",
             )));
         }
-    } else if app.inspector.is_none() && !app.show_branches {
+    } else if app.panel == Panel::Graph || app.inspector.is_none() && !app.show_branches {
         let msg = match app.active {
             Some((id, _, _)) if app.docs.contains_key(&id) => {
                 app.lang.text("Choose a function body or a macro name in the editor.", "请在编辑器中选中函数体内的位置或宏名。")
@@ -718,9 +965,22 @@ pub fn render(app: &App) -> Vec<Value> {
             hint(msg),
         ]));
     }
-    if !needs_setup {
-        out.push(json!({"type":"separator"}));
-        utilities(app, &mut out);
+}
+
+fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
+    if app.show_help && is_native(app) {
+        let l = app.lang;
+        out.push(section(vec![
+            json!({"type":"heading", "text":l.text("Inspect a macro","查看宏与条件编译")}),
+            hint(l.text("1. Include the header folder in the index. Place the cursor on a macro name at its use site and refresh.",
+                "1. 将头文件所在目录加入索引。把光标放在宏调用处的名称上，再点击刷新。")),
+            hint(l.text("2. Read the definition and expansion. Select the eye to compare duplicate names. Click a path or press Ctrl+Alt+D to jump.",
+                "2. 对照定义和展开预览。同名时点眼睛逐个比较，点路径或按 Ctrl+Alt+D 跳转。")),
+            hint(l.text("3. Open Defines and enter BOARD=2; -UDEBUG. In #if branches, ✓ means active, − inactive and ? unknown.",
+                "3. 在宏配置里输入 BOARD=2; -UDEBUG。打开 #if 分支，✓ 表示有效，− 表示无效，? 表示条件未知。")),
+            hint(l.text("Flags affect branch analysis only. Check the compiler for the final result.",
+                "配置仅用于条件分支分析。宏展开和实际构建结果请以编译器为准。"))
+        ]));
     }
     if app.show_help && !needs_setup {
         out.push(hint(app.index.status()));
@@ -739,17 +999,18 @@ pub fn render(app: &App) -> Vec<Value> {
             app.lang.text("Only the main workspace is indexed. Unreadable files, non-UTF-8 files and files over 2 MiB are skipped.", "仅扫描主工作区。超过 2 MiB、非 UTF-8 或无法读取的文件会跳过。"),
         ));
     }
-    if let Some(view) = &app.preview {
-        let p = &view.hit.place;
-        out.push(section(vec![
-            row(vec![
-                action("open", app.lang.text("Open source", "打开源码"), "winc:open", app.lang.text("Jump to this source location.", "跳转到预览的源码位置。")),
-                icon("close", app.lang.text("Hide preview", "收起预览"), "icons/close.svg"),
-            ]),
-            json!({"type":"text","mono":true,"text":format!("{}  ·  {}:{}:{}",p.name,p.path,p.line,p.column)}),
-            hint(&view.info),
-            json!({"type":"code","text":view.snippet,"language":view.lang}),
-        ]));
+    if app.panel == Panel::Details
+        && !app.show_trail
+        && app.inspector.is_none()
+        && app.preview.is_none()
+        && !app.show_branches
+        && !app.show_help
+        && !app.show_marks
+    {
+        out.push(hint(app.lang.text(
+            "Open History or refresh on a macro name to inspect it here.",
+            "点击时钟查看阅读路径，或将光标放在宏名上并点击刷新。",
+        )));
     }
     if app.show_trail {
         out.push(row(vec![
@@ -797,7 +1058,41 @@ pub fn render(app: &App) -> Vec<Value> {
         out.push(json!({"type":"tree","id":"trail","items":trail(app,None,0),
             "selected":app.trail.current.map(|i|i.to_string())}));
     }
-    out
+}
+
+fn preview(app: &App, out: &mut Vec<Value>) {
+    let Some(view) = &app.preview else { return };
+    let p = &view.hit.place;
+    let l = app.lang;
+    let mut controls = vec![
+        action(
+            "open",
+            l.text("Open source", "打开源码"),
+            "winc:open",
+            &format!("{}:{}:{}", p.path, p.line, p.column),
+        ),
+        icon(
+            "close",
+            l.text("Hide preview", "收起预览"),
+            "icons/close.svg",
+        ),
+    ];
+    let location = format!("{}  ·  L{}:{}", p.file(), p.line, p.column);
+    if app.width >= 290 {
+        controls.insert(0, hint(fit(&location, app.width.saturating_sub(92) / 8)));
+    }
+    let mut items = vec![
+        json!({"type":"heading","id":"preview-symbol","text":p.name}),
+        strip(controls),
+    ];
+    if app.width < 290 {
+        items.push(hint(location));
+    }
+    items.push(hint(&view.info));
+    if !view.snippet.is_empty() {
+        items.push(json!({"type":"code","text":view.snippet,"language":view.lang}));
+    }
+    out.push(section(items));
 }
 
 fn preprocessor(app: &App, out: &mut Vec<Value>) {

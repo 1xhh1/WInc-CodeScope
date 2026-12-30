@@ -1,10 +1,12 @@
-# CodeScope 0.3.6
+# CodeScope 0.3.7
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
-Hover over an icon for its name and action. To restrict the index, click the folder icon (**Folders**) and enter top-level folders separated by semicolons. Include both headers and implementations. Leave it blank for the entire workspace. Click the database with a plus sign (**Build index**). Once the file count appears below the graph, hover over the database for details. Indexes from 0.3.4 and 0.3.5 can be reused. Click **Rebuild index** if the panel reports missing declarations or macros.
+Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.6. Rebuild if the panel reports missing declarations or macros.
 
 ## Find a function
+
+Use the four-corner button at the end of either toolbar to maximize the call graph or details inside CodeScope. Press it again to restore both sections with the same pin, expanded nodes and preview. An amber pin marks the locked center. A teal accent and a ring around the eye mark the inspected node. The eye opens a source preview with a large function heading.
 
 The top row shows **Callers**, **Both**, **Callees**, **List** or **Graph**, **Refresh graph**, **Follow cursor** and **Lock** in that order. A back arrow appears when you can return to a previous function. Selected icons have a highlighted background. Refresh reads the cursor once. Enable following for continuous updates. Click the pin to unlock a fixed graph.
 
@@ -40,6 +42,6 @@ Arrows run from callers through the current function to callees. Narrow panels s
 
 **Refresh graph** reads the current buffer, including unsaved changes. **Rebuild index** updates cross-file data after source or branch changes. **Stop** cancels the scan and retains the previous index. Collapsing the panel may leave a scan or cursor tracking active. Use **Stop following** when finished.
 
-The single-worker index covers the local workspace, excluding links, common build directories and backup directories. Source files are limited to 2 MiB and UTF-8. A legacy header with ASCII code and non-ASCII comments can also be read. Ambiguity, overloads, indirect calls and build conditions may affect matches. CodeScope stores symbol names, paths, calls and positions under `%LOCALAPPDATA%\CodeScope\indexes`. It never caches source text or edits project files.
+Up to six workers parse files in parallel. The index covers the local workspace, excluding links, common build directories and backup directories. Source files are limited to 2 MiB and UTF-8. A legacy header with ASCII code and non-ASCII comments can also be read. Ambiguity, overloads, indirect calls and build conditions may affect matches. CodeScope stores symbol names, paths, calls and positions under `%LOCALAPPDATA%\CodeScope\indexes`. It never caches source text or edits project files.
 
 Grant workspace access to enable cross-file queries and jumps. On Winc 0.4.0 CodeScope uses the running editor's local file-opening channel to avoid a new-tab crash. If unavailable, it reports the target location. CodeScope neither launches clangd nor changes Winc's language service settings.

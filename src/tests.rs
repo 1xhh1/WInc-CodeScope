@@ -928,24 +928,28 @@ fn ambiguous_definition_does_not_pick_first_and_direct_recursion_is_bounded() {
 
 #[test]
 fn only_user_selected_top_level_folders_can_limit_the_manual_index() {
-    use crate::index::parse_scope;
-    assert_eq!(parse_scope("  ").unwrap(), Vec::<String>::new());
-    assert_eq!(
-        parse_scope("app; HAL；app ; 测试").unwrap(),
-        vec!["app", "HAL", "测试"]
-    );
+    use crate::index::valid_scope;
+    assert!(valid_scope(&[]));
+    assert!(valid_scope(&[
+        "app".into(),
+        "HAL".into(),
+        "测试;目录".into()
+    ]));
+    assert!(!valid_scope(&["app".into(), "App".into()]));
     for invalid in [
+        "",
         ".",
         "..",
         r"..\outside",
         r"C:\project",
         "a/b",
         "a:*",
-        "a;.git",
-        ";",
+        ".git",
+        "build",
+        "target",
         r"\\host",
     ] {
-        assert!(parse_scope(invalid).is_none(), "{invalid}");
+        assert!(!valid_scope(&[invalid.into()]), "{invalid}");
     }
 }
 
@@ -1289,4 +1293,140 @@ fn shortcut_from_middle_end_and_selected_identifier_switches_only_function_names
             assert_eq!(msg["params"]["line"], expected, "{line} {start}");
         }
     }
+}
+
+#[test]
+fn maximize_restore_preserves_graph_selection_and_preview() {
+    use crate::app::Panel;
+    let mut a = ready();
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[]}}));
+    let epoch = a.epoch;
+    a.width = 336;
+    click(&mut a, "lock");
+    click(&mut a, "history");
+    click(&mut a, &format!("peek-{epoch}-0"));
+    let view = |app: &App| serde_json::to_string(&crate::ui::render(app)).unwrap();
+    let split = view(&a);
+    for s in [
+        "maximize-graph",
+        "maximize-details",
+        "preview-symbol",
+        "relationships",
+        "#d99b38",
+        "#20ad99",
+        "trail",
+    ] {
+        assert!(split.contains(s), "{s}");
+    }
+    click(&mut a, "maximize-graph");
+    assert_eq!(a.panel, Panel::Graph);
+    let graph = view(&a);
+    assert!(graph.contains("restore.svg") && graph.contains("relationships"));
+    assert!(
+        !graph.contains("maximize-details")
+            && !graph.contains("preview-symbol")
+            && !graph.contains("\"trail\"")
+    );
+    click(&mut a, "maximize-graph");
+    assert_eq!(split, view(&a));
+    click(&mut a, "maximize-details");
+    let details = view(&a);
+    assert!(!details.contains("relationships") && !details.contains("maximize-graph"));
+    assert!(
+        details.contains("preview-symbol")
+            && details.contains("tick")
+            && details.contains("\"trail\"")
+    );
+    click(&mut a, "maximize-details");
+    assert_eq!(split, view(&a));
+    assert_eq!(a.epoch, epoch);
+    assert!(a.locked);
+    click(&mut a, "maximize-graph");
+    click(&mut a, &format!("peek-{epoch}-root"));
+    assert!(view(&a).contains("preview-symbol"));
+    click(&mut a, "close");
+    assert_eq!(a.panel, Panel::Graph);
+    a.receive(&event("winc/workspaceChanged", json!({})));
+    assert_eq!(a.panel, Panel::Split);
+    assert!(a.preview.is_none());
+}
+
+#[test]
+fn locked_cursor_observation_never_moves_the_pin() {
+    let mut a = ready();
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[]}}));
+    let epoch = a.epoch;
+    a.follow_call = true;
+    click(&mut a, "lock");
+    for (line, col, selection) in [(2, 5, Some(0)), (1, 4, None), (1, 13, Some(0))] {
+        a.active = Some((1, line, col));
+        a.refresh();
+        assert_eq!(a.selected, selection);
+        assert_eq!(a.graph.center.as_ref().unwrap().name, "run");
+        assert_eq!(a.epoch, epoch);
+    }
+}
+
+#[test]
+fn folder_drafts_require_permission_and_are_scoped_to_the_picker() {
+    let root = std::env::temp_dir().join(format!(
+        "codescope-folders-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    for name in [
+        "build",
+        "target",
+        ".git",
+        "_backup_old",
+        "测试;目录",
+        "core",
+    ] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    for i in 0..13 {
+        std::fs::create_dir(root.join(format!("unit_{i:02}"))).unwrap();
+    }
+    let mut a = App::default();
+    a.opened = true;
+    a.index.set_root(Some(root.clone()));
+    click(&mut a, "scope");
+    assert!(a.folders.is_none());
+    a.index.authorized = true;
+    click(&mut a, "scope");
+    let first = a.folders.as_ref().unwrap();
+    assert_eq!(first.options.len(), 15);
+    assert!(first.all && first.count() == 15);
+    let stale = format!("folder-{}-0", first.generation);
+    click(&mut a, "scope-clear");
+    click(&mut a, "scope-apply");
+    assert!(a.folders.is_some());
+    click(&mut a, "scope-next");
+    let page = a.folders.as_ref().unwrap();
+    assert_eq!(page.page, 1);
+    let i = page.options.iter().position(|s| s == "测试;目录").unwrap();
+    let action = format!("pickfolder-{}-{i}", page.generation);
+    click(&mut a, &action);
+    click(&mut a, "scope-apply");
+    assert_eq!(a.index.scope, ["测试;目录"]);
+    assert!(!a.index.busy());
+    click(&mut a, "scope");
+    a.receive(&event(
+        "winc/change",
+        json!({"id":stale,"property":"value","value":true,"page":"explore"}),
+    ));
+    assert_eq!(a.folders.as_ref().unwrap().count(), 1);
+    click(&mut a, "scope-clear");
+    click(&mut a, "scope-cancel");
+    assert_eq!(a.index.scope, ["测试;目录"]);
+    click(&mut a, "scope");
+    a.receive(&event("winc/workspaceChanged", json!({})));
+    assert!(a.folders.is_none() && a.index.scope.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

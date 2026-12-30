@@ -1,4 +1,4 @@
-use crate::index::{Index, local_root};
+use crate::index::{Folders, Index, local_root};
 use crate::model::*;
 use crate::preproc::{Branches, Inspector};
 use crate::source::*;
@@ -23,7 +23,6 @@ struct Query {
 enum Waiting {
     Watch,
     Unwatch,
-    Scope,
     Defines,
     Editor,
     Mark,
@@ -36,8 +35,21 @@ enum Waiting {
     Jump(Hit, Instant),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Panel {
+    #[default]
+    Split,
+    Graph,
+    Details,
+}
+
 #[derive(Default)]
 pub struct App {
+    pub panel: Panel,
+    pub graph_preview: bool,
+    observed_at: Option<(u64, usize, usize)>,
+    pub folders: Option<Folders>,
+    folder_generation: u64,
     pub lang: crate::locale::Lang,
     pub inspector: Option<Inspector>,
     pub branches: Option<Branches>,
@@ -111,7 +123,6 @@ impl App {
             | Waiting::Editor
             | Waiting::Watch
             | Waiting::Unwatch
-            | Waiting::Scope
             | Waiting::Defines
             | Waiting::Definition { .. }
             | Waiting::Pick(_) => true,
@@ -158,6 +169,9 @@ impl App {
         self.send("winc/watchSelection", json!({"enabled":true}));
     }
     fn workspace(&mut self, p: &Value) {
+        self.panel = Panel::Split;
+        self.observed_at = None;
+        self.folders = None;
         self.index.set_root(local_root(p));
         self.index.lang = self.lang;
         self.defines.clear();
@@ -445,6 +459,7 @@ impl App {
             }
             "winc/pageClosed" if self.opened => {
                 self.opened = false;
+                self.folders = None;
                 self.clear_tint();
                 self.inspector = None;
                 self.inspected_at = None;
@@ -460,11 +475,19 @@ impl App {
                 self.active = None;
                 self.selection_revision = None;
                 self.snapshot_needed = false;
-                self.pending.retain(|_, w| {
-                    !matches!(w, Waiting::Editor | Waiting::Scope | Waiting::Defines)
-                });
+                self.pending
+                    .retain(|_, w| !matches!(w, Waiting::Editor | Waiting::Defines));
                 self.stop_semantic();
                 self.cancel(false);
+            }
+            "winc/change" if self.opened && p["page"] == "explore" && p["property"] == "value" => {
+                if let (Some(folders), Some(id), Some(value)) =
+                    (&mut self.folders, p["id"].as_str(), p["value"].as_bool())
+                    && let Some(key) = id.strip_prefix("folder-")
+                    && folders.change(key, Some(value))
+                {
+                    self.render();
+                }
             }
             "winc/click" | "winc/activate" if self.opened => self.click(p),
             "winc/action" if p["action"] == "mark" => self.ask_mark(),
@@ -528,6 +551,8 @@ impl App {
         self.parse_dirty();
         let changed = self.inspect_macros(None, force);
         let search = self.index.search(&self.docs);
+        let cursor_changed = self.locked && self.active != self.observed_at;
+        self.observed_at = self.active;
         let place = if self.locked {
             self.graph
                 .center
@@ -551,7 +576,11 @@ impl App {
             })
         };
         if !force && self.graph.center == place {
-            if changed {
+            let before = self.selected;
+            if cursor_changed && self.preview.is_none() && self.chooser.is_none() {
+                self.observe_cursor();
+            }
+            if changed || self.selected != before {
                 self.render();
             }
             return;
@@ -567,7 +596,40 @@ impl App {
             self.trail.visit(&center);
         }
         self.start_query(center, None, false);
+        if self.locked {
+            self.observe_cursor();
+        }
         self.render();
+    }
+    // While pinned, follow the inspected symbol without re-centering the graph.
+    fn observe_cursor(&mut self) {
+        self.selected = self.active.and_then(|(id, line, column)| {
+            let doc = self.docs.get(&id)?;
+            let f = doc.enclosing(line, column)?;
+            let nodes = &self.graph.nodes;
+            if self.follow_call
+                && let Some(site) = f.calls.iter().find(|p| {
+                    p.line == line
+                        && (p.column..=p.column + p.name.chars().count()).contains(&column)
+                })
+            {
+                if let Some(i) = nodes
+                    .iter()
+                    .position(|n| n.dir == Direction::Out && n.sites.iter().any(|s| s.same(site)))
+                {
+                    return Some(i);
+                }
+                if let [def] = self.index.search(&self.docs).definitions(site).as_slice()
+                    && !self.graph.center.as_ref().is_some_and(|p| p.same(def))
+                {
+                    return nodes.iter().position(|n| n.hit.place.same(def));
+                }
+            }
+            if self.graph.center.as_ref().is_some_and(|p| p.same(&f.place)) {
+                return None;
+            }
+            nodes.iter().position(|n| n.hit.place.same(&f.place))
+        });
     }
     fn directions(&self, q: &Query) -> Vec<Direction> {
         q.parent
@@ -845,20 +907,6 @@ impl App {
                         self.render();
                     } else {
                         self.send("winc/notify",json!({"message":self.lang.text("Use NAME, NAME=number or -UNAME. Separate entries with spaces or semicolons.","请输入 NAME、NAME=数值 或 -UNAME，用空格或分号分隔。")}));
-                    }
-                }
-                return;
-            }
-            Waiting::Scope => {
-                if self.opened
-                    && !self.index.busy()
-                    && let Some(value) = r["value"].as_str()
-                {
-                    if let Some(scope) = crate::index::parse_scope(value) {
-                        self.index.scope = scope;
-                        self.render();
-                    } else {
-                        self.send("winc/notify",json!({"message":self.lang.text("Enter top-level folders separated by semicolons. Leave blank for all.", "请输入工程下的一级目录名，用分号分隔。留空表示整个工程。")}));
                     }
                 }
                 return;
@@ -1313,6 +1361,7 @@ impl App {
                 Waiting::Read,
             );
         }
+        self.graph_preview = self.panel == Panel::Graph;
         self.preview = Some(view);
         self.render();
     }
@@ -1399,6 +1448,38 @@ impl App {
     fn click(&mut self, p: &Value) {
         self.cancel_navigation();
         let id = p["id"].as_str().unwrap_or_default();
+        if let Some(folders) = &mut self.folders {
+            if let Some(key) = id.strip_prefix("pickfolder-") {
+                if folders.change(key, None) {
+                    self.render();
+                }
+                return;
+            }
+            match id {
+                "scope-cancel" => self.folders = None,
+                "scope-clear" => {
+                    folders.chosen.fill(false);
+                    folders.all = false;
+                }
+                "scope-prev" => folders.page = folders.page.saturating_sub(1),
+                "scope-next" if (folders.page + 1) * Folders::PAGE_SIZE < folders.options.len() => {
+                    folders.page += 1
+                }
+                "scope-apply" | "scope-build" if self.index.authorized && !self.index.busy() => {
+                    let Some(scope) = folders.selection() else {
+                        return;
+                    };
+                    self.index.scope = scope;
+                    self.folders = None;
+                    if id == "scope-build" {
+                        self.index.start();
+                    }
+                }
+                _ => return,
+            }
+            self.render();
+            return;
+        }
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
@@ -1461,10 +1542,10 @@ impl App {
                         } else {
                             &self.graph.nodes[i].alternatives
                         };
+                        self.selected = Some(i);
                         if let [place] = choices.as_slice() {
                             self.open_hit(Hit::local(place.clone()));
                         } else if !choices.is_empty() {
-                            self.selected = Some(i);
                             self.chooser = Some((i, action == "site"));
                             self.render();
                         }
@@ -1512,9 +1593,37 @@ impl App {
                 self.chooser = None;
                 self.render();
             }
+            "maximize-graph" | "maximize-details" => {
+                let target = if id == "maximize-graph" {
+                    Panel::Graph
+                } else {
+                    Panel::Details
+                };
+                self.graph_preview = false;
+                if target == Panel::Details
+                    && self.panel != target
+                    && self.preview.is_none()
+                    && self.inspector.is_none()
+                    && !self.show_branches
+                    && !self.show_help
+                    && !self.trail.items.is_empty()
+                {
+                    self.show_trail = true;
+                }
+                self.panel = if self.panel == target {
+                    Panel::Split
+                } else {
+                    target
+                };
+                self.render();
+            }
             "scope" if self.index.authorized && !self.index.busy() => {
-                self.ask("winc/showInput",json!({"title":self.lang.text("Top-level folders separated by semicolons. Leave blank for all.", "索引范围 · 一级目录名用分号分隔，留空为整个工程"),
-                    "value":self.index.scope.join(";"),"placeholder":self.lang.text("e.g. app;drivers", "例如 app;drivers")}), Waiting::Scope);
+                self.folder_generation = self.folder_generation.wrapping_add(1);
+                self.folders = self.index.folders(self.folder_generation);
+                if self.folders.is_none() {
+                    self.send("winc/notify", json!({"message":self.lang.text("Cannot list workspace folders. Check access and try again.", "无法列出工作区目录，请检查权限后重试。")}));
+                }
+                self.render();
             }
             "reindex" if self.index.authorized && !self.index.busy() => {
                 self.index.start();

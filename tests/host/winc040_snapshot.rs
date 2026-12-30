@@ -61,6 +61,9 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
     std::fs::write(&target, callee_text).unwrap();
     std::fs::write(&caller, caller_text).unwrap();
     if controls {
+        for name in ["Application", "Drivers", "Libraries", "测试", "build"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
         std::fs::write(
             dir.join("adc.c"),
             "void set_channel(void) {}\nvoid start_conversion(void) {}\nvoid wait_ready(void) {}\n",
@@ -362,8 +365,19 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             draw_ready(&mut app);
             settle_icons(&mut app);
             for id in [
-                "refresh", "reindex", "scope", "live", "branches", "defines", "lock", "layout",
-                "incoming", "outgoing", "both",
+                "refresh",
+                "reindex",
+                "scope",
+                "live",
+                "branches",
+                "defines",
+                "lock",
+                "layout",
+                "incoming",
+                "outgoing",
+                "both",
+                "maximize-graph",
+                "maximize-details",
             ] {
                 button(&app, id);
             }
@@ -538,6 +552,147 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             if width == 256 {
                 continue;
             }
+            if width == 594 || width == 336 || width == 400 {
+                let action = |name: &str| {
+                    notification(
+                        "winc/click",
+                        Json::object([("page", text("explore")), ("id", text(name))]),
+                    )
+                };
+                macro_rules! update {
+                    () => {{
+                        let body = rx.recv_timeout(limit).unwrap();
+                        assert!(body.contains("winc/render"), "{body}");
+                        app.codescope_message(plugin, &body);
+                        if body.contains("relationships") {
+                            draw_ready(&mut app);
+                        }
+                        settle_icons(&mut app);
+                        body
+                    }};
+                }
+                macro_rules! press {
+                    ($key:expr) => {{
+                        app.code_fake_sent(plugin);
+                        let pos = button(&app, $key);
+                        click(&mut app, pos);
+                        let event = app
+                            .code_fake_sent(plugin)
+                            .into_iter()
+                            .find(|msg| msg.contains("winc/click") && msg.contains($key))
+                            .unwrap();
+                        send(&event);
+                        app.on_mouse_move(0., 0.);
+                        update!()
+                    }};
+                }
+                let only_graph = press!("maximize-graph");
+                assert!(
+                    !only_graph.contains("maximize-details")
+                        && only_graph.contains("relationships")
+                );
+                save(&app, &format!("graph-only-{locale}-{width}"));
+                assert!(press!("maximize-graph").contains("maximize-details"));
+                if width == 594 || width == 336 {
+                    let folders = press!("scope");
+                    assert!(folders.contains("Application") && folders.contains("Drivers"));
+                    assert!(!folders.contains("\"tooltip\":\"build\""));
+                    let (rect, id) = app
+                        .hits
+                        .plugin_page
+                        .iter()
+                        .find(|(_, hit)| hit.id.starts_with("folder-") && hit.id.ends_with("-0"))
+                        .map(|(r, hit)| (*r, hit.id.to_string()))
+                        .expect("folder checkbox not painted");
+                    app.code_fake_sent(plugin);
+                    click(&mut app, (rect.x + 9., rect.y + rect.h / 2.));
+                    app.flush_page_inputs();
+                    let change = app
+                        .code_fake_sent(plugin)
+                        .into_iter()
+                        .find(|m| m.contains("winc/change") && m.contains(&id))
+                        .expect("checkbox must change");
+                    send(&change);
+                    let selection = update!();
+                    assert!(selection.contains("\"value\":false"));
+                    save(&app, &format!("folders-{locale}-{width}"));
+                    let (rect, id) = app
+                        .hits
+                        .plugin_page
+                        .iter()
+                        .find(|(_, hit)| {
+                            hit.id.starts_with("pickfolder-") && hit.id.ends_with("-0")
+                        })
+                        .map(|(r, hit)| (*r, hit.id.to_string()))
+                        .expect("folder name not painted");
+                    app.code_fake_sent(plugin);
+                    click(&mut app, (rect.x + rect.w / 2., rect.y + rect.h / 2.));
+                    let event = app
+                        .code_fake_sent(plugin)
+                        .into_iter()
+                        .find(|s| s.contains("winc/click") && s.contains(&id))
+                        .unwrap();
+                    send(&event);
+                    let checked = update!();
+                    assert_ne!(selection, checked);
+                    assert_eq!(
+                        checked.matches("\"value\":true").count(),
+                        selection.matches("\"value\":true").count() + 1
+                    );
+                    assert!(press!("scope-cancel").contains("relationships"));
+                }
+                send(&action("lock"));
+                update!();
+                let image = &app.hits.page_images[0];
+                let eye = image
+                    .spots
+                    .iter()
+                    .find(|s| {
+                        s.id.as_deref().is_some_and(|s| s.starts_with("peek-"))
+                            && s.tip.as_deref().is_some_and(|t| t.contains("on_change"))
+                    })
+                    .unwrap();
+                let point = (
+                    image.rect.x + (eye.x as f32 + eye.w as f32 / 2.) * image.scale,
+                    image.rect.y + (eye.y as f32 + eye.h as f32 / 2.) * image.scale,
+                );
+                app.code_fake_sent(plugin);
+                click(&mut app, point);
+                let msg = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|m| m.contains("winc/click") && m.contains("peek-"))
+                    .unwrap();
+                send(&msg);
+                let req = Json::parse(&rx.recv_timeout(limit).unwrap()).unwrap();
+                assert_eq!(req.get("method"), Some(&text("winc/readFile")));
+                send(
+                    &Json::object([
+                        ("jsonrpc", text("2.0")),
+                        ("id", req.get("id").unwrap().clone()),
+                        ("result", Json::object([("text", text(caller_text))])),
+                    ])
+                    .compact(),
+                );
+                update!();
+                let preview = update!();
+                assert!(preview.contains("preview-symbol") && preview.contains("void on_change"));
+                app.on_mouse_move(0., 0.);
+                settle_icons(&mut app);
+                save(&app, &format!("inspect-{locale}-{width}"));
+                let only_details = press!("maximize-details");
+                assert!(
+                    !only_details.contains("relationships")
+                        && only_details.contains("preview-symbol")
+                );
+                save(&app, &format!("details-only-{locale}-{width}"));
+                assert!(press!("maximize-details").contains("relationships"));
+                send(&action("close"));
+                update!();
+                send(&action("lock"));
+                update!();
+                update!();
+            }
             let mut locked = false;
             let mut ids = vec!["incoming", "outgoing", "both", "layout", "layout"];
             // Long graphs scroll in narrow panels. Exercise the footer on the wide page.
@@ -596,6 +751,40 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                     save(&app, &format!("history-{locale}-{width}"));
                 }
             }
+        }
+        // Optional larger fixture for capturing real in-progress frames, isolated
+        // from the small graph whose exact positions are asserted above.
+        if zh && std::env::var_os("CODESCOPE_CAPTURE_PROGRESS").is_some() {
+            let dir_src = dir.join("Application");
+            for file in 0..96 {
+                let body: String = (0..720).map(|n|format!(
+                    "static int sense_{file}_{n}(int x) {{ return x > 42 ? adjust_{n}(x + 1) : fallback_{n}(x); }}\n"
+                )).collect();
+                std::fs::write(dir_src.join(format!("unit{file}.c")), body).unwrap();
+            }
+            send(&notification(
+                "winc/click",
+                Json::object([("page", text("explore")), ("id", text("reindex"))]),
+            ));
+            let mut saved = false;
+            loop {
+                let body = rx.recv_timeout(limit).unwrap();
+                if body.contains("工程索引完成") && !body.contains("index-progress") {
+                    break;
+                }
+                if !saved
+                    && body.contains("index-progress")
+                    && body.contains('%')
+                    && !body.contains("100%")
+                {
+                    app.codescope_message(plugin, &body);
+                    draw_ready(&mut app);
+                    settle_icons(&mut app);
+                    save(&app, "progress");
+                    saved = true;
+                }
+            }
+            assert!(saved, "index completed before the capture");
         }
         send(&notification("winc/exit", Json::Null));
         assert!(child.wait().unwrap().success());

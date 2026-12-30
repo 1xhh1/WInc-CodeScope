@@ -12,6 +12,9 @@ const PEEK_W: i32 = 27;
 const FOLD_W: i32 = 27;
 const INK: &str = "currentColor";
 const ACCENT: &str = "#429aca";
+// Use shape as well as hue. Text always inherits the host's theme contrast.
+const PINNED: &str = "#d99b38";
+const INSPECTING: &str = "#20ad99";
 
 #[derive(Clone, Copy)]
 struct Rect {
@@ -128,15 +131,26 @@ impl Drawing {
         let suffix = format!("{}-{key}", self.epoch);
         let root = idx.is_none();
         let chosen = idx.is_some() && app.selected == idx;
-        let (fill, opacity, edge, stroke_alpha) = if root {
-            (ACCENT, 0.15, ACCENT, 1.0)
+        let pinned = root && app.locked;
+        let (fill, opacity, stroke_alpha) = if pinned {
+            (PINNED, 0.15, 0.94)
+        } else if root {
+            (ACCENT, 0.14, 0.95)
         } else if chosen {
-            (ACCENT, 0.08, ACCENT, 0.84)
+            (INSPECTING, 0.14, 0.95)
         } else {
-            (INK, 0.052, INK, 0.16)
+            (INK, 0.045, 0.17)
         };
-        write!(self.svg,r#"<rect x="{x}" y="{y}" width="{w}" height="{NODE}" rx="6" fill="{fill}" fill-opacity="{opacity}" stroke="{edge}" stroke-opacity="{stroke_alpha}"/>"#).unwrap();
-
+        write!(self.svg,r#"<rect x="{x}" y="{y}" width="{w}" height="{NODE}" rx="6" fill="{fill}" fill-opacity="{opacity}" stroke="{fill}" stroke-opacity="{stroke_alpha}"/>"#).unwrap();
+        if pinned || chosen {
+            let (sx, sy) = (x + 3, y + 9);
+            let length = NODE - 18;
+            write!(
+                self.svg,
+                r#"<rect x="{sx}" y="{sy}" width="3" height="{length}" rx="1.5" fill="{fill}"/>"#
+            )
+            .unwrap();
+        }
         let bottom = y + NAME_H;
         let fy = bottom + FOOT_H / 2 - 2;
         let mut right = x + w;
@@ -198,7 +212,13 @@ impl Drawing {
         } else {
             format!("{note} · L{}", place.line)
         };
-        let pad = if w < 160 { 8 } else { 10 };
+        let pad = if pinned || chosen {
+            12
+        } else if w < 160 {
+            8
+        } else {
+            10
+        };
         let (size, name) = name_label(&place.name, w - 2 * pad);
         let weight = if root || chosen { "bold" } else { "normal" };
         write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" font-size="{size}" font-weight="{weight}" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,y+23,escape(&name)).unwrap();
@@ -208,6 +228,15 @@ impl Drawing {
         write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" fill-opacity="0.82" font-size="12" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,fy+4,escape(&sub)).unwrap();
         let ex = right + PEEK_W / 2 - 1;
         let ey = fy;
+        if chosen
+            || (root
+                && app
+                    .preview
+                    .as_ref()
+                    .is_some_and(|v| v.hit.place.same(place)))
+        {
+            write!(self.svg,r#"<circle cx="{ex}" cy="{ey}" r="10" fill="{INSPECTING}" fill-opacity="0.28" stroke="{INSPECTING}" stroke-width="1.3"/>"#).unwrap();
+        }
         write!(self.svg,r#"<g opacity="0.73"><path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}"/></g>"#,ex-7).unwrap();
         self.spot(
             format!("peek-{suffix}"),
@@ -706,9 +735,14 @@ pub fn render(app: &App, place: &Place) -> Value {
         left.paint(&mut d, app, a, center, wide);
         right.paint(&mut d, app, b, center, wide);
     }
+    let baseline = if wide { 21 } else { center.y - 13 };
+    if app.locked {
+        let (px, py) = (center.x + 2, baseline - 11);
+        write!(d.svg, r#"<path d="M{px} {py}h8m-7 0v5l-3 3h12l-3 -3v-5m-3 8v4" fill="none" stroke="{PINNED}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>"#).unwrap();
+    }
     d.heading(
-        center.x,
-        if wide { 21 } else { center.y - 13 },
+        center.x + if app.locked { 18 } else { 0 },
+        baseline,
         INK,
         if app.locked {
             app.lang.text("Locked", "已锁定")

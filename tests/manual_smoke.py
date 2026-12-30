@@ -167,7 +167,10 @@ def tests(exe, base):
         h.rebuild()
         h.see({"App","Leaf"})
         assert json.loads(file.read_bytes())["scope"]==["lib"]
+        # Simulate a directory disappearing after the confirmed selection.
+        (root/"missing").mkdir()
         h.scope("missing")
+        (root/"missing").rmdir()
         h.click("reindex")
         h.see({"App","Leaf"},"保留原索引")
     with session(exe,base,root) as h:

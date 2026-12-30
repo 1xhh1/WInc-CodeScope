@@ -78,9 +78,23 @@ class Harness:
 
     def scope(self, value):
         self.click("scope")
-        req = self.take("winc/showInput")
-        self.send(id=req["id"], result={"value":value})
-        self.take("winc/render", lambda _: not value or "、".join(value.split(";")) in self.screen)
+        def view():
+            return self.take("winc/render", lambda _: '"scope-apply"' in self.screen)["params"]["nodes"]
+        def change(node, checked):
+            self.send("winc/change", dict(page="explore", id=node["id"], property="value", value=checked))
+            return view()
+        nodes = view()
+        all_box, *folders = [child for n in nodes for child in n.get("children", []) if child["type"] == "checkbox"]
+        if value:
+            self.click("scope-clear")
+            view()
+            for name in value.split(";"):
+                target, = (n for n in folders if n["tooltip"] == name)
+                change(target, True)
+        else:
+            change(all_box, True)
+        self.click("scope-apply")
+        self.take("winc/render", lambda _: '"scope-apply"' not in self.screen)
 
     def rebuild(self):
         self.click("reindex")

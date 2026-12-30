@@ -78,7 +78,7 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
     if !matches!(saved.format, 1..=FORMAT) || saved.root != root_key {
         return Err(invalid());
     }
-    if parse_scope(&saved.scope.join(";")).as_ref() != Some(&saved.scope) {
+    if !valid_scope(&saved.scope) {
         return Err(invalid());
     }
     let mut table = Catalog {

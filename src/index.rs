@@ -119,6 +119,7 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
 // completed replacement is accepted. Only the explicit build action calls walk.
 #[derive(Default)]
 struct Progress {
+    discovered: AtomicUsize,
     total: AtomicUsize,
     parsed: AtomicUsize,
 }
@@ -135,32 +136,85 @@ impl Drop for Scan {
 
 // Restrict scans to explicitly selected top-level directories. Never follow
 // junctions or let an absolute component replace the workspace root.
-pub fn parse_scope(input: &str) -> Option<Vec<String>> {
-    let mut folders = Vec::<String>::new();
-    for name in input
-        .split([';', '；'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if name.contains([
+fn valid_folder(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains([
             '/', '\\', ':', '\0', '\r', '\n', '*', '?', '"', '<', '>', '|',
-        ]) || name.ends_with('.')
-            || ignored(name.as_ref())
-            || name.len() > 255
-            || folders.len() >= 40
-        {
-            return None;
-        }
-        if !folders.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            folders.push(name.to_owned());
-        }
+        ])
+        && !name.ends_with(['.', ' '])
+        && !ignored(name.as_ref())
+        && name.encode_utf16().count() <= 255
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+pub(super) fn valid_scope(names: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .all(|s| valid_folder(s) && seen.insert(s.to_ascii_lowercase()))
+}
+
+pub struct Folders {
+    pub options: Vec<String>,
+    pub chosen: Vec<bool>,
+    pub all: bool,
+    pub page: usize,
+    pub generation: u64,
+}
+
+impl Folders {
+    pub const PAGE_SIZE: usize = 12;
+    pub fn count(&self) -> usize {
+        self.chosen.iter().filter(|&&v| v).count()
     }
-    if folders.is_empty() && !input.trim().is_empty() {
+    pub fn change(&mut self, key: &str, value: Option<bool>) -> bool {
+        let Some((stamp, key)) = key.split_once('-') else {
+            return false;
+        };
+        if stamp.parse::<u64>().ok() != Some(self.generation) {
+            return false;
+        }
+        if key == "all" {
+            self.all = value.unwrap_or(!self.all);
+            self.chosen.fill(self.all);
+        } else if let Some(slot) = key
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| self.chosen.get_mut(i))
+        {
+            *slot = value.unwrap_or(!*slot);
+            self.all = false;
+        } else {
+            return false;
+        }
+        true
+    }
+    pub fn selection(&self) -> Option<Vec<String>> {
+        if self.all {
+            return Some(Vec::new());
+        }
+        let selected: Vec<_> = self
+            .options
+            .iter()
+            .zip(&self.chosen)
+            .filter(|(_, yes)| **yes)
+            .map(|(name, _)| name.clone())
+            .collect();
+        (!selected.is_empty()).then_some(selected)
+    }
+}
+
+fn walk(
+    root: &Path,
+    scope: &[String],
+    stop: &AtomicBool,
+    progress: &Progress,
+) -> Option<(Vec<PathBuf>, usize)> {
+    if !valid_scope(scope) {
         return None;
     }
-    Some(folders)
-}
-fn walk(root: &Path, scope: &[String], stop: &AtomicBool) -> Option<(Vec<PathBuf>, usize)> {
     let mut dirs = vec![];
     if scope.is_empty() {
         dirs.push(root.to_owned());
@@ -207,6 +261,7 @@ fn walk(root: &Path, scope: &[String], stop: &AtomicBool) -> Option<(Vec<PathBuf
                 }
             } else if meta.is_file() && language(&entry.path()).is_some() {
                 files.push(entry.path());
+                progress.discovered.store(files.len(), Ordering::Relaxed);
             }
         }
     }
@@ -220,27 +275,61 @@ fn build(
     progress: &Progress,
 ) -> Option<(Catalog, cache::Pending)> {
     let real = root.canonicalize().ok()?;
-    let (files, skipped) = walk(root, &scope, stop)?;
+    let (files, skipped) = walk(root, &scope, stop, progress)?;
     progress.total.store(files.len(), Ordering::Relaxed);
     let mut catalog = Catalog {
         scope,
         skipped,
         ..Default::default()
     };
-    for path in files {
-        if stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        let parsed = fs::symlink_metadata(&path)
+    // Bounded queue keeps full source buffers local to a worker. Only the
+    // coordinator mutates the catalog and commits a completed snapshot.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, 6)
+        .min(files.len().div_ceil(8).max(1));
+    let next = AtomicUsize::new(0);
+    let parse = |path: &Path| {
+        let doc = fs::symlink_metadata(path)
             .ok()
-            .and_then(|m| parse_file(&path, &real, &m));
-        if let Some(doc) = parsed {
-            catalog.insert(&doc.path, doc.functions, doc.macros, doc.declarations);
-        } else {
-            catalog.skipped += 1;
+            .and_then(|m| parse_file(path, &real, &m))?;
+        Some((doc.path, doc.functions, doc.macros, doc.declarations))
+    };
+    let (tx, rx) = mpsc::sync_channel(workers * 2);
+    std::thread::scope(|pool| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let paths = &files;
+            std::thread::Builder::new()
+                .spawn_scoped(pool, move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        if tx.send(parse(path)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
         }
-        progress.parsed.fetch_add(1, Ordering::Relaxed);
-    }
+        drop(tx);
+        for result in rx {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some((path, functions, macros, declarations)) = result {
+                catalog.insert(&path, functions, macros, declarations);
+            } else {
+                catalog.skipped += 1;
+            }
+            progress.parsed.fetch_add(1, Ordering::Relaxed);
+        }
+        (progress.parsed.load(Ordering::Relaxed) == files.len() && !stop.load(Ordering::Relaxed))
+            .then_some(())
+    })?;
     let pending = cache::prepare(root, &catalog, stop).ok()?;
     Some((catalog, pending))
 }
@@ -355,6 +444,44 @@ impl Index {
             ..Self::default()
         };
     }
+    // Enumerate one authorized level only, on explicit user request.
+    pub fn folders(&self, generation: u64) -> Option<Folders> {
+        let root = self
+            .root
+            .as_ref()
+            .filter(|_| self.authorized && !self.denied && !self.waiting && !self.busy())?;
+        let mut options = Vec::new();
+        for entry in fs::read_dir(root).ok()?.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir()
+                && !linked(&meta)
+                && let Ok(name) = entry.file_name().into_string()
+                && valid_folder(&name)
+            {
+                options.push(name);
+            }
+        }
+        options.sort_by_cached_key(|s| s.to_lowercase());
+        let all = self.scope.is_empty();
+        let saved: HashSet<_> = self.scope.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let chosen = options
+            .iter()
+            .map(|s| all || saved.contains(&s.to_ascii_lowercase()))
+            .collect();
+        Some(Folders {
+            options,
+            chosen,
+            all,
+            page: 0,
+            generation,
+        })
+    }
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        let p = &self.scan.as_ref()?.progress;
+        let done = p.parsed.load(Ordering::Relaxed);
+        let total = p.total.load(Ordering::Relaxed);
+        Some((done.min(total), total))
+    }
     pub fn busy(&self) -> bool {
         self.scan.is_some()
     }
@@ -421,7 +548,7 @@ impl Index {
         let Some(scan) = &self.scan else { return false };
         let result = match scan.rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
-                self.due = Some(Instant::now() + Duration::from_millis(250));
+                self.due = Some(Instant::now() + Duration::from_millis(140));
                 return false;
             }
             Ok(result) => result,
@@ -478,13 +605,23 @@ impl Index {
                 )
                 .into();
         }
-        if let Some(scan) = &self.scan {
-            let total = scan.progress.total.load(Ordering::Relaxed);
-            let done = scan.progress.parsed.load(Ordering::Relaxed);
+        if let Some((done, total)) = self.progress() {
             return if total == 0 {
-                lang.text("Listing files…", "正在列出工程文件…").into()
+                let found = self
+                    .scan
+                    .as_ref()
+                    .map_or(0, |s| s.progress.discovered.load(Ordering::Relaxed));
+                localized!(
+                    lang,
+                    "Listing files… · {found} found",
+                    "正在列出工程文件… · 已找到 {found} 个"
+                )
             } else if total == done {
-                lang.text("Saving index…", "正在保存索引…").into()
+                localized!(
+                    lang,
+                    "Saving index · {done}/{total} files",
+                    "正在保存索引 · {done}/{total} 文件"
+                )
             } else {
                 localized!(
                     lang,

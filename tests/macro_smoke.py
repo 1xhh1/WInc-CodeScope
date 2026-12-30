@@ -51,6 +51,35 @@ def verify(h,action,path,line,col):
     check(q,path,line,col)
     h.take("winc/render")
 
+def exercise_tutorial(exe,base,editor):
+    root = ROOT / "demo/macros"
+    src = root / "app/check.c"
+    state = snapshot(1, src, "STATUS")
+    with host(base, root, exe, editor) as h:
+        start(h, state, "Build index")
+        h.scope("app;include")
+        h.click("reindex")
+        h.take("winc/render", lambda _: "Index ready" in h.screen and "Expansion preview" in h.screen)
+        assert "limits_demo.h:3" in h.screen and "((t + 1) > 87U)" in h.screen
+        h.click("maximize-details")
+        h.take("winc/render", lambda _: "Restore split view" in h.screen and not h.graph)
+        assert "Expansion preview" in h.screen and "Follow cursor" in h.screen
+        for word, expected in [("JOIN", "read_input"), ("LABEL", r'\"input\"'), ("STATUS", "87U")]:
+            h.click("refresh")
+            h.take("winc/watchSelection", lambda m: m["params"]["enabled"])
+            current = snapshot(1, src, word)
+            h.send("winc/selectionChanged", {k:v for k,v in current.items() if k!="text"})
+            h.take("winc/render", lambda _: "Expansion preview" in h.screen and expected in h.screen)
+            assert not h.graph
+        for option, yes, no in [("BOARD=2", "✓", "−"), ("BOARD=1", "−", "✓"),
+                                ("-UBOARD", "−", "✓"), ("", "?", "?")]:
+            flags(h, option)
+            assert f"{yes}     return STATUS" in h.screen and f"{no}     return 0;" in h.screen
+            assert not h.graph
+        h.click("maximize-details")
+        h.take("winc/render", lambda _: h.graph and "Expansion preview" in h.screen)
+    print("PASS: tutorial macros, details-only refresh, four branch configurations")
+
 def exercise(exe,base,editor):
     if (exe.parent/'plugin.json').is_file():
         manifest=json.loads((exe.parent/'plugin.json').read_text(encoding='utf8'))
@@ -187,4 +216,5 @@ if __name__=='__main__':
     parser.add_argument("--editor",action="store_true")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
+        exercise_tutorial(args.exe.resolve(), Path(tmp).resolve()/"tutorial", args.editor)
         exercise(args.exe.resolve(),Path(tmp).resolve(),args.editor)
