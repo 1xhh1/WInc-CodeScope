@@ -152,7 +152,12 @@ def tests(exe, base):
     good = json.loads(file.read_bytes())
     bad_file = json.loads(file.read_bytes())
     bad_file["files"][0][0] = "../not_allowed.c"
+    duplicate = dict(good, files=good["files"] + [good["files"][0]])
+    invalid_macro = dict(good, macros={good["files"][0][0]: [["BROKEN", 0, 1]]})
+    bad_decls = dict(good, declarations={"unknown.h": [[["f", 1, 1], False]]})
     for bad in [b'{', json.dumps(dict(good,format=0)).encode(),
+                json.dumps(duplicate).encode(), json.dumps(invalid_macro).encode(),
+                json.dumps(bad_decls).encode(),
                 json.dumps(dict(good, root="another")).encode(), json.dumps(bad_file).encode()]:
         file.write_bytes(bad)
         with session(exe,base,root) as h:

@@ -1,24 +1,30 @@
 //! A versioned, local symbol snapshot. Never persist editor text or source lines.
 use super::*;
-use serde::{Deserialize, Serialize};
-use std::io::{self, Write};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+use std::io::{self, BufWriter, Write};
 
 const FORMAT: u32 = 3;
 const LIMIT: u64 = 64 * 1024 * 1024;
 type Site = (String, usize, usize);
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Symbol(Site, bool, usize, usize, Vec<Site>);
-#[derive(Serialize, Deserialize)]
-struct Snapshot {
+
+// Keep each file's arrays in the input buffer, decoding one file at a time.
+// This also permits legacy snapshots with fields in any order.
+#[derive(Deserialize)]
+struct Snapshot<'a> {
     format: u32,
     root: String,
     scope: Vec<String>,
     skipped: usize,
-    files: Vec<(String, Vec<Symbol>)>,
-    #[serde(default)]
-    macros: std::collections::BTreeMap<String, Vec<Site>>,
-    #[serde(default)]
-    declarations: std::collections::BTreeMap<String, Vec<(Site, bool)>>,
+    #[serde(borrow)]
+    files: Vec<(String, &'a RawValue)>,
+    #[serde(default, borrow)]
+    macros: BTreeMap<String, &'a RawValue>,
+    #[serde(default, borrow)]
+    declarations: BTreeMap<String, &'a RawValue>,
 }
 
 fn location(root: &Path) -> io::Result<PathBuf> {
@@ -40,10 +46,7 @@ fn location(root: &Path) -> io::Result<PathBuf> {
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
-fn site(p: &Place) -> Site {
-    (p.name.clone(), p.line, p.column)
-}
-fn place(path: &str, (name, line, column): Site) -> io::Result<Place> {
+fn place((name, line, column): Site) -> io::Result<Place> {
     if name.is_empty()
         || name.contains(['\0', '\n', '\r'])
         || !(1..=MAX_TEXT + 1).contains(&line)
@@ -52,7 +55,7 @@ fn place(path: &str, (name, line, column): Site) -> io::Result<Place> {
         return Err(invalid());
     }
     Ok(Place {
-        path: path.to_owned(),
+        path: String::new(),
         name,
         line,
         column,
@@ -65,10 +68,11 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if file.metadata()?.len() > LIMIT {
+    let size = file.metadata()?.len();
+    if size > LIMIT {
         return Err(invalid());
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(size as usize + 1);
     file.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
         return Err(invalid());
@@ -81,13 +85,9 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
     if !valid_scope(&saved.scope) {
         return Err(invalid());
     }
-    let mut table = Catalog {
-        scope: saved.scope,
-        legacy: saved.format == 1,
-        missing_declarations: saved.format < 3,
-        skipped: saved.skipped,
-        ..Default::default()
-    };
+    let mut table = Catalog::new(saved.scope, saved.skipped);
+    table.legacy = saved.format == 1;
+    table.missing_declarations = saved.format < 3;
     for (relative, symbols) in saved.files {
         let rel = Path::new(&relative);
         if relative.is_empty()
@@ -109,20 +109,18 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         }
         let path = root.join(rel);
         let path = path.to_str().ok_or_else(invalid)?;
-        if !in_scope(root, Path::new(path)) || table.files.contains_key(&key(path)) {
+        if !in_scope(root, Path::new(path)) {
             return Err(invalid());
         }
+        let symbols: Vec<Symbol> = serde_json::from_str(symbols.get())?;
         let mut functions = Vec::with_capacity(symbols.len());
         for Symbol(at, file_local, start, end, sites) in symbols {
             if start > end || end > MAX_TEXT {
                 return Err(invalid());
             }
-            let calls = sites
-                .into_iter()
-                .map(|s| place(path, s))
-                .collect::<io::Result<_>>()?;
+            let calls = sites.into_iter().map(place).collect::<io::Result<_>>()?;
             functions.push(Function {
-                place: place(path, at)?,
+                place: place(at)?,
                 file_local,
                 start,
                 end,
@@ -132,18 +130,22 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         let macros = saved
             .macros
             .remove(&relative)
+            .map(|v| serde_json::from_str::<Vec<Site>>(v.get()))
+            .transpose()?
             .unwrap_or_default()
             .into_iter()
-            .map(|s| place(path, s))
+            .map(place)
             .collect::<io::Result<Vec<_>>>()?;
         let declarations = saved
             .declarations
             .remove(&relative)
+            .map(|v| serde_json::from_str::<Vec<(Site, bool)>>(v.get()))
+            .transpose()?
             .unwrap_or_default()
             .into_iter()
             .map(|(s, file_local)| {
                 Ok(Declaration {
-                    place: place(path, s)?,
+                    place: place(s)?,
                     file_local,
                 })
             })
@@ -154,11 +156,15 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
         {
             return Err(invalid());
         }
-        table.insert(path, functions, macros, declarations);
+        table
+            .insert(path.to_owned(), functions, macros, declarations)
+            .ok_or_else(invalid)?;
     }
     if !saved.macros.is_empty() || !saved.declarations.is_empty() {
         return Err(invalid());
     }
+    drop(data);
+    table.finish();
     Ok(Some(table))
 }
 
@@ -177,80 +183,120 @@ impl Pending {
     }
 }
 
+// Stream the format-3 representation from borrowed data. Keep the old
+// snapshot available for queries and only publish a fully synced replacement.
+#[derive(Serialize)]
+struct Output<'a> {
+    format: u32,
+    root: String,
+    scope: &'a [String],
+    skipped: usize,
+    files: Files<'a>,
+    macros: BTreeMap<&'a str, Sites<'a>>,
+    declarations: BTreeMap<&'a str, Prototypes<'a>>,
+}
+struct Files<'a>(&'a Catalog, Vec<&'a str>);
+struct Functions<'a>(&'a Catalog, &'a [catalog::Entry]);
+struct Sites<'a>(&'a Catalog, &'a [catalog::Site]);
+struct Prototypes<'a>(&'a Catalog, &'a [catalog::Prototype]);
+
+impl Serialize for Files<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.files.iter().zip(&self.1).map(|(f, name)| {
+            (
+                name,
+                Functions(self.0, &self.0.functions[f.functions.clone()]),
+            )
+        }))
+    }
+}
+impl Serialize for Functions<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.1.iter().map(|f| {
+            (
+                self.0.location(f.at),
+                f.file_local,
+                f.start,
+                f.end,
+                Sites(self.0, self.0.calls_of(f)),
+            )
+        }))
+    }
+}
+impl Serialize for Sites<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.1.iter().map(|&p| self.0.location(p)))
+    }
+}
+impl Serialize for Prototypes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.1.iter().map(|d| (self.0.location(d.at), d.file_local)))
+    }
+}
+
+struct Limited<'a, W> {
+    inner: W,
+    remaining: u64,
+    stop: &'a AtomicBool,
+}
+impl<W: Write> Write for Limited<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // write_all retries Interrupted. Return a terminal error on cancellation.
+        if self.stop.load(Ordering::Relaxed) || buf.len() as u64 > self.remaining {
+            return Err(invalid());
+        }
+        let n = self.inner.write(buf)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Result<Pending> {
     let root_key = key(&root.to_string_lossy());
-    let mut files = Vec::with_capacity(table.files.len());
-    let mut macros = std::collections::BTreeMap::new();
-    let mut declarations = std::collections::BTreeMap::new();
-    let mut prototypes: HashMap<String, Vec<&Declaration>> = HashMap::new();
-    for d in table.declarations.values().flatten() {
-        prototypes.entry(key(&d.place.path)).or_default().push(d);
-    }
-    let mut grouped: HashMap<String, Vec<&Place>> = HashMap::new();
-    for def in table.macros.values().flatten() {
-        grouped.entry(key(&def.path)).or_default().push(def);
-    }
-    for (k, entries) in &table.files {
+    let mut names = Vec::with_capacity(table.files.len());
+    let mut macros = BTreeMap::new();
+    let mut declarations = BTreeMap::new();
+    for file in &table.files {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let defs = grouped.remove(k);
-        let decls = prototypes.remove(k);
-        let relative = if let Some(d) = decls.as_ref().and_then(|v| v.first()) {
-            Path::new(&d.place.path).strip_prefix(root)
-        } else if let Some(p) = defs.as_ref().and_then(|d| d.first()) {
-            Path::new(&p.path).strip_prefix(root)
-        } else if let Some(f) = entries.first() {
-            Path::new(&f.place.path).strip_prefix(root)
+        // Format 3 used the normalized path when there were no symbols.
+        let (path, base) = if file.macros.is_empty()
+            && file.declarations.is_empty()
+            && file.functions.is_empty()
+        {
+            (table.normalized_path(file), Path::new(&root_key))
         } else {
-            Path::new(k).strip_prefix(&root_key)
+            (table.file_path(file), root)
+        };
+        let name = Path::new(path)
+            .strip_prefix(base)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(invalid)?;
+        names.push(name);
+        if !file.macros.is_empty() {
+            macros.insert(name, Sites(table, &table.macros[file.macros.clone()]));
         }
-        .map_err(|_| invalid())?
-        .to_string_lossy()
-        .into_owned();
-        let symbols = entries
-            .iter()
-            .map(|f| {
-                Symbol(
-                    site(&f.place),
-                    f.file_local,
-                    f.start,
-                    f.end,
-                    f.calls.iter().map(site).collect(),
-                )
-            })
-            .collect();
-        if let Some(defs) = defs {
-            let mut sites: Vec<_> = defs.into_iter().map(site).collect();
-            sites.sort_by_key(|s| s.1);
-            macros.insert(relative.clone(), sites);
+        if !file.declarations.is_empty() {
+            declarations.insert(
+                name,
+                Prototypes(table, &table.declarations[file.declarations.clone()]),
+            );
         }
-        if let Some(decls) = decls {
-            let mut sites: Vec<_> = decls
-                .into_iter()
-                .map(|d| (site(&d.place), d.file_local))
-                .collect();
-            sites.sort_by_key(|(s, _)| (s.1, s.2));
-            declarations.insert(relative.clone(), sites);
-        }
-        files.push((relative, symbols));
     }
-    let snapshot = Snapshot {
+    let output = Output {
         format: FORMAT,
         root: root_key,
-        scope: table.scope.clone(),
+        scope: &table.scope,
         skipped: table.skipped,
-        files,
+        files: Files(table, names),
         macros,
         declarations,
     };
-    let bytes = serde_json::to_vec(&snapshot)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(invalid());
-    }
-    if stop.load(Ordering::Relaxed) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
     let path = location(root)?;
     fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
     let nonce = std::time::SystemTime::now()
@@ -260,8 +306,46 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
     let tmp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&tmp)?;
     let pending = Pending { tmp, path };
-    file.write_all(&bytes)?;
+    {
+        let mut out = BufWriter::with_capacity(
+            65536,
+            Limited {
+                inner: &mut file,
+                remaining: LIMIT,
+                stop,
+            },
+        );
+        serde_json::to_writer(&mut out, &output)?;
+        out.flush()?;
+    }
     file.sync_all()?;
     drop(file);
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn streamed_output_rejects_excess_and_cancellation_before_writing() {
+        let stop = AtomicBool::new(false);
+        let mut out = Limited {
+            inner: Vec::new(),
+            remaining: 4,
+            stop: &stop,
+        };
+        out.write_all(b"one").unwrap();
+        assert!(out.write_all(b"XX").is_err());
+        assert_eq!(out.remaining, 1);
+        stop.store(true, Ordering::Relaxed);
+        assert!(out.write_all(b"Z").is_err());
+        assert_eq!(out.inner, b"one");
+    }
+
+    #[test]
+    fn cached_coordinates_must_fit_the_source_before_packing() {
+        assert!(place(("f".into(), 0, 1)).is_err());
+        assert!(place(("f".into(), 1, usize::MAX)).is_err());
+        assert!(place(("f".into(), MAX_TEXT + 1, 1)).is_ok());
+    }
 }

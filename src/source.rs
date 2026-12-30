@@ -248,10 +248,14 @@ impl Doc {
         Some(())
     }
 
-    fn place(&self, node: Node) -> Place {
+    fn place(&self, node: Node, editor: bool) -> Place {
         let pos = node.start_position();
         Place {
-            path: self.path.clone(),
+            path: if editor {
+                self.path.clone()
+            } else {
+                String::new()
+            },
             name: self.text[node.byte_range()].into(),
             line: pos.row + 1,
             column: self.text[self.lines[pos.row]..node.start_byte()]
@@ -261,6 +265,15 @@ impl Doc {
         }
     }
     pub fn parse(&mut self) {
+        self.parse_symbols(true);
+    }
+
+    /// The catalog owns the path once per file and needs no cursor offsets.
+    pub fn parse_index(&mut self) {
+        self.parse_symbols(false);
+    }
+
+    fn parse_symbols(&mut self, editor: bool) {
         if !self.dirty {
             return;
         }
@@ -281,7 +294,7 @@ impl Doc {
             return;
         };
         // Masked AUTOSAR wrappers still need selectable names in the editor.
-        if let Some(bytes) = &masked {
+        if editor && let Some(bytes) = &masked {
             let mut i = 0;
             while i < bytes.len() {
                 if bytes[i] != self.text.as_bytes()[i]
@@ -320,7 +333,7 @@ impl Doc {
                         if let Some(name) = node.child_by_field_name("name")
                             && (1..=1024).contains(&name.byte_range().len())
                         {
-                            self.macros.push(self.place(name));
+                            self.macros.push(self.place(name, editor));
                         }
                     }
                     "function_declarator" if self.lang != "rust" => {
@@ -330,7 +343,7 @@ impl Doc {
                                 crate::c_macros::definition_name(owner, name, &self.text)
                         {
                             self.declarations.push(Declaration {
-                                place: self.place(name),
+                                place: self.place(name, editor),
                                 file_local: owner.kind() != "field_declaration"
                                     && has_static(owner, parsed),
                             });
@@ -356,7 +369,7 @@ impl Doc {
                                 && has_static(node, parsed);
                             stack.push(self.functions.len());
                             self.functions.push(Function {
-                                place: self.place(name),
+                                place: self.place(name, editor),
                                 file_local,
                                 start: node.start_byte(),
                                 end: node.end_byte(),
@@ -373,7 +386,7 @@ impl Doc {
                                     n.end_byte() > n.start_byte() && n.byte_range().len() <= 1024
                                 })
                         {
-                            let target = self.place(name);
+                            let target = self.place(name, editor);
                             if self.lang == "rust" || !crate::c_macros::is_wrapper(&target.name) {
                                 self.functions[i].calls.push(target);
                             }
@@ -384,7 +397,8 @@ impl Doc {
                     | "type_identifier"
                     | "shorthand_field_identifier"
                     | "namespace_identifier"
-                        if node.end_byte() > node.start_byte()
+                        if editor
+                            && node.end_byte() > node.start_byte()
                             && node.byte_range().len() <= 1024 =>
                     {
                         self.names.push((node.start_byte(), node.end_byte()));
@@ -406,7 +420,7 @@ impl Doc {
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
-                    if masked.is_some() {
+                    if editor && masked.is_some() {
                         self.names.sort_unstable();
                         self.names.dedup();
                     }

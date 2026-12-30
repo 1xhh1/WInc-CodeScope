@@ -23,8 +23,9 @@ dependencies = [
 
 [[package]]
 name = "codescope"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
+ "hashbrown",
  "serde",
  "serde_json",
  "tree-sitter",

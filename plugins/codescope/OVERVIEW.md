@@ -1,8 +1,10 @@
-# CodeScope 0.3.7
+# CodeScope 0.3.8
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
-Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.6. Rebuild if the panel reports missing declarations or macros.
+Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage. Reuse indexes from 0.3.4 through 0.3.7. Rebuild if the panel reports missing declarations or macros.
+
+Version 0.3.8 shares indexed names and paths, streams cache writes and limits concurrent parsing of large files. The compact index stays available to shortcuts when you close the panel. Changing workspaces releases it.
 
 ## Find a function
 

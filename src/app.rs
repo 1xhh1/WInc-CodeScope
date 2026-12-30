@@ -558,7 +558,7 @@ impl App {
                 .center
                 .as_ref()
                 .and_then(|old| search.find(old))
-                .map(|f| f.place.clone())
+                .map(|f| f.place)
         } else {
             self.active.and_then(|(doc, l, c)| {
                 let f = self.docs.get(&doc)?.enclosing(l, c)?;

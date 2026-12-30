@@ -1,6 +1,6 @@
 # WInc-CodeScope
 
-CodeScope 0.3.7 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
+CodeScope 0.3.8 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
 
 **把光标放在函数上，点标签栏的图层图标，或按 Ctrl+Alt+G / Ctrl+F9。** 在编辑器内右键也可选 **CodeScope · Toggle Panel**（中文为「CodeScope · 切换面板」），有无选区均可。窗口过窄时 Winc 可能隐藏右侧面板，可尝试拉宽窗口。
 
@@ -8,14 +8,16 @@ CodeScope 0.3.7 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 索引就绪后，数据库、文件夹、条件分支、宏配置、历史和帮助等图标移到图下。悬停数据库查看详细统计，点问号查看操作说明。切换函数时点刷新箭头，想连续更新可点跟随图标。已锁定时先点图钉解除锁定。
 
-沿用 0.3.4 至 0.3.6 建立的格式 3 索引，无需为本次升级重建。打开、保存、切换工程或重启不会自动扫描。插件根据 Winc 初始化时的语言显示中文或英文。
+沿用 0.3.4 至 0.3.7 建立的格式 3 索引，无需为本次升级重建。打开、保存、切换工程或重启不会自动扫描。插件根据 Winc 初始化时的语言显示中文或英文。
+
+0.3.8 重点优化大工程内存。索引内部共享文件路径和符号名，保存时分段写入。大文件分批解析，减少多个大型语法树同时占用的内存。面板关闭后仍保留精简索引，以便使用 Ctrl+Alt+D。切换工作区时释放旧索引。
 
 ## 升级与使用
 
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
-| `lh.codescope-0.3.7-editor-colors-windows-x64.zip` | 需要在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
-| `lh.codescope-0.3.7-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
+| `lh.codescope-0.3.8-editor-colors-windows-x64.zip` | 需要在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
+| `lh.codescope-0.3.8-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
 
 1. 只选一个 ZIP，两者共用 `lh.codescope`。在 Winc 打开 **Settings → Plugins → Add Plugin**，选择 ZIP，确认替换并重新启用。按 Winc 提示授权本地程序和工作区文件。
 2. 通过「打开文件夹」打开所有相关源码的**共同根目录**。例如应用代码和驱动分别位于 `app` 和 `drivers`，就打开它们的父目录。仅打开前者会漏掉另一目录里的调用关系。插件不向上搜索父目录。
@@ -83,12 +85,15 @@ CodeScope 0.3.7 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 索引性能可用 `python tests/benchmark_index.py --before 旧版程序路径 --after 新版程序路径 --rounds 5` 复测。脚本在临时目录生成 3,823 个 C 文件，预热后交替测量两版的手动建索引耗时，并核对索引内容。真实工程耗时取决于文件大小、磁盘与处理器。
 
+Windows x64 内存回归可用 `python tests/memory_index.py --exe plugins/codescope/codescope.exe --rounds 10 --editor --check` 复测。脚本生成临时工程，在两个独立进程中建索引、重新加载、反复重建并切换工作区，核对索引和各阶段用量。启动、加载和重建后统计私有工作集，峰值统计整个进程的工作集。`--check` 仅用于此测试环境下的预算检查，去掉即可单独测量。计数器要求 Windows 提供进程私有工作集数据。
+
 Winc 0.4.0 的 plugin pack 只收集清单直接引用的资源。构建脚本调用 tests/package_icons.py 补齐面板运行时使用的 SVG，再解压核对每个文件。发布时请使用 build.ps1。
 
 | 文件 | 职责 |
 | --- | --- |
 | [src/winc040.rs](src/winc040.rs) | Winc 0.4.0 兼容跳转、宿主身份核对和超时处理 |
 | [src/index.rs](src/index.rs) | 手动扫描、范围、取消、定义与反向调用查询 |
+| [src/index/catalog.rs](src/index/catalog.rs) | 文件与符号共享、紧凑位置表、反向调用查询 |
 | [src/index/cache.rs](src/index/cache.rs) | 分工程保存与加载索引 |
 | [src/preproc](src/preproc/) 与 [src/preproc.rs](src/preproc.rs) | 宏解析、展开、三态条件和无效行着色 |
 | [src/locale.rs](src/locale.rs) 与 [locales](plugins/codescope/locales/) | 运行时和清单本地化 |

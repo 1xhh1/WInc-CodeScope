@@ -1,7 +1,9 @@
 //! On-disk symbol table for one local Winc workspace. Only the worker reads
 //! files. Editor snapshots shadow entire files, including deleted functions.
 mod cache;
+mod catalog;
 use crate::source::*;
+use catalog::{Catalog, FunctionView};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -103,7 +105,7 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
     if !real.starts_with(real_root) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     fs::File::open(real)
         .ok()?
         .take(MAX_TEXT as u64 + 1)
@@ -111,7 +113,7 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
         .ok()?;
     let text = source_text(bytes, is_header(path.to_str()?))?;
     let mut doc = Doc::new(path.to_str()?, language(path)?, text, 0);
-    doc.parse();
+    doc.parse_index();
     (!doc.dirty).then_some(doc)
 }
 
@@ -206,12 +208,17 @@ impl Folders {
     }
 }
 
+struct Input {
+    path: PathBuf,
+    size: u64,
+}
+
 fn walk(
     root: &Path,
     scope: &[String],
     stop: &AtomicBool,
     progress: &Progress,
-) -> Option<(Vec<PathBuf>, usize)> {
+) -> Option<(Vec<Input>, usize)> {
     if !valid_scope(scope) {
         return None;
     }
@@ -260,7 +267,10 @@ fn walk(
                     dirs.push(entry.path());
                 }
             } else if meta.is_file() && language(&entry.path()).is_some() {
-                files.push(entry.path());
+                files.push(Input {
+                    path: entry.path(),
+                    size: meta.len(),
+                });
                 progress.discovered.store(files.len(), Ordering::Relaxed);
             }
         }
@@ -268,6 +278,31 @@ fn walk(
     Some((files, skipped))
 }
 
+// Hint only. Trim unused heap pages after batches of short-lived syntax
+// trees, without evicting the live index or touching the working set.
+#[cfg(windows)]
+fn release_scratch() {
+    use windows_sys::Win32::System::{
+        Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: the process owns this heap, info is live during the call and
+    // the size matches the requested information class. Failure is harmless.
+    unsafe {
+        HeapSetInformation(
+            GetProcessHeap(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of_val(&info),
+        );
+    }
+}
 fn build(
     root: &Path,
     scope: Vec<String>,
@@ -275,39 +310,44 @@ fn build(
     progress: &Progress,
 ) -> Option<(Catalog, cache::Pending)> {
     let real = root.canonicalize().ok()?;
-    let (files, skipped) = walk(root, &scope, stop, progress)?;
+    let (mut files, skipped) = walk(root, &scope, stop, progress)?;
     progress.total.store(files.len(), Ordering::Relaxed);
-    let mut catalog = Catalog {
-        scope,
-        skipped,
-        ..Default::default()
+    let mut catalog = Catalog::new(scope, skipped);
+    // Large generated headers and initializers can produce very large syntax
+    // trees. Let one worker tackle them while others handle the smaller jobs.
+    // Start with the largest before the replacement catalog has grown.
+    files.sort_unstable_by_key(|f| std::cmp::Reverse(f.size));
+    let count = files.len();
+    const LARGE_FILE: u64 = 640 * 1024;
+    let (large, small) = files.split_at(files.partition_point(|f| f.size >= LARGE_FILE));
+    let parse = |input: &Input| {
+        let path = &input.path;
+        let meta = fs::symlink_metadata(path).ok()?;
+        let doc = parse_file(path, &real, &meta)?;
+        Some((doc.path, doc.functions, doc.macros, doc.declarations))
     };
-    // Bounded queue keeps full source buffers local to a worker. Only the
-    // coordinator mutates the catalog and commits a completed snapshot.
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .saturating_sub(1)
         .clamp(1, 6)
-        .min(files.len().div_ceil(8).max(1));
+        .min(count.div_ceil(8).max(1));
     let next = AtomicUsize::new(0);
-    let parse = |path: &Path| {
-        let doc = fs::symlink_metadata(path)
-            .ok()
-            .and_then(|m| parse_file(path, &real, &m))?;
-        Some((doc.path, doc.functions, doc.macros, doc.declarations))
-    };
     let (tx, rx) = mpsc::sync_channel(workers * 2);
     std::thread::scope(|pool| {
-        for _ in 0..workers {
+        for worker in 0..workers {
             let tx = tx.clone();
             let next = &next;
-            let paths = &files;
+            let reserved = if worker == 0 { large } else { &[] };
             std::thread::Builder::new()
                 .spawn_scoped(pool, move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    let shared = std::iter::from_fn(|| {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        small.get(small.len().checked_sub(i + 1)?)
+                    });
+                    for path in reserved.iter().chain(shared) {
+                        if stop.load(Ordering::Relaxed) {
                             break;
-                        };
+                        }
                         if tx.send(parse(path)).is_err() {
                             break;
                         }
@@ -321,72 +361,18 @@ fn build(
                 return None;
             }
             if let Some((path, functions, macros, declarations)) = result {
-                catalog.insert(&path, functions, macros, declarations);
+                catalog.insert(path, functions, macros, declarations)?;
             } else {
                 catalog.skipped += 1;
             }
             progress.parsed.fetch_add(1, Ordering::Relaxed);
         }
-        (progress.parsed.load(Ordering::Relaxed) == files.len() && !stop.load(Ordering::Relaxed))
+        (progress.parsed.load(Ordering::Relaxed) == count && !stop.load(Ordering::Relaxed))
             .then_some(())
     })?;
+    catalog.finish();
     let pending = cache::prepare(root, &catalog, stop).ok()?;
     Some((catalog, pending))
-}
-
-type Table = HashMap<String, Vec<Arc<Function>>>;
-#[derive(Default)]
-struct Catalog {
-    scope: Vec<String>,
-    files: Table,
-    definitions: Table,
-    callers: Table,
-    macros: HashMap<String, Vec<Place>>,
-    declarations: HashMap<String, Vec<Declaration>>,
-    legacy: bool,
-    missing_declarations: bool,
-    skipped: usize,
-    count: usize,
-}
-impl Catalog {
-    fn insert(
-        &mut self,
-        path: &str,
-        functions: Vec<Function>,
-        macros: Vec<Place>,
-        declarations: Vec<Declaration>,
-    ) {
-        for decl in declarations {
-            self.declarations
-                .entry(decl.place.name.clone())
-                .or_default()
-                .push(decl);
-        }
-        for p in macros {
-            self.macros.entry(p.name.clone()).or_default().push(p);
-        }
-        let path = key(path);
-        self.count += functions.len();
-        let mut entries = Vec::with_capacity(functions.len());
-        for f in functions {
-            let f = Arc::new(f);
-            self.definitions
-                .entry(f.place.name.clone())
-                .or_default()
-                .push(f.clone());
-            let mut seen = HashSet::new();
-            for c in &f.calls {
-                if seen.insert(&c.name) {
-                    self.callers
-                        .entry(c.name.clone())
-                        .or_default()
-                        .push(f.clone());
-                }
-            }
-            entries.push(f);
-        }
-        self.files.insert(path, entries);
-    }
 }
 
 #[derive(Default)]
@@ -439,10 +425,16 @@ impl Index {
             .is_none_or(|r| in_scope(r, Path::new(path)))
     }
     pub fn set_root(&mut self, root: Option<PathBuf>) {
+        #[cfg(windows)]
+        let release = self.complete;
         *self = Self {
             root,
             ..Self::default()
         };
+        #[cfg(windows)]
+        if release {
+            release_scratch();
+        }
     }
     // Enumerate one authorized level only, on explicit user request.
     pub fn folders(&self, generation: u64) -> Option<Folders> {
@@ -528,7 +520,10 @@ impl Index {
         self.due = Some(Instant::now() + Duration::from_millis(120));
         let scope = self.scope.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(build(&root, scope, &cancelled, &progress));
+            let result = build(&root, scope, &cancelled, &progress);
+            #[cfg(windows)]
+            release_scratch();
+            let _ = tx.send(result);
         });
     }
     pub fn stop(&mut self) {
@@ -645,7 +640,7 @@ impl Index {
         } else {
             localized!(lang, " · {skipped} skipped", " · 跳过 {skipped}")
         };
-        let macros = self.table.macros.len();
+        let macros = self.table.macro_count;
         let summary = if macros == 0 {
             String::new()
         } else if macros == 1 {
@@ -658,7 +653,7 @@ impl Index {
             "{label} · {} files · {} functions{summary}{extra}",
             "{label} · {} 文件 · {} 函数{summary}{extra}",
             self.table.files.len(),
-            self.table.count
+            self.table.functions.len()
         )
     }
     pub fn search<'a>(&'a self, docs: &'a Docs) -> Search<'a> {
@@ -699,36 +694,27 @@ pub struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn file(&self, path: &str) -> impl Iterator<Item = &'a Function> {
-        let doc = by_path(self.docs, path);
-        let disk = doc
-            .is_none()
-            .then(|| self.table.files.get(&key(path)))
-            .flatten();
-        doc.into_iter()
-            .flat_map(|d| &d.functions)
-            .chain(disk.into_iter().flatten().map(Arc::as_ref))
+    pub fn find(&self, p: &Place) -> Option<FunctionView<'a>> {
+        if let Some(doc) = by_path(self.docs, &p.path) {
+            return doc
+                .functions
+                .iter()
+                .filter(|f| f.place.name == p.name)
+                .min_by_key(|f| {
+                    (
+                        f.place.line.abs_diff(p.line),
+                        f.place.column.abs_diff(p.column),
+                    )
+                })
+                .map(FunctionView::editor);
+        }
+        self.table.find(p)
     }
-    pub fn find(&self, p: &Place) -> Option<&'a Function> {
-        self.file(&p.path)
-            .filter(|f| f.place.name == p.name)
-            .min_by_key(|f| {
-                (
-                    f.place.line.abs_diff(p.line),
-                    f.place.column.abs_diff(p.column),
-                )
-            })
-    }
-    fn candidates(&self, p: &Place, incoming: bool) -> Vec<&'a Function> {
+    fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
         let rust = by_path(self.docs, &p.path).map_or_else(
             || language(Path::new(&p.path)) == Some("rust"),
             |d| d.lang == "rust",
         );
-        let index = if incoming {
-            &self.table.callers
-        } else {
-            &self.table.definitions
-        };
         let mut list: Vec<_> = self
             .docs
             .values()
@@ -741,17 +727,11 @@ impl<'a> Search<'a> {
                     f.place.name == p.name
                 }
             })
-            .chain(
-                index
-                    .get(&p.name)
-                    .into_iter()
-                    .flatten()
-                    .map(Arc::as_ref)
-                    .filter(|f| {
-                        by_path(self.docs, &f.place.path).is_none()
-                            && (language(Path::new(&f.place.path)) == Some("rust")) == rust
-                    }),
-            )
+            .map(FunctionView::editor)
+            .chain(self.table.candidates(&p.name, incoming).filter(|f| {
+                by_path(self.docs, &f.place.path).is_none()
+                    && (language(Path::new(&f.place.path)) == Some("rust")) == rust
+            }))
             .collect();
         list.sort_by(|a, b| (&a.place.path, a.place.line).cmp(&(&b.place.path, b.place.line)));
         list
@@ -767,15 +747,12 @@ impl<'a> Search<'a> {
             .filter(|d| d.lang != "rust")
             .flat_map(|d| &d.macros)
             .filter(|p| p.name == name && visible(p))
+            .cloned()
             .chain(
                 self.table
-                    .macros
-                    .get(name)
-                    .into_iter()
-                    .flatten()
+                    .macro_defs(name)
                     .filter(|p| visible(p) && by_path(self.docs, &p.path).is_none()),
             )
-            .cloned()
             .collect();
         found.sort_by(|a, b| {
             (!same_path(path, &a.path), &a.path, a.line).cmp(&(
@@ -795,23 +772,22 @@ impl<'a> Search<'a> {
             .values()
             .flat_map(|d| &d.declarations)
             .filter(|d| d.place.name == at.name)
+            .map(|d| (d.place.clone(), d.file_local))
             .chain(
                 self.table
-                    .declarations
-                    .get(&at.name)
-                    .into_iter()
-                    .flatten()
-                    .filter(|d| by_path(self.docs, &d.place.path).is_none()),
+                    .declarations(&at.name)
+                    .filter(|d| by_path(self.docs, &d.place.path).is_none())
+                    .map(|d| (d.place, d.file_local)),
             )
-            .filter(|d| {
-                let same = same_path(&at.path, &d.place.path);
-                if local || d.file_local {
+            .filter(|(p, file_local)| {
+                let same = same_path(&at.path, &p.path);
+                if local || *file_local {
                     same
                 } else {
-                    same || is_header(&d.place.path)
+                    same || is_header(&p.path)
                 }
             })
-            .map(|d| d.place.clone())
+            .map(|(p, _)| p)
             .collect();
         matches.sort_by(|a, b| {
             (!is_header(&a.path), &a.path, a.line, a.column).cmp(&(
@@ -866,7 +842,7 @@ impl<'a> Search<'a> {
                     !f.file_local
                 }
             })
-            .map(|f| f.place.clone())
+            .map(|f| f.place)
             .collect()
     }
     // Test the next layer without resolving all grandchildren. Resolving
@@ -876,19 +852,19 @@ impl<'a> Search<'a> {
             return false;
         };
         if !incoming {
-            return !f.calls.is_empty();
+            return f.has_calls();
         }
         self.incoming(f).next().is_some()
     }
-    fn incoming(&self, f: &'a Function) -> impl Iterator<Item = &'a Function> {
-        let center = &f.place;
+    fn incoming(&self, f: FunctionView<'a>) -> impl Iterator<Item = FunctionView<'a>> {
+        let center = f.place;
         let shadow: HashSet<_> = self
-            .candidates(center, false)
+            .candidates(&center, false)
             .into_iter()
             .filter(|d| d.file_local)
             .map(|d| key(&d.place.path))
             .collect();
-        self.candidates(center, true)
+        self.candidates(&center, true)
             .into_iter()
             .filter(move |caller| {
                 same_path(&caller.place.path, &center.path)
@@ -903,37 +879,32 @@ impl<'a> Search<'a> {
             self.incoming(f)
                 .take(81)
                 .map(|caller| Relation {
-                    place: caller.place.clone(),
-                    sites: caller
-                        .calls
-                        .iter()
-                        .filter(|c| c.name == center.name)
-                        .cloned()
-                        .collect(),
+                    sites: caller.sites(Some(&center.name)).collect(),
+                    place: caller.place,
                     ..Relation::default()
                 })
                 .collect()
         } else {
             let mut out: Vec<Relation> = Vec::new();
-            let mut seen = HashMap::<&str, usize>::new();
-            for c in &f.calls {
+            let mut seen = HashMap::<String, usize>::new();
+            for c in f.sites(None) {
                 if let Some(&i) = seen.get(c.name.as_str()) {
-                    out[i].sites.push(c.clone());
+                    out[i].sites.push(c);
                 } else if out.len() < 81 {
-                    let mut defs = self.definitions(c);
+                    let mut defs = self.definitions(&c);
                     let mut is_macro = false;
                     if defs.is_empty() && language(Path::new(&f.place.path)) != Some("rust") {
                         defs = self.macro_defs(&c.name, &c.path);
                         is_macro = !defs.is_empty();
                     }
-                    seen.insert(&c.name, out.len());
+                    seen.insert(c.name.clone(), out.len());
                     out.push(Relation {
                         place: if defs.len() == 1 {
                             defs[0].clone()
                         } else {
                             c.clone()
                         },
-                        sites: vec![c.clone()],
+                        sites: vec![c],
                         unresolved: defs.len() != 1,
                         is_macro,
                         alternatives: if defs.len() > 1 { defs } else { vec![] },
