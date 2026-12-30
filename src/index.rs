@@ -1,6 +1,7 @@
 //! On-disk symbol table for one local Winc workspace. Only the worker reads
 //! files. Editor snapshots shadow entire files, including deleted functions.
 pub(crate) mod browse;
+pub(crate) mod c_library;
 mod cache;
 mod catalog;
 pub mod conditions;
@@ -428,6 +429,7 @@ fn build(
             doc.macros,
             doc.declarations,
             doc.symbols,
+            doc.qualified_calls,
         ))
     };
     let workers = std::thread::available_parallelism()
@@ -464,9 +466,13 @@ fn build(
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some((signature, path, functions, macros, declarations, extras)) = result {
+            if let Some((signature, path, functions, macros, declarations, extras, qualified)) =
+                result
+            {
                 catalog.insert(path, functions, macros, declarations, extras)?;
-                catalog.files.last_mut()?.stamp = signature;
+                let file = catalog.files.last_mut()?;
+                file.stamp = signature;
+                file.qualified_calls = qualified.into_boxed_slice();
             } else if !saves.is_empty() {
                 return None;
             } else {
@@ -883,11 +889,14 @@ impl<'a> Search<'a> {
         }
         self.table.find(p)
     }
-    fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
-        let rust = by_path(self.docs, &p.path).map_or_else(
-            || language(Path::new(&p.path)) == Some("rust"),
+    fn is_rust(&self, path: &str) -> bool {
+        by_path(self.docs, path).map_or_else(
+            || language(Path::new(path)) == Some("rust"),
             |d| d.lang == "rust",
-        );
+        )
+    }
+    fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
+        let rust = self.is_rust(&p.path);
         let mut list: Vec<_> = self
             .docs
             .values()
@@ -910,7 +919,7 @@ impl<'a> Search<'a> {
         list
     }
     pub fn macro_defs(&self, name: &str, path: &str) -> Vec<Place> {
-        if language(Path::new(path)) == Some("rust") {
+        if self.is_rust(path) {
             return vec![];
         }
         let visible = |p: &Place| same_path(path, &p.path) || is_header(&p.path);
@@ -1097,6 +1106,23 @@ impl<'a> Search<'a> {
             .map(|f| f.place)
             .collect()
     }
+    fn qualified_calls(&self, path: &str) -> &[(u32, u32)] {
+        by_path(self.docs, path)
+            .map_or_else(|| self.table.qualified_calls(path), |d| &d.qualified_calls)
+    }
+    // A project implementation or macro wins over a library name. Keep the raw
+    // call sites in the catalog for navigation, paths and older cached indexes.
+    pub fn external_c_call(&self, origin: &Place, target: &Place) -> bool {
+        c_library::contains(&target.name)
+            && !self.is_rust(&origin.path)
+            && self
+                .definitions(&Place {
+                    path: origin.path.clone(),
+                    ..target.clone()
+                })
+                .is_empty()
+            && self.macro_defs(&target.name, &origin.path).is_empty()
+    }
     // Test the next layer without resolving all grandchildren. Resolving
     // every outgoing name just to draw a plus is expensive for large drivers.
     pub fn has_calls(&self, center: &Place, incoming: bool) -> bool {
@@ -1104,7 +1130,13 @@ impl<'a> Search<'a> {
             return false;
         };
         if !incoming {
-            return f.has_calls();
+            let qualified = self.qualified_calls(&center.path);
+            return f.sites(None).any(|p| {
+                qualified
+                    .binary_search(&(p.line as u32, p.column as u32))
+                    .is_ok()
+                    || !self.external_c_call(center, &p)
+            });
         }
         self.incoming(f).next().is_some()
     }
@@ -1124,6 +1156,12 @@ impl<'a> Search<'a> {
             })
     }
     pub fn calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
+        self.relations(center, incoming, false)
+    }
+    pub fn graph_calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
+        self.relations(center, incoming, true)
+    }
+    fn relations(&self, center: &Place, incoming: bool, graph: bool) -> Vec<Relation> {
         let Some(f) = self.find(center) else {
             return vec![];
         };
@@ -1139,15 +1177,35 @@ impl<'a> Search<'a> {
         } else {
             let mut out: Vec<Relation> = Vec::new();
             let mut seen = HashMap::<String, usize>::new();
+            let rust = self.is_rust(&f.place.path);
+            let mut hidden = HashSet::new();
+            let qualified = self.qualified_calls(&f.place.path);
             for c in f.sites(None) {
+                // Member and non-std namespace calls can share the final identifier
+                // with libc, even in a function that also calls the real libc symbol.
+                let library = graph
+                    && !rust
+                    && c_library::contains(&c.name)
+                    && qualified
+                        .binary_search(&(c.line as u32, c.column as u32))
+                        .is_err();
+                if library && hidden.contains(&c.name) {
+                    continue;
+                }
                 if let Some(&i) = seen.get(c.name.as_str()) {
-                    out[i].sites.push(c);
+                    if !library || !out[i].unresolved || !out[i].alternatives.is_empty() {
+                        out[i].sites.push(c);
+                    }
                 } else if out.len() < 81 {
                     let mut defs = self.definitions(&c);
                     let mut is_macro = false;
-                    if defs.is_empty() && language(Path::new(&f.place.path)) != Some("rust") {
+                    if defs.is_empty() && !rust {
                         defs = self.macro_defs(&c.name, &c.path);
                         is_macro = !defs.is_empty();
+                        if library && !is_macro {
+                            hidden.insert(c.name);
+                            continue;
+                        }
                     }
                     seen.insert(c.name.clone(), out.len());
                     out.push(Relation {

@@ -14,7 +14,23 @@ pub enum Access {
     Step(usize),
     Entry,
 }
-pub type Row = (Place, Access);
+pub struct Row {
+    pub place: Place,
+    pub access: Access,
+    pub function: Option<String>,
+    pub excerpt: String,
+}
+impl Row {
+    pub fn new(place: Place, access: Access) -> Self {
+        Self {
+            place,
+            access,
+            function: None,
+            excerpt: String::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub rows: Vec<Row>,
@@ -171,7 +187,18 @@ impl Target {
             } else {
                 d.writes.get(&a).copied().unwrap_or(Access::Read)
             };
-            report.rows.push((p, kind));
+            let mut row = Row::new(p, kind);
+            let source = d.line(line);
+            let text = source.trim_start();
+            let offset = (a - d.lines[line - 1]).saturating_sub(source.len() - text.len());
+            row.excerpt = source_excerpt(text.trim_end(), offset);
+            row.function = d
+                .functions
+                .iter()
+                .rev()
+                .find(|f| f.start <= a && a <= f.end)
+                .map(|f| f.place.name.clone());
+            report.rows.push(row);
             if report.rows.len() >= 2048 {
                 report.partial = true;
                 return;
@@ -272,7 +299,24 @@ mod tests {
         let target = Target::at(&d, line, col).unwrap();
         let mut r = Report::default();
         target.collect(&d, &mut r);
-        r.rows.into_iter().map(|(_, k)| k).collect()
+        r.rows.into_iter().map(|row| row.access).collect()
+    }
+    #[test]
+    fn context_keeps_short_lines_and_the_reference_after_unicode() {
+        let short = "void sensor_idleEntryHook(void) { waitForEvent(gPowerSem); }";
+        let text = format!(
+            "int gPowerSem;\n{short}\nvoid run() {{ /*{}*/ gPowerSem++; }}",
+            "温度".repeat(100)
+        );
+        let mut d = Doc::new("D:/x.c", "c", text, 0);
+        d.parse();
+        let mut report = Report::default();
+        Target::at(&d, 1, 5).unwrap().collect(&d, &mut report);
+        assert_eq!(report.rows.len(), 3);
+        assert_eq!(report.rows[1].excerpt, short);
+        assert_eq!(report.rows[2].function.as_deref(), Some("run"));
+        assert!(report.rows[2].excerpt.contains("gPowerSem++"));
+        assert!(report.rows[2].excerpt.chars().count() <= 122);
     }
     #[test]
     fn lexical_writes_and_fields() {
@@ -364,7 +408,7 @@ fn trace(
                 } else {
                     Access::Step(step + 1)
                 };
-                result.rows.push((place, access));
+                result.rows.push(Row::new(place, access));
             }
             if found {
                 break;
@@ -415,12 +459,12 @@ fn shortest_path_and_entries_survive_a_cycle() {
     let cancel = AtomicBool::new(false);
     let path = trace(&search, p.clone(), "D", &cancel, None);
     assert_eq!(path.rows.len(), 3);
-    assert_eq!(path.rows[2].0.name, "D");
+    assert_eq!(path.rows[2].place.name, "D");
     assert_eq!(path.examined, 4);
-    assert_eq!(path.rows[0].0.name, "A");
-    assert!(matches!(path.rows[1].0.name.as_str(), "B" | "C"));
+    assert_eq!(path.rows[0].place.name, "A");
+    assert!(matches!(path.rows[1].place.name.as_str(), "B" | "C"));
     let entry = trace(&search, p.clone(), "", &cancel, None);
-    assert_eq!(entry.rows[0].0.name, "Start");
-    assert_eq!(entry.rows[1].0.name, "A");
+    assert_eq!(entry.rows[0].place.name, "Start");
+    assert_eq!(entry.rows[1].place.name, "A");
     assert!(trace(&search, p, "Missing", &cancel, None).rows.is_empty());
 }

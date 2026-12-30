@@ -1,8 +1,12 @@
-# CodeScope 1.2.1
+# CodeScope 1.3.0
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust identifier and click the **CodeScope icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 
 Hover over an icon for its name and action. Select **Folders** and check the top-level folders containing headers and implementations. Click a name or its checkbox to include that folder and its descendants. Select **Entire workspace** to include files at the root. The database with a plus sign applies the selection and starts indexing. The check mark only applies the selection, the minus clears it and the close button cancels. The progress bar shows files processed, total files and percentage.
+
+Select a variable to see its type, location and highlighted source. The outline and source scroll independently. The symbol name and actions stay above the code. **Read/write** groups matches by file and shows the enclosing function, source line and column. Click a match to jump.
+
+The graph and list hide unresolved C library calls such as printf, memcpy and sqrtf. Visible project definitions, macros and recognized member calls remain visible. Name matching may hide identically named external functions. Existing indexes work. Rebuild once to capture member-call qualifiers missing from older indexes.
 
 Version 0.3.8 shares indexed names and paths, streams cache writes and limits concurrent parsing of large files. The compact index stays available to shortcuts when you close the panel. Changing workspaces releases it.
 
@@ -12,7 +16,7 @@ Version 0.3.8 shares indexed names and paths, streams cache writes and limits co
 
 1. Click **Project symbols** (magnifier). With an empty query it first lists symbols in the current file; type to search the whole project. Try `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the graph. Selecting a function definition updates the graph unless you have locked its center.
 2. **File outline** follows the active buffer, including unsaved edits. Sort by line, name, function length or kind. Collapse groups in the kind view. `#if ×2` indicates two nested conditions. The outline and project search keep separate filters.
-3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Follow the **Type** link if the type has a unique match. For multiple matches, choose by path and line in **Project symbols**. While project search is open, the selected result takes priority over cursor previews.
+3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Click the underlined type name if the type has a unique match. For multiple matches, choose by path and line in **Project symbols**. While project search is open, the selected result takes priority over cursor previews.
 
 Space-separated fragments match in any order, ignoring case. Use `Power(` for function definitions and prototypes, `#MAX` for macros, `@Motor` for types, `$config` for file-level variables and `?^Read.*Temp$` for a regular expression. Select **Files** to search by filename. Queries allow up to 512 bytes. Project search lists up to 500 matches in pages of 100.
 
@@ -20,7 +24,7 @@ Local variables stay in memory for the active editor. Type links rely on explici
 
 ## Find a function
 
-Use the four-corner button at the end of either toolbar to maximize the call graph or details inside CodeScope. Press it again to restore both sections with the same pin, expanded nodes and preview. An amber pin marks the locked center. A teal accent and a ring around the eye mark the inspected node. The eye opens an accented preview card with the large symbol name, kind and location badge, numbered source lines and an emphasized target line.
+Use the four-corner button at the end of either toolbar to maximize the call graph or details inside CodeScope. Press it again to restore both sections with the same pin, expanded nodes and preview. An amber pin marks the locked center. A teal accent and a ring around the eye mark the inspected node. The eye shows the symbol name, kind, location and numbered source lines with the target highlighted.
 
 Maximize the graph to fit more rows as the panel grows. Long names can wrap to two lines. Hover for the full identifier. Use the arrows beside a column heading to change pages. In a layered graph, each page repeats the parents of branches that continue from the previous page. The eye opens a scrollable preview above the graph. Close it to restore the space.
 

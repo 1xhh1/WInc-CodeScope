@@ -200,6 +200,13 @@ fn preview_handles_column_encoding_and_outdated_lines() {
     old.fill("hello", "buffer");
     assert!(old.snippet.is_empty());
     assert!(old.info.contains("Refresh"));
+    let prefix = format!("/*{}*/ int ", "长行".repeat(90));
+    let mut at = location("rpm", 1);
+    at.column = prefix.chars().count() + 1;
+    let mut view = Preview::new(Hit::local(at.clone()), Default::default());
+    view.fill(&format!("{prefix}rpm = 2;"), "buffer");
+    assert!(view.snippet.starts_with('…') && view.snippet.contains("rpm = 2;"));
+    assert_eq!(view.hit.place, at);
 }
 
 fn ready() -> App {
@@ -2099,4 +2106,91 @@ fn graph_options_filter_and_stop_at_cycle() {
     assert!(a.graph.nodes[n.children[0]].looped);
     click(&mut a, "graph-clear");
     assert_eq!(a.graph.roots[Direction::Out.slot()].len(), 3);
+}
+
+#[test]
+fn graph_suppresses_external_libc_before_truncating_but_keeps_project_edges() {
+    let code = format!(
+        "#define assert(v) Check(v)\nstatic int abs(int v) {{ return v; }}\nvoid Run(){{ printf(); snprintf(); memcmp(); memcpy(); malloc(); free(); fopen(); sqrtf(); clock(); printf(); assert(0); abs(0); Printf(); my_memset(); {} }}",
+        (0..77)
+            .map(|i| format!(" Driver{i}();"))
+            .collect::<String>()
+    );
+    let docs = Docs::from([(1, doc("c", &code))]);
+    let index = crate::index::Index::default();
+    let search = index.search(&docs);
+    let center = &docs[&1].functions[1].place;
+    let edges = search.graph_calls(center, false);
+    assert_eq!(edges.len(), 81);
+    assert_eq!(edges[0].place.name, "assert");
+    assert!(edges[0].is_macro);
+    assert_eq!(edges[1].place.name, "abs");
+    assert!(!edges[1].unresolved);
+    assert_eq!(edges[2].place.name, "Printf");
+    assert_eq!(edges[3].place.name, "my_memset");
+    assert_eq!(edges[80].place.name, "Driver76");
+    assert_eq!(search.graph_calls(&edges[1].place, true)[0].place, *center);
+    assert_eq!(search.calls(center, false)[0].sites.len(), 2);
+}
+
+#[test]
+fn c_filter_is_consistent_across_nested_branches_and_list() {
+    let mut a = App::default();
+    a.opened = true;
+    a.active = Some((1, 3, 6));
+    a.docs.insert(1,doc("c",
+        "void Leaf(){ memset(); }\nvoid Child(){ free(); Leaf(); }\nvoid Root(){ printf(); Child(); }"));
+    a.refresh();
+    click(&mut a, "graph-options");
+    click(&mut a, "graph-levels");
+    let nodes = &a.graph.nodes;
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|n| n.hit.place.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Child", "Leaf"]
+    );
+    assert!(
+        !a.index
+            .search(&a.docs)
+            .has_calls(&nodes[1].hit.place, false)
+    );
+    click(&mut a, "layout");
+    assert!(a.show_list);
+    let list = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(list.contains("Child") && list.contains("Leaf"));
+    assert!(!list.contains("printf") && !list.contains("free") && !list.contains("memset"));
+    click(&mut a, "graph-clear");
+    assert_eq!(a.graph.roots[Direction::Out.slot()].len(), 1);
+}
+
+#[test]
+fn rust_and_c_have_distinct_external_names() {
+    for (lang, code, expected) in [
+        (
+            "rust",
+            "fn go(){ log(); abort(); driver(); }",
+            vec!["log", "abort", "driver"],
+        ),
+        (
+            "cpp",
+            "void go(){ std::log(1); ::abort(); hw::log(1); q.remove(); remove(file); p->free(); driver(); }",
+            vec!["log", "remove", "free", "driver"],
+        ),
+    ] {
+        let docs = Docs::from([(1, doc(lang, code))]);
+        let index = crate::index::Index::default();
+        let calls = index
+            .search(&docs)
+            .graph_calls(&docs[&1].functions[0].place, false);
+        assert!(calls.iter().all(|r| r.sites.len() == 1));
+        assert_eq!(
+            calls
+                .iter()
+                .map(|r| r.place.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

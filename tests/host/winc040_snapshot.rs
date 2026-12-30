@@ -1038,6 +1038,40 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 assert!(tree.contains("diagSettings") && tree.contains("#if ×2"));
                 draw_ready(&mut app);
                 save(&app,&format!("outline-{locale}"));
+                // Exercise the real preview and result hit regions with a variable
+                // from the active buffer. Its #if guard makes it a candidate.
+                send(&notification("winc/input", Json::object([
+                    ("page", text("explore")), ("id", text("symbol-outline-query")),
+                    ("value", text("diagSettings")),
+                ])));
+                let preview = reader_frame!("preview-symbol");
+                assert!(preview.contains("preview-lines-") && preview.contains("SamplingConfig"));
+                save(&app, &format!("variable-{locale}"));
+                for id in ["preview-references", "reference-"] {
+                    let (rect, target) = app.hits.plugin_page.iter()
+                        .find(|(_,hit)| hit.id.starts_with(id))
+                        .map(|(r,hit)| (*r, hit.id.to_string()))
+                        .unwrap_or_else(|| panic!("no hit region for {id}"));
+                    app.code_fake_sent(plugin);
+                    click(&mut app, (rect.x + rect.w / 2.,rect.y + rect.h / 2.));
+                    let tapped = app.code_fake_sent(plugin).into_iter()
+                        .find(|msg| msg.contains("winc/click") && msg.contains(&target))
+                        .unwrap_or_else(|| panic!("no click for {target}"));
+                    send(&tapped);
+                    if id == "preview-references" {
+                        let report = reader_frame!("report-tree");
+                        assert!(report.contains("diagSettings") && report.contains("sampling.c"));
+                        save(&app, &format!("references-{locale}"));
+                    } else {
+                        let (request,ack) = received.recv_timeout(limit).expect("reference jump");
+                        assert_eq!(request.targets.len(),1);
+                        assert_eq!(request.targets[0].path,dir.join("sampling.c"));
+                        ack.send(true).unwrap();
+                        reader_frame!("report-tree");
+                    }
+                }
+                send(&action("report-close"));
+                reader_frame!("symbol-sort");
             }
         }
         let doc_id=app.shown_panel_page().unwrap();
@@ -1693,6 +1727,16 @@ fn codescope_installed(dir: &std::path::Path) -> App {
     let id = "lh.codescope";
     let dest = root.join(id);
     std::fs::create_dir_all(dest.join("locales")).unwrap();
+    // Tab buttons fall back to their full label if the manifest icon is missing.
+    if package.join("icons").is_dir() {
+        std::fs::create_dir_all(dest.join("icons")).unwrap();
+        for entry in std::fs::read_dir(package.join("icons")).unwrap() {
+            let icon = entry.unwrap();
+            if icon.path().extension().is_some_and(|s| s == "svg") {
+                std::fs::copy(icon.path(), dest.join("icons").join(icon.file_name())).unwrap();
+            }
+        }
+    }
     for file in [
         "plugin.json",
         "locales/zh-CN.json",

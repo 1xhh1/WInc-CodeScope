@@ -21,9 +21,19 @@ with tempfile.TemporaryDirectory() as tmp:
         req=h.take("winc/getEditor")
         h.send(id=req["id"],result=snapshot(1,main,"rpm"))
         h.take("winc/render", lambda _: node(h,"report-tree"))
-        rows=node(h,"report-tree")["items"]
-        assert len(rows)==3 and [i["text"].split()[0] for i in rows]==["定义","读写","写"],rows
-        h.send("winc/click",dict(page="explore",id="report-tree",item=rows[-1]["id"]))
+        def matches():
+            groups = node(h,"report-tree")["children"][0]["children"]
+            return [item for group in groups for item in group["children"] if item.get("click")]
+        rows = matches()
+        assert [i["children"][0]["spans"][0]["text"] for i in rows] == ["定义","读写","写入"], rows
+        assert "Run()" in h.screen and "Sample()" in h.screen
+        assert "main.c" in h.screen and "port.c" in h.screen
+        code = rows[-1]["children"][1]["spans"]
+        assert "".join(s if isinstance(s,str) else s["text"] for s in code) == "void Sample(){rpm=3; Done();}"
+        h.click("report-write")
+        h.take("winc/render",lambda _: node(h,"report-tree") and len(matches()) == 1)
+        assert matches()[0]["id"] == rows[-1]["id"] and "main.c" not in h.screen
+        h.click(matches()[0]["id"])
         h.jump(at(remote,1,15))
         h.click("report-close")
         h.take("winc/render",lambda _:h.graph)

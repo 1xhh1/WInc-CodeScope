@@ -16,6 +16,21 @@ pub enum Kind {
     File,
 }
 
+impl Kind {
+    pub fn preview(self, name: &str) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Declaration => "declaration",
+            Self::Type => "type",
+            Self::Constant => "constant",
+            Self::Macro => "macro",
+            Self::Variable if name.contains('.') => "member",
+            Self::Variable => "variable",
+            Self::File => "file",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Extra {
     pub place: Place,

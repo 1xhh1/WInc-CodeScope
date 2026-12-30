@@ -54,6 +54,8 @@ pub struct Doc {
     pub symbols: Vec<crate::symbols::Extra>,
     pub locals: Vec<crate::symbols::Local>,
     fields: Vec<usize>,
+    // Only call sites whose final name collides with libc need qualification metadata.
+    pub(crate) qualified_calls: Vec<(u32, u32)>,
     guards: Vec<(usize, i32)>,
     pub(crate) lines: Vec<usize>,
     // UTF-8 byte ranges into the current snapshot.
@@ -139,7 +141,32 @@ pub fn row<'a>(text: &'a str, starts: &[usize], line: usize) -> Option<&'a str> 
     Some(text[from..end].trim_end_matches(['\r', '\n']))
 }
 
-fn byte_in_line(s: &str, col: usize) -> Option<usize> {
+// Center a bounded display window on the actual occurrence in generated code.
+// Locations and jump columns always refer to the unabridged buffer.
+pub(crate) fn source_excerpt(line: &str, byte: usize) -> String {
+    const LIMIT: usize = 120;
+    if line.chars().nth(LIMIT).is_none() {
+        return line.to_owned();
+    }
+    let before = line.get(..byte).unwrap_or_default();
+    let start = if before.chars().nth(80).is_some() {
+        before.char_indices().rev().nth(32).map_or(0, |(i, _)| i)
+    } else {
+        0
+    };
+    let mut chars = line[start..].chars();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars.by_ref().take(LIMIT));
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn byte_in_line(s: &str, col: usize) -> Option<usize> {
     let n = col.checked_sub(1)?;
     if s.is_ascii() {
         return (n <= s.len()).then_some(n);
@@ -202,6 +229,7 @@ impl Doc {
             symbols: vec![],
             locals: vec![],
             fields: vec![],
+            qualified_calls: vec![],
             guards: vec![],
             names: vec![],
             writes: BTreeMap::new(),
@@ -259,6 +287,7 @@ impl Doc {
         self.symbols.clear();
         self.locals.clear();
         self.fields.clear();
+        self.qualified_calls.clear();
         self.guards.clear();
         Some(())
     }
@@ -412,6 +441,22 @@ impl Doc {
                                 })
                         {
                             let target = self.place(name, editor);
+                            if self.lang != "rust"
+                                && name.start_byte() > node.start_byte()
+                                && crate::index::c_library::contains(&target.name)
+                            {
+                                let prefix = self.text[node.start_byte()..name.start_byte()].trim();
+                                if name.kind() == "field_identifier"
+                                    || (prefix.ends_with("::")
+                                        && !matches!(
+                                            prefix.trim_end_matches("::").trim(),
+                                            "" | "std" | "::std"
+                                        ))
+                                {
+                                    self.qualified_calls
+                                        .push((target.line as u32, target.column as u32));
+                                }
+                            }
                             if self.lang == "rust" || !crate::c_macros::is_wrapper(&target.name) {
                                 self.functions[i].calls.push(target);
                             }
@@ -454,6 +499,7 @@ impl Doc {
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
+                    self.qualified_calls.sort_unstable();
                     if editor {
                         self.guards.sort_unstable();
                         let mut depth = 0;

@@ -131,7 +131,7 @@ class Harness:
 
 def exercise(h, base):
     root = base / "双仓库"
-    center = put(root, "app/center.c", "int Center(void){\n return Leaf();\n}")
+    center = put(root, "app/center.c", "int Center(void){ printf(\"start\"); memset(0,0,0);\n return Leaf();\n}")
     leaf = put(root, "driver/温度.c", "\ufeff/*测🚀*/ int Leaf(void){return 9;}")
     parent = put(root, "lib/other.c", "CREATE_CALLBACK(Parent){ Center(); Center(); }")
     grand = put(root, "lib/upper.c", "void Grand(void){ Parent(); }")
@@ -189,8 +189,11 @@ def exercise(h, base):
     # verification must preserve local results until both directions arrive.
     h.check_server(center, {})
     h.see(expected, "索引推测 · 语言服务返回空结果")
-    h.check_server(center, {"incomingCalls": [{"from": dict(name="Verified", uri=parent.as_uri(),
-        selectionRange={"start": dict(line=0, character=16)})}]})
+    # A language server can return libc calls on both sides of a hierarchy.
+    std = dict(name="printf", uri=(base / "stdio.h").as_uri(),
+               selectionRange={"start": dict(line=0, character=0)})
+    h.check_server(center, {"incomingCalls": [{"from":std}, {"from": dict(name="Verified", uri=parent.as_uri(),
+        selectionRange={"start": dict(line=0, character=16)})}], "outgoingCalls":[{"to":std}]})
     h.see({"Verified", "Center", "Leaf"}, "上游 mock")
     assert "下游 索引推测 · 语言服务返回空结果" in h.screen
     h.click("refresh")

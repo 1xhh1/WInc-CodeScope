@@ -3,9 +3,9 @@ use crate::{
     diagram::{fit, text_units},
     index::Folders,
     model::*,
-    source::Place,
 };
 use serde_json::{Value, json};
+mod source_line;
 
 // Give active switches a visible dot in addition to the theme's selected
 // background. The dark theme's subtle state alone is too easy to miss.
@@ -636,10 +636,27 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
     }
 }
 
+fn reference_button(app: &App, preview: bool) -> Value {
+    let l = app.lang;
+    let tip = if preview {
+        l.text(
+            "Find definitions, reads and writes of this symbol.",
+            "查找此符号的定义、读取和写入位置。",
+        )
+    } else {
+        l.text(
+            "Find definitions, reads and writes at the cursor or selection.",
+            "查找光标或所选符号的定义、读取和写入位置。",
+        )
+    };
+    json!({"type":"button","id":if preview {"preview-references"} else {"references"},
+        "text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":tip})
+}
+
 fn analysis_entries(app: &App, out: &mut Vec<Value>) {
     let l = app.lang;
     let entries = vec![
-        json!({"type":"button","id":"references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of the cursor or selected symbol.","查找光标或所选符号的定义、读取和写入位置。")}),
+        reference_button(app, false),
         json!({"type":"button","id":"call-path","text":l.text("Call path","调用路径"),"icon":"icons/next.svg","tooltip":l.text("Find the shortest static call path to a function.","查找到达目标函数的最短静态调用路径。")}),
         json!({"type":"button","id":"entry-points","text":l.text("Entry points","入口追踪"),"icon":"icons/callers.svg","tooltip":l.text("Trace callers back to candidate entry functions.","反向追踪没有上游调用者的候选入口。")}),
     ];
@@ -962,8 +979,15 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
     let width = if app.width == 0 { 640 } else { app.width };
     let mut out = Vec::new();
     let mut tools = vec![];
-    if width >= 275 {
-        tools.push(json!({"type":"text","spans":[{"text":if file{l.text("File outline","文件大纲")}else{l.text("Project symbols","工程符号")},"bold":true}]}));
+    let title = if file {
+        l.text("File outline", "文件大纲")
+    } else {
+        l.text("Project symbols", "工程符号")
+    };
+    if width >= 315 {
+        tools.push(json!({"type":"heading","text":title}));
+    } else {
+        out.push(json!({"type":"heading","text":title}));
     }
     reader_tools(app, &mut tools);
     tools.push(automatic(app));
@@ -977,12 +1001,34 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         l.text("Return to graph", "返回调用关系"),
         "icons/close.svg",
     ));
-    out.push(strip(tools));
-    candidates(app, &mut out);
-    if file && let Some(doc) = app.active.and_then(|a| app.docs.get(&a.0)) {
-        let name = doc.path.rsplit(['\\', '/']).next().unwrap_or_default();
-        out.push(hint(fit(name, width / 8)));
+    let mut header = vec![strip(tools)];
+    let current = file || f.text.trim().is_empty();
+    let doc = app.active.and_then(|a| app.docs.get(&a.0));
+    let total = s.results.total;
+    if s.due.is_none() && !s.results.error {
+        let scope = if current && let Some(doc) = doc {
+            let name = doc.path.rsplit(['\\', '/']).next().unwrap_or_default();
+            fit(name, (width / 8).saturating_sub(13).max(8))
+        } else {
+            l.text("Project", "整个工程").to_owned()
+        };
+        let count = if !file && total > LIMIT {
+            format!("{LIMIT} / {total}")
+        } else {
+            total.to_string()
+        };
+        let results = if total == 1 {
+            l.text("1 result", "1 项").to_owned()
+        } else {
+            localized!(l, "{count} results", "{count} 项")
+        };
+        header.push(json!({"type":"text","spans":[
+            {"text":scope,"bold":true},
+            {"text":format!("   /   {results}"),"fg":"ansi:blue"}
+        ]}));
     }
+    out.push(section(header));
+    candidates(app, &mut out);
     let placeholder = if file {
         l.text("Filter this file", "筛选当前文件")
     } else {
@@ -991,7 +1037,7 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
             "名称片段、文件、#宏、@类型、$变量、?正则",
         )
     };
-    out.push(json!({"type":"input","id":s.query_id(),"value":f.text,"placeholder":placeholder,"keys":["up","down","escape"]}));
+    let input = json!({"type":"input","id":s.query_id(),"value":f.text,"placeholder":placeholder,"keys":["up","down","escape"]});
     let label = |kind| match kind {
         Kind::Function => l.text("Functions", "函数"),
         Kind::Declaration => l.text("Prototypes", "声明"),
@@ -1007,24 +1053,72 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         .map(|k| k.map_or(l.text("All kinds", "全部符号"), label))
         .collect();
     let mut controls = vec![
-        json!({"type":"select","id":"symbol-filter","options":filters,"value":FILTERS.iter().position(|k|*k==f.kind).unwrap_or_default()}),
+        json!({"type":"select","id":"symbol-filter","compact":true,"icon":"icons/filter.svg","options":filters,"value":FILTERS.iter().position(|k|*k==f.kind).unwrap_or_default()}),
     ];
     if file {
-        controls.push(json!({"type":"select","id":"symbol-sort","options":[l.text("Line","行号"),l.text("Name","名称"),l.text("Length","长度"),l.text("Kind","分类")],"value":f.sort}));
+        controls.push(json!({"type":"select","id":"symbol-sort","compact":true,"options":[l.text("By line","按行号"),l.text("By name","按名称"),l.text("By length","按长度"),l.text("By kind","按分类")],"value":f.sort}));
     }
-    let total = s.results.total;
-    if s.due.is_none() && !s.results.error {
-        let count = if !file && total > LIMIT {
-            format!("{LIMIT} / {total}")
-        } else {
-            total.to_string()
-        };
-        if width >= 340 || !file {
-            controls.push(hint(count));
+    // Keep the full picker for all kinds. Use spare width for the most
+    // frequent filters without wrapping the toolbar or changing its height.
+    if width >= 300
+        && f.text.trim().is_empty()
+        && let Some(doc) = doc
+    {
+        let en = l == crate::locale::Lang::En;
+        let mut room = width.saturating_sub(
+            (if file { 175 } else { 110 })
+                + usize::from(app.preview.is_none()) * 110
+                + usize::from(en) * 24,
+        );
+        let variables = doc
+            .symbols
+            .iter()
+            .filter(|s| s.kind == Kind::Variable)
+            .count();
+        for (kind, id, count, glyph) in [
+            (
+                Kind::Variable,
+                "only-variables",
+                variables,
+                "icons/variable.svg",
+            ),
+            (
+                Kind::Function,
+                "only-functions",
+                doc.functions.len() + doc.declarations.len(),
+                "icons/function.svg",
+            ),
+            (
+                Kind::Macro,
+                "only-macros",
+                doc.macros.len(),
+                "icons/symbol-macro.svg",
+            ),
+        ] {
+            let name = format!("{} {count}", label(kind));
+            let needed = text_units(&name) * 8 + 40;
+            if count == 0 {
+                continue;
+            }
+            if needed > room {
+                break;
+            }
+            room -= needed;
+            let active = f.kind == Some(kind);
+            let tip = if active {
+                l.text("Show all symbols", "显示全部符号")
+            } else if kind == Kind::Function {
+                l.text("Definitions and prototypes", "函数定义和声明")
+            } else {
+                label(kind)
+            };
+            controls.push(json!({"type":"button","id":id,"text":name,"subtle":!active,"icon":glyph,"tooltip":tip}));
         }
     }
-    out.push(row(controls));
-    out.push(strip(vec![json!({"type":"button","id":"references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of the cursor or selected symbol.","查找光标或所选符号的定义、读取和写入位置。")})]));
+    if app.preview.is_none() {
+        controls.push(reference_button(app, false));
+    }
+    out.push(section(vec![input, strip(controls)]));
     if s.auto {
         out.push(hint(l.text("✓ Auto preview is on", "✓ 自动预览已开启")));
     }
@@ -1088,8 +1182,8 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
             let icon = match r.kind {
                 Kind::Function => "icons/function.svg",
                 Kind::Declaration => "winc:code",
-                Kind::Type => "winc:layers",
-                Kind::Macro => "winc:tag",
+                Kind::Type => "icons/symbol-type.svg",
+                Kind::Macro => "icons/symbol-macro.svg",
                 Kind::Variable => "icons/variable.svg",
                 Kind::Constant => "icons/constant.svg",
                 Kind::File => "",
@@ -1101,22 +1195,20 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
                 .and_then(|root| std::path::Path::new(&p.path).strip_prefix(root).ok())
                 .and_then(|s| s.to_str())
                 .unwrap_or(&p.path);
-            let mut detail = if file {
+            let mut detail = if current {
                 if r.lines > 0 {
                     if r.lines == 1 {
-                        localized!(l, "L{}  ·  1 line", "L{}  ·  1 行", p.line)
+                        l.text("1 line", "1 行").to_owned()
                     } else {
-                        localized!(l, "L{}  ·  {} lines", "L{}  ·  {} 行", p.line, r.lines)
+                        localized!(l, "{} lines", "{} 行", r.lines)
                     }
                 } else {
-                    format!("L{}", p.line)
+                    r.ty.clone().unwrap_or_else(|| label(r.kind).to_owned())
                 }
-            } else if r.kind == Kind::File {
-                relative.to_owned()
             } else {
-                format!("{relative}:{}", p.line)
+                relative.to_owned()
             };
-            if file && let Some(doc) = app.active.and_then(|a| app.docs.get(&a.0)) {
+            if current && let Some(doc) = doc {
                 let depth = doc.condition_depth(p.line);
                 if depth > 0 {
                     detail.push_str(&format!("  ·  #if ×{depth}"));
@@ -1127,6 +1219,7 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
                 item["file"] = json!(p.file());
             } else {
                 item["icon"] = json!(icon);
+                item["count"] = json!(p.line);
             }
             if file && f.sort == 3 {
                 if group != Some(r.kind) {
@@ -1143,12 +1236,26 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
         }
         let height = if app.height == 0 { 740 } else { app.height };
         let max_height = if app.preview.is_some() {
-            (height / 3).clamp(132, 360)
+            let toolbar = if width < 315 { 255 } else { 215 };
+            (height.saturating_sub(toolbar + preview_limit(app))).clamp(96, 720)
         } else {
             height.saturating_sub(232).clamp(160, 900)
         };
         let tree = json!({"type":"tree","id":"symbol-tree","items":items,"selected":s.chosen.map(|i|s.item(i))});
-        out.push(json!({"type":"box","style":"flush","maxHeight":max_height,"children":[tree]}));
+        let legend = if current {
+            l.text("Symbol   /   Type or length", "符号   /   类型或长度")
+        } else {
+            l.text("Symbol   /   File", "符号   /   文件")
+        };
+        let mut labels = vec![hint(legend)];
+        if width >= 235 {
+            labels.push(json!({"type":"button","id":"symbol-line","text":l.text("Line","行号"),"disabled":true,"subtle":true}));
+        }
+        // Leave only complete 24 px rows at the bottom of the default Winc font size.
+        let max_height = max_height / 24 * 24;
+        let list =
+            json!({"type":"box","id":"symbol-rows","maxHeight":max_height,"children":[tree]});
+        out.push(json!({"type":"box","style":"surface","gap":6,"children":[strip(labels),list]}));
         let pages = s.results.rows.len().div_ceil(PAGE);
         if pages > 1 {
             let mut prev = icon(
@@ -1175,17 +1282,18 @@ fn symbol_browser(app: &App, file: bool) -> Vec<Value> {
                 "仅列出前 500 项，可继续输入以缩小范围。",
             )));
         }
-        out.push(hint(if width < 320 {
-            l.text("↑ ↓ Preview · Enter Open", "↑ ↓ 预览 · 回车打开")
-        } else {
-            l.text(
-                "↑ ↓ Preview   ·   Enter Open   ·   Esc Back",
-                "↑ ↓ 预览   ·   回车打开   ·   Esc 返回",
-            )
-        }));
+        if app.preview.is_none() {
+            out.push(hint(if width < 320 {
+                l.text("↑ ↓ Preview · Enter Open", "↑ ↓ 预览 · 回车打开")
+            } else {
+                l.text(
+                    "↑ ↓ Preview   ·   Enter Open   ·   Esc Back",
+                    "↑ ↓ 预览   ·   回车打开   ·   Esc 返回",
+                )
+            }));
+        }
     }
     if app.preview.is_some() || s.ambiguous.is_some() {
-        out.push(json!({"type":"separator"}));
         preview(app, &mut out);
     }
     if let Some(center) = &app.graph.center
@@ -1701,14 +1809,12 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
 
 fn preview_limit(app: &App) -> usize {
     let available = if app.height == 0 { 720 } else { app.height };
-    let limit = (available * 2 / 5).clamp(176, 432);
+    let limit = (available * 9 / 20).clamp(246, 478);
     let lines = app
         .preview
         .as_ref()
         .map_or(0, |v| v.snippet.lines().count());
-    // The native box only uses its natural height for short snippets.
-    let header = if app.width < 290 { 196 } else { 164 };
-    limit.min(header + lines * 22)
+    limit.min(172 + lines * 24)
 }
 
 fn kind_label(l: crate::locale::Lang, kind: &str) -> &'static str {
@@ -1721,6 +1827,7 @@ fn kind_label(l: crate::locale::Lang, kind: &str) -> &'static str {
         "constant" => l.text("Constant", "常量"),
         "member" => l.text("Member", "成员"),
         "local" => l.text("Local variable", "局部变量"),
+        "file" => l.text("File", "文件"),
         _ => l.text("Symbol", "符号"),
     }
 }
@@ -1736,68 +1843,108 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     let Some(view) = &app.preview else { return };
     let p = &view.hit.place;
     let l = app.lang;
-    let controls = vec![
-        action(
-            "open",
-            l.text("Open source", "打开源码"),
-            "winc:open",
-            &format!("{}:{}:{}", p.path, p.line, p.column),
-        ),
-        json!({"type":"button","id":"preview-references","text":l.text("Read/write","变量读写"),"icon":"icons/line.svg","tooltip":l.text("Find definitions, reads and writes of this symbol.","查找此符号的定义、读取和写入位置。")}),
+    let width = if app.width == 0 { 640 } else { app.width };
+    let wide = width >= 420 && text_units(&p.name) * 11 + 215 <= width;
+    let title = json!({"type":"heading","id":"preview-symbol","text":p.name});
+    let mut items = vec![];
+    let mut controls = vec![];
+    if wide {
+        controls.push(title);
+    } else {
+        items.push(title);
+    }
+    let line = view.snippet.lines().nth(p.line.saturating_sub(view.start));
+    let tip = format!(
+        "{}:{}:{}\n{}",
+        p.path,
+        p.line,
+        p.column,
+        line.unwrap_or_default().trim()
+    );
+    let mut open = action("open", l.text("Open source", "打开源码"), "winc:open", &tip);
+    open["compact"] = json!(width < 300 || wide && width < 560);
+    controls.extend([
+        reference_button(app, true),
+        open,
         icon(
             "close",
             l.text("Hide preview", "收起预览"),
             "icons/close.svg",
         ),
-    ];
-    let location = format!("{}  ·  L{}:{}", p.file(), p.line, p.column);
-    let mut items = vec![
-        json!({"type":"heading","id":"preview-symbol","text":p.name}),
-        json!({"type":"text","spans":[
-            {"text":format!("◆ {}  ", kind_label(l, view.kind)),"bold":true,"fg":"#20A7A7"},
-            {"text":location,"dim":true}
-        ]}),
-        strip(controls),
-    ];
-    if let Some((name, target)) = &app.reader.ty {
-        let title = localized!(l, "Type  ·  {name}", "类型  ·  {name}");
-        items.push(if target.is_some() {
-            json!({"type":"link","text":title,"id":"preview-type"})
-        } else {
-            hint(title)
-        });
+    ]);
+    if wide {
+        items.push(strip(std::mem::take(&mut controls)));
     }
-    items.push(hint(&view.info));
+    let kind = kind_label(l, view.kind);
+    let mut meta = vec![json!({"text":kind,"fg":"ansi:cyan","bold":true})];
+    let ty = app.reader.ty.as_ref();
+    if let Some((name, target)) = ty {
+        meta.push(json!({"text":"   /   ","dim":true}));
+        let mut ty_span = json!({"text":name,"bold":true});
+        if target.is_some() {
+            ty_span["link"] = json!("preview-type");
+        }
+        meta.push(ty_span);
+    }
+    let file = fit(p.file(), (width / 8).saturating_sub(14).max(8));
+    let location = format!("{file}  ·  L{}:{}", p.line, p.column);
+    let joined = text_units(kind)
+        + ty.map_or(0, |(name, _)| text_units(name) + 6)
+        + text_units(&location)
+        + 8;
+    if joined * 8 <= width {
+        meta.push(json!({"text":format!("    {location}"),"dim":true}));
+    }
+    items.push(json!({"type":"text","id":if ty.is_some_and(|(_,t)| t.is_some()) {"preview-type"} else {"preview-meta"},"spans":meta}));
+    if joined * 8 > width {
+        items.push(hint(location));
+    }
+    if !wide {
+        items.push(strip(controls));
+    }
     if !view.snippet.is_empty() {
+        items.push(json!({"type":"separator"}));
+        let digits = (view.start + view.snippet.lines().count().saturating_sub(1))
+            .to_string()
+            .len()
+            .max(2);
+        let ty = ty.map(|(name, _)| name.as_str());
         let lines: Vec<Value> = view
             .snippet
             .lines()
             .enumerate()
             .map(|(i, line)| {
-                let number = view.start.saturating_add(i);
+                let number = view.start + i;
                 let target = number == p.line;
-                let mut node = json!({"type":"text","spans":[
-                    {"text":format!("{number:>4} │ "),"dim":!target},
-                    {"text":line,"bold":target}
-                ]});
-                if target {
-                    node["tone"] = json!("info");
-                }
-                node
+                let mut spans = vec![
+                    json!({"text":format!("{number:>digits$}  "),"dim":!target,"bold":target}),
+                ];
+                spans.extend(source_line::spans(
+                    &line.replace('\t', "    "),
+                    &p.name,
+                    ty,
+                    target,
+                ));
+                let row = json!({"type":"text","mono":true,"spans":spans});
+                // Identical insets keep the gutter aligned even on the highlighted line.
+                json!({"type":"box","style":"flush","selected":target,"children":[row]})
             })
             .collect();
-        items.push(json!({"type":"box","style":"flush","gap":2,"children":lines}));
+        let mut source = json!({"type":"box","id":format!("preview-lines-{}",app.preview_id),"gap":0,"children":lines});
+        if app.reader.visible() || app.panel == Panel::Graph {
+            let header = if wide { 116 } else { 166 };
+            let rows = (preview_limit(app).saturating_sub(header).div_ceil(24)).max(5);
+            source["maxHeight"] = json!(rows * 24);
+        }
+        items.push(source);
     }
-    if app.panel == Panel::Graph || app.reader.visible() {
-        out.push(json!({
-            "type":"box", "id":"graph-peek", "style":"card", "selected":true, "gap":8,
-            "maxHeight":preview_limit(app), "children":items
-        }));
+    items.push(hint(&view.info));
+    let id = if app.panel == Panel::Graph || app.reader.visible() {
+        "graph-peek"
     } else {
-        out.push(
-            json!({"type":"box","id":"preview-card","style":"card","selected":true,"gap":8,"children":items}),
-        );
-    }
+        "preview-card"
+    };
+    out.push(json!({"type":"box","id":id,"style":"card","gap":6,"children":items}));
 }
 
 fn preprocessor(app: &App, out: &mut Vec<Value>) {
@@ -1960,11 +2107,10 @@ fn report(app: &App) -> Vec<Value> {
     let count = r.result.rows.len();
     let visible = r.visible();
     let mut out = vec![];
-    let mut buttons = vec![icon(
-        "report-close",
-        l.text("Close", "关闭"),
-        "icons/close.svg",
-    )];
+    let width = if app.width == 0 { 640 } else { app.width };
+    let controls = if visible > 32 { 100 } else { 40 };
+    let title = fit(&r.title, width.saturating_sub(controls).max(120) / 10);
+    let mut buttons = vec![json!({"type":"heading","text":title})];
     if r.page > 0 {
         buttons.push(icon(
             "report-prev",
@@ -1979,8 +2125,11 @@ fn report(app: &App) -> Vec<Value> {
             "icons/next.svg",
         ));
     }
-    let title = fit(&r.title, app.width.saturating_sub(110).max(120) / 8);
-    buttons.push(json!({"type":"text","spans":[{"text":title,"bold":true}]}));
+    buttons.push(icon(
+        "report-close",
+        l.text("Close", "关闭"),
+        "icons/close.svg",
+    ));
     out.push(strip(buttons));
     if r.due.is_some() {
         out.push(hint(l.text("Searching…", "正在查找…")));
@@ -1997,20 +2146,29 @@ fn report(app: &App) -> Vec<Value> {
             out.push(hint(l.text("No reachable match", "未找到可达结果")));
         }
     } else {
-        let summary = if r.filter == RefFilter::All || visible == count {
-            localized!(
-                l,
-                "{count} locations · {files} files checked",
-                "{count} 处位置 · 已检查 {files} 个文件"
-            )
+        let locations = if visible == count {
+            count.to_string()
         } else {
-            localized!(
-                l,
-                "{visible}/{count} locations · {files} files checked",
-                "{visible}/{count} 处位置 · 已检查 {files} 个文件"
-            )
+            format!("{visible} / {count}")
         };
-        out.push(hint(summary));
+        let summary = match l {
+            crate::locale::Lang::Zh => format!("{locations} 处位置   ·   已检查 {files} 个文件"),
+            crate::locale::Lang::En => {
+                let unit = if count == 1 { "location" } else { "locations" };
+                let scope = if files == 1 { "file" } else { "files" };
+                format!("{locations} {unit}   ·   {files} {scope} checked")
+            }
+        };
+        let mut meta = vec![
+            json!({"text":l.text("References", "变量读写"), "fg":"ansi:cyan","bold":true}),
+            json!({"text":format!("    {summary}")}),
+        ];
+        if visible > 32 {
+            meta.push(
+                json!({"text":format!("    {} / {}",r.page+1,visible.div_ceil(32)),"dim":true}),
+            );
+        }
+        out.push(json!({"type":"text","spans":meta}));
         let filters = [
             (RefFilter::All, "report-all", "All", "全部"),
             (RefFilter::Read, "report-read", "Read", "读取"),
@@ -2027,17 +2185,21 @@ fn report(app: &App) -> Vec<Value> {
         let buttons: Vec<Value> = filters
             .iter()
             .map(|&(filter, id, en, zh)| {
-                let label = format!("{} {}", l.text(en, zh), r.count(filter));
-                json!({"type":"button","id":id,"text":format!("{}{}",if r.filter == filter { "✓ " } else { "" },label),"subtle":r.filter!=filter,"tooltip":format!("{}  {}",l.text(en,zh),r.count(filter))})
+                let n = r.count(filter);
+                let active = r.filter == filter;
+                let mark = if active { "✓ " } else { "" };
+                json!({"type":"button","id":id,"text":format!("{mark}{} {n}",l.text(en, zh)),
+                      "subtle":!active,"disabled":n == 0 && !active})
             })
             .collect();
-        if app.width == 0 || app.width >= 460 {
-            out.push(strip(buttons));
-        } else {
-            for chunk in buttons.chunks(3) {
-                out.push(strip(chunk.to_vec()));
-            }
-        }
+        let cols = match app.width {
+            1..=270 => 2,
+            271..=465 => 3,
+            _ => 6,
+        };
+        out.push(section(
+            buttons.chunks(cols).map(|b| strip(b.to_vec())).collect(),
+        ));
     }
     if r.result.partial {
         out.push(hint(l.text(
@@ -2045,36 +2207,80 @@ fn report(app: &App) -> Vec<Value> {
             "结果不完整，请检查范围、索引或数量上限",
         )));
     }
-    let visible_rows: Vec<(usize, &(Place, crate::index::references::Access))> = r
+    let page = r
         .result
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, (_, access))| r.shows(*access))
-        .collect();
-    let items: Vec<Value> = visible_rows
-        .iter()
+        .filter(|(_, row)| r.shows(row.access))
         .skip(r.page * 32)
-        .take(32)
-        .map(|(i, (p, k))| {
-            let label = match k {
-                Step(n) => format!("{n}"),
-                Entry => l.text("Entry?", "可能入口").to_owned(),
-                Definition => l.text("Definition", "定义").to_owned(),
-                Read => l.text("Read", "读").to_owned(),
-                Write => l.text("Write", "写").to_owned(),
-                Both => l.text("Read + write", "读写").to_owned(),
-                Candidate => l.text("Candidate", "待确认").to_owned(),
+        .take(32);
+    if r.path {
+        let items: Vec<_> = page.map(|(i,row)| {
+            let p = &row.place;
+            let label = match row.access {
+                Step(n) => n.to_string(),
+                _ => l.text("Entry?", "可能入口").to_owned(),
             };
             json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
-        })
-        .collect();
-    if !items.is_empty() {
-        out.push(json!({"type":"tree","id":"report-tree","items":items}));
-    } else if !r.path {
+        }).collect();
+        if !items.is_empty() {
+            out.push(json!({"type":"tree","id":"report-tree","items":items}));
+        }
+    } else if visible == 0 {
         out.push(hint(
             l.text("No locations in this category.", "该分类下没有位置。"),
         ));
+    } else {
+        let mut groups = vec![];
+        let mut current: Option<&str> = None;
+        let mut items = vec![];
+        for (i, row) in page {
+            let p = &row.place;
+            if current != Some(p.path.as_str()) {
+                if !items.is_empty() {
+                    groups.push(json!({"type":"box","style":"surface","gap":6,"children":items}));
+                    items.clear();
+                }
+                current = Some(&p.path);
+                let file = app
+                    .index
+                    .root
+                    .as_ref()
+                    .and_then(|root| std::path::Path::new(&p.path).strip_prefix(root).ok())
+                    .and_then(|v| v.to_str())
+                    .unwrap_or(&p.path);
+                items.push(json!({"type":"text","spans":[{"text":file,"bold":true}]}));
+                items.push(json!({"type":"separator"}));
+            }
+            let (label, color) = match row.access {
+                Definition => (l.text("Definition", "定义"), "ansi:cyan"),
+                Read => (l.text("Read", "读取"), "ansi:blue"),
+                Write => (l.text("Write", "写入"), "ansi:yellow"),
+                Both => (l.text("Read + write", "读写"), "ansi:magenta"),
+                _ => (l.text("Check", "待确认"), "ansi:red"),
+            };
+            let mut meta = vec![json!({"text":label,"fg":color,"bold":true})];
+            if let Some(name) = &row.function {
+                meta.push(json!({"text":format!("    {name}()")}));
+            }
+            meta.push(json!({"text":format!("    L{}:{}",p.line,p.column),"dim":true}));
+            let code = source_line::spans(&row.excerpt, &p.name, None, false);
+            items.push(
+                json!({"type":"box","id":format!("reference-{}-{i}", r.stamp),
+                "click":true,"style":"flush","gap":2,"children":[
+                    {"type":"text","spans":meta},
+                    {"type":"text","mono":true,"spans":code}
+                ]}),
+            );
+        }
+        groups.push(json!({"type":"box","style":"surface","gap":6,"children":items}));
+        let height = if app.height == 0 { 720 } else { app.height };
+        let reserve = if app.width < 466 { 210 } else { 150 };
+        let key = format!("report-page-{}-{:?}-{}", r.stamp, r.filter, r.page);
+        let list = json!({"type":"box","id":key,"maxHeight":height.saturating_sub(reserve).max(160),
+            "gap":10,"children":groups});
+        out.push(json!({"type":"box","id":"report-tree","children":[list]}));
     }
     out
 }

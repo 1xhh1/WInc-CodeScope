@@ -52,6 +52,14 @@ def exercise(exe, base, locale):
         h.take("winc/render", lambda _: node(h, "symbol-tree"))
         labels = {s["text"] for s in node(h, "symbol-tree")["items"]}
         assert "stale" not in labels and "unsaved" in labels
+        h.send("winc/pageResized", dict(page="explore", width=624, height=950))
+        h.take("winc/render", lambda _: node(h,"only-variables"))
+        h.click("only-variables")
+        h.take("winc/render", lambda _: node(h,"symbol-filter")["value"] == 5)
+        assert [s["text"] for s in node(h,"symbol-tree")["items"]] == ["unsaved"]
+        h.click("only-variables")
+        h.take("winc/render", lambda _: node(h,"symbol-filter")["value"] == 0)
+        assert {s["text"] for s in node(h,"symbol-tree")["items"]} == labels
         assert query(h, "power cycle(", power) == ["PowerCycle", "CyclePower"]
         for key, name in [("down", "CyclePower"), ("up", "PowerCycle")]:
             h.send("winc/key", dict(page="explore", id="symbol-query", key=key))
@@ -65,14 +73,28 @@ def exercise(exe, base, locale):
         assert ("已锁定" if zh else "Locked") in h.graph["source"]
         old = node(h, "symbol-tree")["items"][0]["id"]
         assert query(h, "#max", header) == ["MAX_POWER"]
+        assert node(h,"preview-meta")["spans"][0]["text"] == ("宏" if zh else "Macro")
         assert query(h, "@motor", header) == ["Motor"]
         assert set(query(h, "$motor", header)) == {"g_motor", "Motor.v"}
         assert query(h, "$g_motor", header) == ["g_motor"]
         assert node(h, "preview-type")
+        def preview_lines():
+            card = node(h, "graph-peek")
+            assert "maxHeight" not in card and node(h, "preview-references") and node(h, "open")
+            lines, = [n for n in card["children"] if n.get("id", "").startswith("preview-lines-")]
+            assert lines["maxHeight"] > 0
+            target, = [n for n in lines["children"] if n.get("selected")]
+            spans = target["children"][0]["spans"]
+            assert any(isinstance(s,dict) and s.get("underline") and
+                       s.get("text") == node(h, "preview-symbol")["text"] for s in spans)
+            return lines["id"]
+        initial = preview_lines()
+        assert "Global variable" in h.screen or "全局变量" in h.screen
         h.click("preview-type")
         read = h.take("winc/readFile")
         h.send(id=read["id"], result={"text": header.read_text(encoding="utf8")})
         h.take("winc/render", lambda _: node(h, "preview-symbol")["text"] == "Motor" and "typedef" in h.screen)
+        assert preview_lines() != initial
         h.send("winc/input", dict(page="explore", id="symbol-query", value="?["))
         h.take("winc/render", lambda _: "512" in h.screen and not node(h, "symbol-tree"))
         h.send("winc/click", dict(page="explore", id="symbol-tree", item=old))

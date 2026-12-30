@@ -287,6 +287,17 @@ impl App {
                     self.show_symbol(p, None);
                 }
             }
+            "only-variables" | "only-functions" | "only-macros" if self.reader.visible() => {
+                let kind = match id {
+                    "only-variables" => Kind::Variable,
+                    "only-functions" => Kind::Function,
+                    _ => Kind::Macro,
+                };
+                let filter =
+                    &mut self.reader.filters[usize::from(self.reader.mode == Some(View::Outline))];
+                filter.kind = (filter.kind != Some(kind)).then_some(kind);
+                self.reload_symbols(true);
+            }
             "symbol-close" if self.reader.visible() => {
                 self.leave_reader();
                 return true;

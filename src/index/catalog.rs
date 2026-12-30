@@ -58,6 +58,7 @@ impl Names {
 
 pub(super) struct File {
     pub stamp: Option<(u64, u64)>,
+    pub qualified_calls: Box<[(u32, u32)]>,
     path: Range<usize>,
     normalized: Range<usize>,
     pub functions: Range<usize>,
@@ -240,6 +241,7 @@ impl Catalog {
         }
         self.files.push(File {
             stamp: None,
+            qualified_calls: Box::default(),
             path,
             normalized: lookup,
             functions: start_f..self.functions.len(),
@@ -312,7 +314,9 @@ impl Catalog {
             })
             .collect();
         out.insert(path.to_owned(), functions, macros, decls, extras)?;
-        out.files.last_mut()?.stamp = Some(stamp);
+        let reused = out.files.last_mut()?;
+        reused.stamp = Some(stamp);
+        reused.qualified_calls.clone_from(&f.qualified_calls);
         Some(())
     }
     pub fn type_of(&self, x: &ExtraSite) -> Option<&str> {
@@ -338,6 +342,10 @@ impl Catalog {
                 self.normalized_path(&self.files[id.0 as usize]) == normalized
             })
             .copied()
+    }
+    pub fn qualified_calls(&self, path: &str) -> &[(u32, u32)] {
+        self.file_id(&key(path))
+            .map_or(&[], |id| &self.files[id.0 as usize].qualified_calls)
     }
     pub fn file_path(&self, file: &File) -> &str {
         &self.paths[file.path.clone()]
@@ -423,12 +431,6 @@ impl<'a> FunctionView<'a> {
             place: f.place.clone(),
             file_local: f.file_local,
             calls: Calls::Editor(&f.calls),
-        }
-    }
-    pub fn has_calls(&self) -> bool {
-        match self.calls {
-            Calls::Editor(c) => !c.is_empty(),
-            Calls::Index(_, c) => !c.is_empty(),
         }
     }
     // Only materialize the call sites required by the visible graph.

@@ -109,6 +109,7 @@ pub struct App {
     pub options: GraphOptions,
     pub graph: Graph,
     pub preview: Option<Preview>,
+    pub preview_id: u64,
     pub marks: Marks,
     pub locked: bool,
     pub opened: bool,
@@ -919,7 +920,7 @@ impl App {
         let mut relations = self
             .index
             .search(&self.docs)
-            .calls(&q.target, dir == Direction::In);
+            .graph_calls(&q.target, dir == Direction::In);
         if let Some(map) = &self.profiles.map {
             self.profiles.unknown |= map.filter(&mut relations);
         }
@@ -1272,9 +1273,18 @@ impl App {
     fn apply_calls(&mut self, q: &Query, dir: Direction, r: &Value) {
         if let Some(rows) = r["result"].as_array() {
             let enc = r["encoding"].as_str().unwrap_or("utf-16");
+            let search = self.index.search(&self.docs);
+            let mut resolved = false;
             let hits: Vec<_> = rows
                 .iter()
-                .filter_map(|v| Hit::lsp(&v[dir.field()], enc, &self.docs))
+                .filter_map(|v| {
+                    let item = &v[dir.field()];
+                    let hit = Hit::lsp(item, enc, &self.docs)?;
+                    resolved = true;
+                    // LSP SymbolKind.Method is a member even if named "remove" or "log".
+                    (item["kind"] == 6 || !search.external_c_call(&q.target, &hit.place))
+                        .then_some(hit)
+                })
                 .filter(|h| self.accept_call(&h.place, false, false))
                 .take(81)
                 .collect();
@@ -1282,7 +1292,7 @@ impl App {
                 self.fallback_one(
                     q,
                     dir,
-                    if rows.is_empty() {
+                    if rows.is_empty() || resolved {
                         Fallback::Empty
                     } else {
                         Fallback::Unavailable(
@@ -1292,8 +1302,7 @@ impl App {
                     },
                 );
             } else {
-                let search = self.index.search(&self.docs);
-                let local = search.calls(&q.target, dir == Direction::In);
+                let local = search.graph_calls(&q.target, dir == Direction::In);
                 self.graph.populate(q.parent, dir, hits, &q.server);
                 let indices = q
                     .parent
@@ -1575,6 +1584,18 @@ impl App {
         self.render();
     }
     fn preview_kind(&self, p: &Place) -> &'static str {
+        // The selected index row also knows about unopened files, prototypes
+        // and macros that cannot be inferred from a returned source snippet.
+        if self.reader.visible()
+            && self.reader.chosen_by_user
+            && let Some(row) = self
+                .reader
+                .chosen
+                .and_then(|i| self.reader.results.rows.get(i))
+            && row.at.same(p)
+        {
+            return row.kind.preview(&p.name);
+        }
         if let Some(d) = by_path(&self.docs, &p.path) {
             if let Some(offset) = d.offset(p.line, p.column) {
                 if d.is_field(offset) {
@@ -1596,13 +1617,7 @@ impl App {
                 return "macro";
             }
             if let Some(s) = d.symbols.iter().find(|s| s.place.same(p)) {
-                return match s.kind {
-                    crate::symbols::Kind::Type => "type",
-                    crate::symbols::Kind::Constant => "constant",
-                    crate::symbols::Kind::Macro => "macro",
-                    crate::symbols::Kind::Variable => "variable",
-                    _ => "symbol",
-                };
+                return s.kind.preview(&p.name);
             }
         }
         let search = self.index.search(&self.docs);
@@ -1613,12 +1628,12 @@ impl App {
         {
             return "type";
         }
-        if search
+        if let Some(s) = search
             .extra_named(&p.path, &p.name, false)
-            .iter()
-            .any(|s| s.place.same(p))
+            .into_iter()
+            .find(|s| s.place.same(p))
         {
-            return "variable";
+            return s.kind.preview(&p.name);
         }
         if search.find(p).is_some_and(|f| f.place.same(p)) {
             return "function";
@@ -1626,6 +1641,7 @@ impl App {
         "symbol"
     }
     fn load_preview(&mut self, hit: Hit) {
+        self.preview_id = self.preview_id.wrapping_add(1);
         self.reader.clear_context();
         self.cancel(true);
         let mut view = Preview::new(hit, self.lang);

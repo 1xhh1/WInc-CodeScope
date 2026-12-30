@@ -327,11 +327,12 @@ impl Preview {
             let lines: Vec<String> = (start..=end)
                 .map(|n| {
                     let line = row(text, &starts, n).unwrap_or_default();
-                    if line.chars().nth(120).is_some() {
-                        format!("{}…", line.chars().take(120).collect::<String>())
+                    let at = if n == p.line {
+                        byte_in_line(line, p.column).unwrap_or_default()
                     } else {
-                        line.into()
-                    }
+                        0
+                    };
+                    source_excerpt(line, at)
                 })
                 .collect();
             self.snippet = lines.join("\n");

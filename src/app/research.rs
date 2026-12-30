@@ -27,6 +27,7 @@ impl RefFilter {
 
 #[derive(Default)]
 pub struct Research {
+    pub stamp: u64,
     pub title: String,
     pub path: bool,
     pub page: usize,
@@ -43,14 +44,14 @@ impl Research {
         self.result
             .rows
             .iter()
-            .filter(|(_, access)| filter.accepts(*access))
+            .filter(|row| filter.accepts(row.access))
             .count()
     }
     pub fn visible(&self) -> usize {
         self.result
             .rows
             .iter()
-            .filter(|(_, access)| self.shows(*access))
+            .filter(|row| self.shows(row.access))
             .count()
     }
 }
@@ -60,7 +61,9 @@ impl App {
     }
     fn begin_references(&mut self, found: Option<(String, Job)>) {
         if let Some((title, job)) = found {
+            self.next += 1;
             self.research = Research {
+                stamp: self.next,
                 title,
                 job: Some(job),
                 due: Some(Instant::now() + Duration::from_millis(50)),
@@ -128,8 +131,6 @@ impl App {
     fn set_filter(&mut self, filter: RefFilter) {
         self.research.filter = filter;
         self.research.page = 0;
-        let pages = self.research.visible().div_ceil(32).max(1);
-        self.research.page = self.research.page.min(pages - 1);
     }
     pub(super) fn research_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
@@ -183,13 +184,28 @@ impl App {
             "report-next" if (self.research.page + 1) * 32 < self.research.visible() => {
                 self.research.page += 1;
             }
-            "report-tree" => {
-                if let Some((at, _)) = p["item"]
+            "report-tree" if self.research.path => {
+                if let Some(row) = p["item"]
                     .as_str()
                     .and_then(|v| v.parse().ok())
                     .and_then(|i: usize| self.research.result.rows.get(i))
                 {
-                    self.open_hit(Hit::local(at.clone()));
+                    self.open_hit(Hit::local(row.place.clone()));
+                }
+                return true;
+            }
+            _ if id.starts_with("reference-") => {
+                let r = &self.research;
+                if !r.path
+                    && let Some((stamp, index)) = id
+                        .strip_prefix("reference-")
+                        .and_then(|s| s.split_once('-'))
+                    && stamp.parse().ok() == Some(r.stamp)
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some(row) = r.result.rows.get(index)
+                    && r.shows(row.access)
+                {
+                    self.open_hit(Hit::local(row.place.clone()));
                 }
                 return true;
             }
@@ -202,7 +218,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::references::Access;
+    use crate::index::references::{Access, Row};
     #[test]
     fn reference_filters_count_and_select_access_kinds() {
         let at = |line| Place {
@@ -213,11 +229,11 @@ mod tests {
         };
         let report = Report {
             rows: vec![
-                (at(1), Access::Definition),
-                (at(2), Access::Read),
-                (at(3), Access::Write),
-                (at(4), Access::Both),
-                (at(5), Access::Candidate),
+                Row::new(at(1), Access::Definition),
+                Row::new(at(2), Access::Read),
+                Row::new(at(3), Access::Write),
+                Row::new(at(4), Access::Both),
+                Row::new(at(5), Access::Candidate),
             ],
             partial: false,
             examined: 1,
