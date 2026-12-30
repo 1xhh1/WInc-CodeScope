@@ -1,4 +1,4 @@
-# CodeScope 0.3.9
+# CodeScope 0.3.10
 
 Open the common parent folder of all related source trees in Winc. Place the cursor on a C, C++ or Rust function and click the **layers icon** in the tab bar. You can also press **Ctrl+Alt+G** or **Ctrl+F9**, or right-click in the editor and choose **CodeScope · Toggle Panel**. If Winc hides the panel in a narrow window, try widening the window.
 

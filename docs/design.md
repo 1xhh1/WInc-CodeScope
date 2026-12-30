@@ -1,4 +1,4 @@
-# CodeScope 0.3.9 · Winc 0.4.0
+# CodeScope 0.3.10 · Winc 0.4.0
 
 ## 宏与界面语言
 

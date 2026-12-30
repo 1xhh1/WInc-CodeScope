@@ -881,12 +881,48 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 }
             }};
         }
+        // Use the actual panel's right-click target and Winc's background SVG
+        // rasterizer. The test host keeps its clipboard private. Paste into a
+        // separate Markdown editor, then inspect the file the editor saved.
+        let copy_graph = |app: &mut App, name: &str, dark: bool| {
+            use crate::app::input::context_menu::MenuCommand;
+            let rect = app.hits.page_images[0].rect;
+            let start = Instant::now();
+            app.clipboard.copied_image = None;
+            app.context_click(rect.x + 18., rect.y + 42.);
+            app.run_menu_command(MenuCommand::CopyImage);
+            while app.clipboard.copied_image.is_none() {
+                app.poll_copied_images();
+                assert!(start.elapsed() < limit, "Copy Image timed out: {name}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let dest = dir.join(name);
+            std::fs::create_dir_all(&dest).unwrap();
+            let note = dest.join("notes.md");
+            std::fs::write(&note, "").unwrap();
+            let mut editor = app_with(&note, dark);
+            editor.clipboard.copied_image = app.clipboard.copied_image.take();
+            editor.paste();
+            let png = std::fs::read(dest.join("image.png")).unwrap();
+            assert_eq!(editor.clipboard.copied_image.as_ref(), Some(&png));
+            let pic = winc_preview::image::load_bytes_within(&png, 12_000_000).unwrap();
+            eprintln!("Copy Image {locale} {name} {:?} -> {} x {}, transparent={}",
+                rect, pic.width, pic.height, pic.transparent);
+            if let Some(out) = std::env::var_os("CODESCOPE_TEST_PNG") {
+                std::fs::write(PathBuf::from(out).join(format!("copy-{locale}-{name}.png")), png).unwrap();
+            }
+        };
         send(&panel_size(&mut app, 684, 1024));
         cycle_frame!("on_change");
         send(&action("refresh"));
         send(&notification("winc/selectionChanged", cycle_doc.clone()));
         cycle_frame!("StartChannelConversion");
         send(&action("lock"));
+        cycle_frame!("StartChannelConversion");
+        send(&panel_size(&mut app, 682, 1024));
+        cycle_frame!("StartChannelConversion");
+        copy_graph(&mut app, "split", false);
+        send(&panel_size(&mut app, 684, 1024));
         cycle_frame!("StartChannelConversion");
         send(&action("maximize-graph"));
         cycle_frame!("StartChannelConversion");
@@ -919,6 +955,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         cycle_frame!("StoreChannelStatistics");
         assert_eq!(count_cards(&app), 16);
         save(&app, &format!("cycle-{locale}-684"));
+        copy_graph(&mut app, "maximized", true);
         send(&graph_click(&mut app, "peek-", "RunMeasurementTask"));
         cycle_frame!("preview-symbol");
         assert!(count_cards(&app) < 16);
@@ -954,6 +991,9 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                 assert!(count > 9, "underused panel {width} x {height}");
             }
             save(&app, &format!("cycle-{locale}-{width}-{height}"));
+            if width == 728 {
+                copy_graph(&mut app, "light", true);
+            }
         }
         send(&action("maximize-graph"));
         cycle_frame!("StoreChannelStatistics");

@@ -17,8 +17,8 @@ const MIN_GAP: i32 = 22;
 const PEEK_W: i32 = 27;
 const FOLD_W: i32 = 27;
 const INK: &str = "currentColor";
-const ACCENT: &str = "#429aca";
-// Use shape as well as hue. Text always inherits the host's theme contrast.
+const ACCENT: &str = "#328ec1";
+// Use shape as well as hue. Winc supplies the theme text color.
 const PINNED: &str = "#d99b38";
 const INSPECTING: &str = "#20ad99";
 
@@ -154,6 +154,34 @@ fn wrap_name(name: &str, width: i32) -> Option<(i32, &str, &str)> {
     fallback.map(|(_, size, at)| (size, &name[..at], &name[at..]))
 }
 
+// Winc lays out the media box in logical pixels, but Copy Image renders the
+// intrinsic SVG size. Use an integer multiple so the viewBox and hotspots
+// stay aligned. Avoid magnifying already large canvases in the host.
+fn copy_scale(width: i32, height: i32) -> i32 {
+    if width.max(height) <= 2048 && width * height <= 1_000_000 {
+        2
+    } else {
+        1
+    }
+}
+
+fn svg_start(width: i32, height: i32) -> String {
+    let scale = copy_scale(width, height);
+    // The SVG is shared by the panel and clipboard. Winc exposes the theme
+    // foreground as currentColor, but no panel background. Overlay it on
+    // itself to strengthen lights and darks, invert with white, then add a
+    // subtle cool tint. The opaque base also covers gaps between cards.
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {width} {height}">
+<rect width="100%" height="100%" fill="currentColor"/>
+<rect width="100%" height="100%" fill="currentColor" style="mix-blend-mode:overlay"/>
+<rect width="100%" height="100%" fill="#fff" style="mix-blend-mode:difference"/>
+<rect width="100%" height="100%" fill="#5882ff" fill-opacity="0.12"/>"##,
+        width * scale,
+        height * scale,
+    )
+}
+
 impl Drawing {
     fn spot(&mut self, id: String, [x, y, w, h]: [i32; 4], tip: &str) {
         self.spots.push(json!({"id": id, "x":x,"y":y,"w":w,"h":h,
@@ -194,7 +222,7 @@ impl Drawing {
 
     fn heading(&mut self, x: i32, y: i32, color: &str, title: &str) {
         let title = escape(title);
-        write!(self.svg,r#"<text x="{x}" y="{y}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="13" font-weight="600" fill="{color}" fill-opacity="0.88">{title}</text>"#).unwrap();
+        write!(self.svg,r#"<text x="{x}" y="{y}" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="13" font-weight="600" fill="{color}" fill-opacity="0.96">{title}</text>"#).unwrap();
     }
 
     fn card(&mut self, app: &App, rect: Rect, idx: Option<usize>, place: &Place) {
@@ -212,7 +240,7 @@ impl Drawing {
         } else if chosen {
             (INSPECTING, 0.14, 0.95)
         } else {
-            (INK, 0.045, 0.17)
+            (INK, 0.055, 0.26)
         };
         write!(self.svg,r#"<rect x="{x}" y="{y}" width="{w}" height="{NODE}" rx="6" fill="{fill}" fill-opacity="{opacity}" stroke="{fill}" stroke-opacity="{stroke_alpha}"/>"#).unwrap();
         if pinned || chosen {
@@ -325,7 +353,7 @@ impl Drawing {
         } else {
             location_label(&detail, room)
         };
-        write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" fill-opacity="0.82" font-size="12" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,fy+4,escape(&sub)).unwrap();
+        write!(self.svg,r#"<text x="{}" y="{}" fill="{INK}" fill-opacity="0.94" font-size="12" font-family="Consolas, Microsoft YaHei UI, monospace">{}</text>"#,x+pad,fy+4,escape(&sub)).unwrap();
         let ex = right + PEEK_W / 2 - 1;
         let ey = fy;
         if chosen
@@ -337,7 +365,7 @@ impl Drawing {
         {
             write!(self.svg,r#"<circle cx="{ex}" cy="{ey}" r="10" fill="{INSPECTING}" fill-opacity="0.28" stroke="{INSPECTING}" stroke-width="1.3"/>"#).unwrap();
         }
-        write!(self.svg,r#"<g opacity="0.73"><path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}"/></g>"#,ex-7).unwrap();
+        write!(self.svg,r#"<path d="M{} {ey}q7 -10 14 0q-7 10 -14 0Z" fill="none" stroke="{INK}" stroke-opacity="0.8" stroke-width="1.3"/><circle cx="{ex}" cy="{ey}" r="2.2" fill="{INK}" fill-opacity="0.8"/>"#,ex-7).unwrap();
         self.spot(
             format!("peek-{suffix}"),
             [right, bottom, PEEK_W, foot_h],
@@ -966,9 +994,7 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
         )
     };
     let mut d = Drawing {
-        svg: format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{h}" viewBox="0 0 {width} {h}">"#
-        ),
+        svg: svg_start(width, h),
         spots: vec![],
         epoch: app.epoch,
         full,
@@ -1005,7 +1031,21 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{location_label, text_units, wrap_name};
+    use super::{copy_scale, location_label, text_units, wrap_name};
+
+    #[test]
+    fn copy_size_is_bounded_for_large_and_tall_panels() {
+        for (w, h, expected) in [
+            (682, 610, 2),
+            (684, 881, 2),
+            (1000, 1000, 2),
+            (1001, 1000, 1),
+            (180, 2049, 1),
+            (2400, 4096, 1),
+        ] {
+            assert_eq!(copy_scale(w, h), expected);
+        }
+    }
 
     #[test]
     fn wrapped_identifiers_prefer_word_boundaries_and_preserve_unicode() {

@@ -97,8 +97,10 @@ def chart(render):
     graph = node(render, "relationships")
     root = ET.fromstring(graph["source"])
     assert root.tag == "{http://www.w3.org/2000/svg}svg"
-    assert int(root.attrib["width"]) == graph["width"]
-    assert int(root.attrib["height"]) == graph["height"]
+    w, h = graph["width"], graph["height"]
+    assert root.attrib["viewBox"] == f"0 0 {w} {h}"
+    assert int(root.attrib["width"]) == 2 * w
+    assert int(root.attrib["height"]) == 2 * h
     assert len({s["id"] for s in graph["hotspots"]}) == len(graph["hotspots"])
     return graph
 

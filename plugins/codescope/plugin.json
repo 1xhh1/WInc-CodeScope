@@ -5,7 +5,7 @@
   "id": "lh.codescope",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "winc": ">=0.4.0",
   "platforms": [
     "windows"
