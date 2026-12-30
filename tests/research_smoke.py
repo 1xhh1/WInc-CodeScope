@@ -27,4 +27,17 @@ with tempfile.TemporaryDirectory() as tmp:
         h.jump(at(remote,1,15))
         h.click("report-close")
         h.take("winc/render",lambda _:h.graph)
+        h.click("graph-options")
+        h.take("winc/render",lambda _:node(h,"call-path"))
+        h.click("call-path")
+        req=h.take("winc/showInput")
+        h.send(id=req["id"],result={"value":"Done"})
+        h.take("winc/render",lambda _:node(h,"report-tree"))
+        assert [x["text"].split()[-1] for x in node(h,"report-tree")["items"]]==["Run","Sample","Done"]
+        h.click("report-close")
+        h.take("winc/render",lambda _:h.graph)
+        h.click("entry-points")
+        h.take("winc/render",lambda _:node(h,"report-tree"))
+        assert "可能入口" in h.screen
+        print("PASS shortest path and entry points")
         print("PASS scope, cross-file read/write and reference navigation")

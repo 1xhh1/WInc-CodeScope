@@ -595,6 +595,9 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             ),
         ];
         toolbar(app, controls, out);
+        if center.is_some() {
+            out.push(strip(vec![json!({"type":"button","id":"call-path","text":lang.text("Find path","调用路径")}),json!({"type":"button","id":"entry-points","text":lang.text("Entry points","入口追踪")})]));
+        }
     }
 }
 
@@ -1701,15 +1704,26 @@ fn report(app: &App) -> Vec<Value> {
     buttons.push(json!({"type":"text","spans":[{"text":title,"bold":true}]}));
     let mut out = vec![strip(buttons)];
     if r.due.is_some() {
-        out.push(hint(l.text("Looking up references…", "正在查找引用…")));
+        out.push(hint(l.text("Searching…", "正在查找…")));
         return out;
     }
     let files = r.result.examined;
-    out.push(hint(localized!(
-        l,
-        "{count} locations · {files} files checked",
-        "{count} 处位置 · 已检查 {files} 个文件"
-    )));
+    if r.path {
+        out.push(hint(localized!(
+            l,
+            "{files} functions · inferred static paths",
+            "已检查 {files} 个函数 · 静态推测路径"
+        )));
+        if count == 0 {
+            out.push(hint(l.text("No reachable match", "未找到可达结果")));
+        }
+    } else {
+        out.push(hint(localized!(
+            l,
+            "{count} locations · {files} files checked",
+            "{count} 处位置 · 已检查 {files} 个文件"
+        )));
+    }
     if r.result.partial {
         out.push(hint(l.text(
             "Partial results · check scope, index or result limit",
@@ -1717,7 +1731,7 @@ fn report(app: &App) -> Vec<Value> {
         )));
     }
     let items:Vec<_>=r.result.rows.iter().enumerate().skip(r.page*32).take(32).map(|(i,(p,k))|{
-        let label=match k{Definition=>l.text("Definition","定义"),Read=>l.text("Read","读"),Write=>l.text("Write","写"),Both=>l.text("Read + write","读写"),Candidate=>l.text("Candidate","待确认")};
+        let label=match k{Step(n)=>&format!("{n}"),Entry=>l.text("Entry?","可能入口"),Definition=>l.text("Definition","定义"),Read=>l.text("Read","读"),Write=>l.text("Write","写"),Both=>l.text("Read + write","读写"),Candidate=>l.text("Candidate","待确认")};
         json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
     }).collect();
     if !items.is_empty() {

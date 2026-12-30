@@ -34,6 +34,7 @@ enum Waiting {
     Editor,
     Mark,
     References,
+    Path(Place),
     Definition { start: Instant, full: bool },
     Pick(Vec<Place>),
     Servers(Query),
@@ -1007,6 +1008,17 @@ impl App {
                     } else {
                         self.send("winc/notify",json!({"message":self.lang.text("Use NAME, NAME=number or -UNAME. Separate entries with spaces or semicolons.","请输入 NAME、NAME=数值 或 -UNAME，用空格或分号分隔。")}));
                     }
+                }
+                return;
+            }
+            Waiting::Path(origin) => {
+                if self.opened
+                    && let Some(goal) = r["value"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 256)
+                {
+                    self.start_path(origin, goal.into());
                 }
                 return;
             }

@@ -11,6 +11,8 @@ pub enum Access {
     Both,
     Definition,
     Candidate,
+    Step(usize),
+    Entry,
 }
 pub type Row = (Place, Access);
 #[derive(Default)]
@@ -283,4 +285,112 @@ mod tests {
         let m = "typedef struct {int n;} A;\ntypedef struct {int n;} B;\nA a; B b;\nvoid f(){a.n=1;b.n=2;a.n++;}";
         assert_eq!(refs(m, 4, 12), [Definition, Write, Both]);
     }
+}
+
+impl Index {
+    pub fn paths(&self, docs: &Docs, origin: Place, goal: String) -> Job {
+        let table = self.table.clone();
+        let mut view = Docs::new();
+        for (id, d) in docs {
+            let mut copy = Doc::new(&d.path, &d.lang, String::new(), d.revision);
+            copy.functions = d.functions.clone();
+            copy.macros = d.macros.clone();
+            view.insert(*id, copy);
+        }
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let partial = !self.complete || self.partial();
+        std::thread::spawn(move || {
+            let search = Search {
+                table: &table,
+                docs: &view,
+            };
+            let mut result = trace(&search, origin, &goal, &cancel);
+            result.partial |= partial;
+            let _ = tx.send(result);
+        });
+        Job { stop, rx }
+    }
+}
+fn trace(search: &Search, origin: Place, goal: &str, cancel: &AtomicBool) -> Report {
+    let incoming = goal.is_empty();
+    let mut seen = HashSet::new();
+    let mut result = Report::default();
+    let mut queue = std::collections::VecDeque::from([(origin, Vec::<Place>::new())]);
+    while let Some((p, mut route)) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !seen.insert((key(&p.path), p.line, p.column)) {
+            continue;
+        }
+        result.examined += 1;
+        route.push(p.clone());
+        if !incoming && p.name == goal {
+            for (i, step) in route.into_iter().enumerate() {
+                result.rows.push((step, Access::Step(i + 1)));
+            }
+            break;
+        }
+        let edges = search.calls(&p, incoming);
+        if incoming && edges.is_empty() {
+            for (i, step) in route.into_iter().rev().enumerate() {
+                result.rows.push((
+                    step,
+                    if i == 0 {
+                        Access::Entry
+                    } else {
+                        Access::Step(i + 1)
+                    },
+                ));
+            }
+            if result.rows.len() >= 512 {
+                result.partial = true;
+                break;
+            }
+            continue;
+        }
+        if route.len() >= 24 || edges.len() > 80 {
+            result.partial = true;
+        }
+        if route.len() >= 24 {
+            continue;
+        }
+        for edge in edges {
+            if edge.unresolved || edge.is_macro || !edge.alternatives.is_empty() {
+                result.partial = true;
+                continue;
+            }
+            if queue.len() + seen.len() >= 4096 {
+                result.partial = true;
+                break;
+            }
+            queue.push_back((edge.place, route.clone()));
+        }
+    }
+    result
+}
+#[cfg(test)]
+#[test]
+fn shortest_path_and_entries_survive_a_cycle() {
+    let mut d = Doc::new(
+        "D:/a.c",
+        "c",
+        "void A(){B();C();} void B(){A();D();} void C(){D();} void D(){} void Start(){A();}".into(),
+        0,
+    );
+    d.parse();
+    let p = d.functions[0].place.clone();
+    let docs = Docs::from([(1, d)]);
+    let index = Index::default();
+    let search = index.search(&docs);
+    let cancel = AtomicBool::new(false);
+    let path = trace(&search, p.clone(), "D", &cancel);
+    assert_eq!(path.rows.len(), 3);
+    assert_eq!(path.rows[2].0.name, "D");
+    let entry = trace(&search, p.clone(), "", &cancel);
+    assert_eq!(entry.rows[0].0.name, "Start");
+    assert_eq!(entry.rows[1].0.name, "A");
+    assert!(trace(&search, p, "Missing", &cancel).rows.is_empty());
 }

@@ -27,7 +27,7 @@ impl Place {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Function {
     pub place: Place,
     pub file_local: bool,
