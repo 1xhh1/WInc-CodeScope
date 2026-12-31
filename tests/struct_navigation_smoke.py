@@ -43,9 +43,9 @@ args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     base = Path(tmp)
     root = base / "project"
-    header = put(root, "include/types.h", """typedef struct Foo { int member; struct Inner inner; } Foo;
+    header = put(root, "include/types.h", """typedef struct Inner { int value; } Inner;
+typedef struct Foo { int member; Inner inner; } Foo;
 extern Foo shared;
-typedef struct Inner { int value; } Inner;
 typedef struct { int value; } Left;
 typedef struct { int value; } Right;
 """)
@@ -69,15 +69,16 @@ void external(void) { shared.member = 7; }
         panel(h, snapshot(1, main, "run"), "")
         h.rebuild()
         jump(h, state_at(main, "local", 1), at(main, 4, 9))
-        field = htext.index("member") + 1
-        jump(h, state_at(main, "member", 0), at(header, 1, field))
-        jump(h, state_at(main, "member", 1), at(header, 1, field))
-        jump(h, state_at(main, "member", 2), at(header, 1, field))
-        jump(h, state_at(main, "member", 3), at(header, 1, field))
-        inner = htext.splitlines()[2].index("value") + 1
-        jump(h, state_at(main, "value", 0), at(header, 3, inner))
-        left_field = htext.splitlines()[3].index("value") + 1
-        right_field = htext.splitlines()[4].index("value") + 1
+        lines = htext.splitlines()
+        foo_member = lines[1].index("member") + 1
+        jump(h, state_at(main, "member", 0), at(header, 2, foo_member))
+        jump(h, state_at(main, "member", 1), at(header, 2, foo_member))
+        jump(h, state_at(main, "member", 2), at(header, 2, foo_member))
+        jump(h, state_at(main, "member", 3), at(header, 2, foo_member))
+        inner = lines[0].index("value") + 1
+        jump(h, state_at(main, "value", 0), at(header, 1, inner))
+        left_field = lines[3].index("value") + 1
+        right_field = lines[4].index("value") + 1
         jump(h, state_at(main, "value", 1), at(header, 4, left_field))
         jump(h, state_at(main, "value", 2), at(header, 5, right_field))
     print("PASS struct variable, pointer, array, nested, cross-file and same-name field navigation")
