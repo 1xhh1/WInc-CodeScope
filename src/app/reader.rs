@@ -525,10 +525,10 @@ impl App {
             return;
         }
         let mut candidates = Vec::new();
-        if let Some(member) = doc.member_key(name, start) {
+        if doc.is_field(start) {
             candidates.extend(
                 search
-                    .extra_named(&doc.path, &member, false)
+                    .member_candidates(&at, doc, name, start)
                     .into_iter()
                     .map(|x| (x.place, x.ty)),
             );

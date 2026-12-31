@@ -873,6 +873,18 @@ pub struct Search<'a> {
     docs: &'a Docs,
 }
 
+fn field_type_name(raw: &str) -> Option<String> {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .rfind(|word| {
+            !word.is_empty()
+                && !matches!(
+                    *word,
+                    "const" | "volatile" | "restrict" | "struct" | "class" | "union" | "enum"
+                )
+        })
+        .map(str::to_owned)
+}
+
 impl<'a> Search<'a> {
     pub fn find(&self, p: &Place) -> Option<FunctionView<'a>> {
         if let Some(doc) = by_path(self.docs, &p.path) {
@@ -1009,16 +1021,45 @@ impl<'a> Search<'a> {
         places.dedup();
         places
     }
-    fn member_navigation(
+    pub(crate) fn member_candidates(
         &self,
         at: &Place,
         doc: &Doc,
         word: &str,
         offset: usize,
-    ) -> Option<Vec<Place>> {
+    ) -> Vec<crate::symbols::Extra> {
         let mut symbols = Vec::new();
         if let Some(key) = doc.member_key(word, offset) {
             symbols.extend(self.extra_named(&at.path, &key, false));
+        }
+        if symbols.is_empty()
+            && let Some((mut owner, fields)) = doc.member_chain(offset)
+            && !fields.is_empty()
+        {
+            if let Some(next) = self
+                .extra_named(&at.path, &owner, false)
+                .into_iter()
+                .find_map(|x| x.ty.and_then(|ty| field_type_name(&ty)))
+            {
+                owner = next;
+            }
+            let mut resolved = true;
+            for field in &fields[..fields.len() - 1] {
+                let key = format!("{owner}.{field}");
+                let next = self
+                    .extra_named(&at.path, &key, false)
+                    .into_iter()
+                    .find_map(|x| x.ty.and_then(|ty| field_type_name(&ty)));
+                let Some(next) = next else {
+                    resolved = false;
+                    break;
+                };
+                owner = next;
+            }
+            if resolved {
+                let key = format!("{owner}.{}", fields.last().unwrap());
+                symbols.extend(self.extra_named(&at.path, &key, false));
+            }
         }
         if symbols.is_empty() {
             let suffix = format!(".{word}");
@@ -1035,6 +1076,16 @@ impl<'a> Search<'a> {
                     .cloned(),
             );
         }
+        symbols
+    }
+    fn member_navigation(
+        &self,
+        at: &Place,
+        doc: &Doc,
+        word: &str,
+        offset: usize,
+    ) -> Option<Vec<Place>> {
+        let symbols = self.member_candidates(at, doc, word, offset);
         if symbols.is_empty() {
             None
         } else {

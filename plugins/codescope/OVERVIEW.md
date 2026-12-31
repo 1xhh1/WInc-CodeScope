@@ -1,10 +1,10 @@
-# CodeScope 1.6.0
+# CodeScope 1.6.1
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
-- **1.6.0**: Variable reference rows now link to the owning function graph and entry chain. Added conservative callback candidates for function-pointer assignments, callback registrations and interface-table writes, with the static evidence shown beside each candidate.
+- **1.6.1**: Variable reference rows now link to the owning function graph and entry chain. Added conservative callback candidates for function-pointer assignments, callback registrations and interface-table writes, with the static evidence shown beside each candidate. Fixed C/C++ struct variable, pointer, array, nested-member and cross-file field navigation, including same-name field isolation by owner type.
 - **1.5.2**: Added the in-plugin Changelog document and recent-version summary.
 - **1.5.1**: Fixed conditional graph refresh dropping an in-flight or visible preview when file reads finish after filtering; locked graphs keep remaining expanded branches and previews.
 - **1.5.0**: Filled active eye preview with click-to-close, per-call-site cycling and Definition return, independent auto-preview frame toggle, and editor-colors edition as default recommendation.

@@ -1,12 +1,12 @@
 # WInc-CodeScope
 
-CodeScope 1.6.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
+CodeScope 1.6.1 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C++ 和 Rust。运行插件无需安装 Python、Rust 工具链或 clangd。
 
 **推荐安装与更新 · 编辑器着色版**　在 Winc「设置 → 插件 → 从 Git 地址安装」粘贴下面的地址。已经订阅此地址时直接点「更新」。
 
 `https://github.com/1xhh1/CodeScope-colors.git`
 
-[下载编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.6.0/xhh.codescope-1.6.0-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
+[下载编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.6.1/xhh.codescope-1.6.1-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
 
 **把光标放在标识符上，点标签栏的 CodeScope 图标，或按 Ctrl+Alt+G / Ctrl+F9。** 在编辑器内右键也可选 **CodeScope · Toggle Panel**（中文为「CodeScope · 切换面板」），有无选区均可。窗口过窄时 Winc 可能隐藏右侧面板，可尝试拉宽窗口。
 
@@ -14,7 +14,7 @@ CodeScope 1.6.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 索引就绪后，数据库、文件夹、条件分支、宏配置、历史和帮助等图标移到图下。图上方显示「变量读写」「调用明细」「调用路径」「入口追踪」文字按钮。预览区和工程符号页也有「变量读写」入口。
 
-**1.6.0** 新增变量读写结果的函数调用图与入口链操作，并增加回调候选扫描，覆盖函数指针赋值、回调注册和接口表。候选明确标注为静态推测，结果可跳转源码、函数图和入口链。
+**1.6.1** 新增变量读写结果的函数调用图与入口链操作，并增加回调候选扫描，覆盖函数指针赋值、回调注册和接口表。候选明确标注为静态推测，结果可跳转源码、函数图和入口链。
 
 **1.5.2** 插件详情：Winc「设置 → 插件」的 CodeScope 详情显示「更新日志」按钮，Git 更新确认时也能查看历次版本改动；概览页加入版本更新摘要。功能与 1.5.1 相同。
 
@@ -66,8 +66,8 @@ CodeScope 1.6.0 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式
 
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
-| `xhh.codescope-1.6.0-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
-| `xhh.codescope-1.6.0-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
+| `xhh.codescope-1.6.1-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
+| `xhh.codescope-1.6.1-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
 
 可选轻量版更新源为 https://github.com/1xhh1/CodeScope-lite.git 。1.4.1 及以前无版本类型后缀的 ZIP 是轻量版。从 1.5.1 起两个安装包均明确标注版本类型。
 

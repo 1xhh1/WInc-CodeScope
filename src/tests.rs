@@ -1560,6 +1560,72 @@ fn navigation_resolves_globals_struct_types_and_members() {
 }
 
 #[test]
+fn navigation_resolves_external_global_struct_member() {
+    let mut header = Doc::new(
+        r"D:\work\include\types.h",
+        "c",
+        "typedef struct Foo { int member; } Foo;\nextern Foo global;\n".into(),
+        1,
+    );
+    let mut source = Doc::new(
+        r"D:\work\app\main.c",
+        "c",
+        "void Run(void) { global.member = 1; }\n".into(),
+        1,
+    );
+    header.parse();
+    source.parse();
+    let docs = Docs::from([(1, source), (2, header)]);
+    let index = crate::index::Index::default();
+    let search = index.search(&docs);
+    let at = Place {
+        path: r"D:\work\app\main.c".into(),
+        name: "member".into(),
+        line: 1,
+        column: 25,
+    };
+    let targets = search.navigation(&at).1;
+    assert!(
+        targets.iter().any(|p| p.name == "Foo.member"),
+        "{targets:?}"
+    );
+}
+
+#[test]
+fn navigation_resolves_nested_members_across_files() {
+    let mut header = Doc::new(
+        r"D:\work\include\types.h",
+        "c",
+        "typedef struct Inner { int value; } Inner;\ntypedef struct Motor { int member; Inner inner; } Motor;\n".into(),
+        1,
+    );
+    let mut source = Doc::new(
+        r"D:\work\app\main.c",
+        "c",
+        "Motor motor;\nvoid Run(void) { motor.inner.value = 1; }\n".into(),
+        1,
+    );
+    header.parse();
+    source.parse();
+    let docs = Docs::from([(1, source), (2, header)]);
+    let index = crate::index::Index::default();
+    let search = index.search(&docs);
+    let at = Place {
+        path: r"D:\work\app\main.c".into(),
+        name: "value".into(),
+        line: 2,
+        column: 32,
+    };
+    let targets = search.navigation(&at).1;
+    assert!(
+        targets
+            .iter()
+            .any(|p| p.name == "Inner.value" && p.path.ends_with("types.h")),
+        "{targets:?}"
+    );
+}
+
+#[test]
 fn ambiguous_definition_uses_panel_candidates_instead_of_top_picker() {
     let mut a = App::default();
     a.opened = true;

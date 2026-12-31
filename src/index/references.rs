@@ -3,6 +3,7 @@
 use super::*;
 use crate::symbols::Extra;
 use std::sync::mpsc::TryRecvError;
+use tree_sitter::{Node, Parser, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Access {
@@ -97,21 +98,152 @@ impl Doc {
         }) {
             return Some(field.place.name.clone());
         }
-        let left = self.text[..offset].trim_end();
-        let object = left
-            .strip_suffix('.')
-            .or_else(|| left.strip_suffix("->"))?
-            .trim_end()
-            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-            .next()?;
-        let ty = self
-            .binding(object, offset)
-            .or_else(|| self.symbols.iter().find(|s| s.place.name == object))?
-            .ty
-            .as_ref()?;
-        Some(format!("{ty}.{name}"))
+        let (owner, fields) = self.member_chain(offset)?;
+        let mut owner = owner;
+        for field in &fields[..fields.len().saturating_sub(1)] {
+            let key = format!("{owner}.{field}");
+            let ty = self
+                .symbols
+                .iter()
+                .find(|x| x.place.name == key)
+                .and_then(|x| x.ty.as_deref())
+                .and_then(normalized_type)?;
+            owner = ty;
+        }
+        Some(format!("{owner}.{name}"))
+    }
+
+    pub(crate) fn member_chain(&self, offset: usize) -> Option<(String, Vec<String>)> {
+        let tree = parse_tree(self)?;
+        let field = find_field_identifier(tree.root_node(), offset)?;
+        let expression = field.parent().filter(|n| n.kind() == "field_expression")?;
+        expression_chain(self, &tree, expression)
     }
 }
+
+fn parse_tree(doc: &Doc) -> Option<Tree> {
+    let mut parser = Parser::new();
+    let language = match doc.lang.as_str() {
+        "cpp" => tree_sitter_cpp::LANGUAGE,
+        "rust" => tree_sitter_rust::LANGUAGE,
+        _ => tree_sitter_c::LANGUAGE,
+    };
+    parser.set_language(&language.into()).ok()?;
+    parser.parse(doc.text.as_bytes(), None)
+}
+
+fn find_field_identifier(root: Node, offset: usize) -> Option<Node> {
+    if root.kind() == "field_identifier" && root.start_byte() == offset {
+        return Some(root);
+    }
+    for child in root.named_children(&mut root.walk()) {
+        if child.start_byte() <= offset
+            && offset < child.end_byte()
+            && let Some(found) = find_field_identifier(child, offset)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn normalized_type(raw: &str) -> Option<String> {
+    let mut words = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            !matches!(
+                *w,
+                "const" | "volatile" | "restrict" | "struct" | "class" | "union" | "enum"
+            )
+        })
+        .collect::<Vec<_>>();
+    words.pop().map(str::to_owned)
+}
+
+fn expression_chain(doc: &Doc, tree: &Tree, node: Node) -> Option<(String, Vec<String>)> {
+    match node.kind() {
+        "field_expression" => {
+            let argument = node.child_by_field_name("argument")?;
+            let field = node.child_by_field_name("field")?;
+            let (owner, mut fields) = expression_chain(doc, tree, argument)?;
+            fields.push(doc.text.get(field.byte_range())?.to_owned());
+            Some((owner, fields))
+        }
+        "subscript_expression" => node
+            .child_by_field_name("argument")
+            .and_then(|n| expression_chain(doc, tree, n)),
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|n| expression_chain(doc, tree, n)),
+        "cast_expression" => node
+            .child_by_field_name("type")
+            .and_then(|n| normalized_type(doc.text.get(n.byte_range())?))
+            .and_then(|ty| canonical_type(doc, tree, &ty))
+            .map(|ty| (ty, Vec::new())),
+        "pointer_expression" | "unary_expression" | "update_expression" => node
+            .child_by_field_name("argument")
+            .and_then(|n| expression_chain(doc, tree, n)),
+        "identifier" | "field_identifier" => {
+            let name = doc.text.get(node.byte_range())?;
+            let ty = doc
+                .binding(name, node.start_byte())
+                .and_then(|x| x.ty.as_deref())
+                .and_then(normalized_type)
+                .and_then(|ty| canonical_type(doc, tree, &ty))
+                .or_else(|| {
+                    doc.symbols
+                        .iter()
+                        .find(|x| x.place.name == name)
+                        .and_then(|x| x.ty.as_deref())
+                        .and_then(normalized_type)
+                        .and_then(|ty| canonical_type(doc, tree, &ty))
+                })
+                .or_else(|| {
+                    doc.symbols
+                        .iter()
+                        .any(|x| x.place.name.starts_with(&format!("{name}.")))
+                        .then(|| name.to_owned())
+                })
+                .unwrap_or_else(|| name.to_owned());
+            Some((ty, Vec::new()))
+        }
+        _ => node
+            .named_child(0)
+            .and_then(|n| expression_chain(doc, tree, n)),
+    }
+}
+
+fn canonical_type(doc: &Doc, tree: &Tree, ty: &str) -> Option<String> {
+    if doc
+        .symbols
+        .iter()
+        .any(|x| x.place.name.starts_with(&format!("{ty}.")))
+    {
+        return Some(ty.to_owned());
+    }
+    fn find_alias(doc: &Doc, node: Node, alias: &str) -> Option<String> {
+        if node.kind() == "type_definition"
+            && node
+                .children_by_field_name("declarator", &mut node.walk())
+                .any(|n| doc.text.get(n.byte_range()) == Some(alias))
+        {
+            let ty = node.child_by_field_name("type")?;
+            if let Some(name) = ty.child_by_field_name("name") {
+                return doc.text.get(name.byte_range()).map(str::to_owned);
+            }
+            return Some(alias.to_owned());
+        }
+        for child in node.named_children(&mut node.walk()) {
+            if let Some(found) = find_alias(doc, child, alias) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    find_alias(doc, tree.root_node(), ty).or_else(|| Some(ty.to_owned()))
+}
+
 struct Target {
     path: String,
     name: String,
@@ -313,7 +445,7 @@ mod tests {
         let short = "void sensor_idleEntryHook(void) { waitForEvent(gPowerSem); }";
         let text = format!(
             "int gPowerSem;\n{short}\nvoid run() {{ /*{}*/ gPowerSem++; }}",
-            "温度".repeat(100)
+            "\u{6e29}\u{5ea6}".repeat(100)
         );
         let mut d = Doc::new("D:/x.c", "c", text, 0);
         d.parse();
@@ -328,6 +460,80 @@ mod tests {
         assert!(report.rows[2].excerpt.contains("gPowerSem++"));
         assert!(report.rows[2].excerpt.chars().count() <= 122);
     }
+    #[test]
+    fn member_key_resolves_struct_accesses_from_syntax_tree() {
+        let text = r#"typedef struct Foo { int member; struct { int inner; } anon; } Foo;
+
+typedef struct { int value; } Bar;
+
+typedef struct Foo FooAlias;
+
+void f(Foo *ptr, Foo items[4]) {
+    FooAlias alias;
+    alias.member = 6;
+    Foo local;
+    local.member = 1;
+    ptr->member = 2;
+    items[2].member = 3;
+    local.anon.inner = 4;
+    ((Foo*)ptr)->member = 5;
+}
+"#;
+        let mut d = Doc::new("D:/x.c", "c", text.into(), 0);
+        d.parse();
+        let key = |needle: &str, occurrence: usize| {
+            let start = d
+                .text
+                .match_indices(needle)
+                .nth(occurrence)
+                .map(|(n, _)| n)
+                .unwrap();
+            d.member_key(needle, start)
+        };
+        assert_eq!(key("member", 1).as_deref(), Some("Foo.member"));
+        assert_eq!(key("member", 2).as_deref(), Some("Foo.member"));
+        assert_eq!(key("member", 3).as_deref(), Some("Foo.member"));
+        assert_eq!(key("member", 4).as_deref(), Some("Foo.member"));
+        assert_eq!(key("member", 5).as_deref(), Some("Foo.member"));
+        assert_eq!(key("inner", 0).as_deref(), Some("Foo.anon.inner"));
+    }
+
+    #[test]
+    fn cpp_field_access_uses_the_same_owner_resolution() {
+        let text = "struct Foo { int member; };\nvoid f() { Foo local; local.member = 1; }";
+        let mut d = Doc::new("D:/x.cpp", "cpp", text.into(), 0);
+        d.parse();
+        let offset = d.text.rfind("member").unwrap();
+        assert_eq!(
+            d.member_key("member", offset).as_deref(),
+            Some("Foo.member")
+        );
+    }
+
+    #[test]
+    fn same_named_fields_are_isolated_by_owner_type() {
+        let text = r#"typedef struct { int value; } Left;
+typedef struct { int value; } Right;
+void f(Left *left, Right *right) {
+    left->value = 1;
+    right->value = 2;
+}
+"#;
+        let mut d = Doc::new("D:/x.c", "c", text.into(), 0);
+        d.parse();
+        let offset = d.text.find("left->value").unwrap() + "left->".len();
+        let (word, _) = d.word_offset(4, 11).unwrap();
+        assert_eq!(word, "value");
+        let target = Target::at(&d, 4, 11).unwrap();
+        assert_eq!(target.owner.as_deref(), Some("Left.value"));
+        let mut report = Report::default();
+        target.collect(&d, &mut report);
+        assert!(report.rows.iter().all(|row| row.place.line != 2));
+        assert!(report.rows.iter().any(|row| row.place.line == 1));
+        assert!(report.rows.iter().any(|row| row.place.line == 4));
+        assert!(offset > 0);
+    }
+
     #[test]
     fn lexical_writes_and_fields() {
         use Access::*;

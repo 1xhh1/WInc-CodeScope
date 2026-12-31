@@ -1,5 +1,11 @@
 # CodeScope 更新日志 / Changelog
 
+## 1.6.1
+
+- Fixed C/C++ struct variable, pointer member, array member, nested member and cross-file `.c/.h` navigation. Field keys now use tree-sitter syntax and lexical/global type bindings, including typedef and anonymous struct forms.
+- Same-named fields remain isolated by their owning type. Expressions that cannot be statically resolved are left unresolved instead of jumping to a wrong declaration.
+- Added Rust unit coverage, C++ field coverage and a real-process cross-file interaction regression covering variables, pointers, arrays, nested fields and same-name fields.
+
 ## 1.6.0
 
 - 变量读写报告显示所属函数，并支持打开函数调用图或追踪入口链。

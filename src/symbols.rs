@@ -77,6 +77,38 @@ fn declarator(mut n: Node) -> Option<Node> {
     None
 }
 
+fn field_owner_key(d: &Doc, owner: Node) -> Option<String> {
+    let name = owner
+        .child_by_field_name("name")
+        .or_else(|| owner.parent()?.child_by_field_name("declarator"))?;
+    let current = d.text.get(name.byte_range())?.to_owned();
+    if owner.child_by_field_name("name").is_some() {
+        return Some(current);
+    }
+    let parent = owner.parent()?;
+    if !matches!(
+        parent.kind(),
+        "field_declaration" | "declaration" | "type_definition"
+    ) {
+        return Some(current);
+    }
+    let mut ancestor = parent.parent();
+    while let Some(node) = ancestor {
+        if matches!(
+            node.kind(),
+            "struct_specifier" | "class_specifier" | "union_specifier"
+        ) && node.child_by_field_name("body").is_some()
+        {
+            if let Some(outer) = field_owner_key(d, node) {
+                return Some(format!("{outer}.{current}"));
+            }
+            break;
+        }
+        ancestor = node.parent();
+    }
+    Some(current)
+}
+
 fn type_name<'a>(d: &'a Doc, node: Node) -> Option<&'a str> {
     let mut ty = node.child_by_field_name("type")?;
     for _ in 0..12 {
@@ -116,17 +148,7 @@ pub fn collect(d: &mut Doc, node: Node, editor: bool, inside: bool, masked: Opti
             let Some(owner) = node.parent().and_then(|n| n.parent()) else {
                 return;
             };
-            let Some(id) = owner
-                .child_by_field_name("name")
-                .or_else(|| owner.parent()?.child_by_field_name("declarator"))
-            else {
-                return;
-            };
-            let Some(ty) = d
-                .text
-                .get(id.byte_range())
-                .filter(|t| t.len() <= 160 && !t.contains(['\n', '\r']))
-            else {
+            let Some(ty) = field_owner_key(d, owner) else {
                 return;
             };
             place.name = format!("{ty}.{}", place.name);
