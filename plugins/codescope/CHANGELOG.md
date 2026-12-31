@@ -1,5 +1,10 @@
 # CodeScope 更新日志 / Changelog
 
+## 1.7.0
+
+- Added Ctrl+Alt+L to toggle the locked call graph.
+- Added workspace notes with editable text attached to functions, persisted per workspace, with open, edit and delete actions.
+
 ## 1.6.1
 
 - Fixed C/C++ struct variable, pointer member, array member, nested member and cross-file `.c/.h` navigation. Field keys now use tree-sitter syntax and lexical/global type bindings, including typedef and anonymous struct forms.

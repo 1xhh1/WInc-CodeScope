@@ -5,7 +5,7 @@
   "id": "lh.codescope",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "winc": ">=0.4.0",
   "platforms": [
     "windows"
@@ -85,6 +85,10 @@
           "c",
           "cpp"
         ]
+      },
+      {
+        "key": "ctrl+alt+l",
+        "command": "main:lh.codescope.lock"
       }
     ]
   }

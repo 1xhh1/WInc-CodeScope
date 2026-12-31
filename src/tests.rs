@@ -267,6 +267,48 @@ fn locked_graph_retains_focus_and_new_workspace_drops_state() {
 }
 
 #[test]
+fn lock_action_shortcut_toggles_the_graph_pin() {
+    let mut a = ready();
+    assert!(!a.locked);
+    a.receive(&event("winc/action", json!({"action":"lock"})));
+    assert!(a.locked);
+    a.receive(&event("winc/action", json!({"action":"lock"})));
+    assert!(!a.locked);
+}
+
+#[test]
+fn workspace_notes_can_create_edit_open_and_delete() {
+    let mut a = ready();
+    a.graph.center = Some(location("run", 1));
+    click(&mut a, "tags");
+    let rendered = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(rendered.contains("tag-text"));
+    assert!(rendered.contains("tag-save"));
+    a.receive(&event(
+        "winc/input",
+        json!({"page":"explore","id":"tag-text","value":"inspect startup path"}),
+    ));
+    click(&mut a, "tag-save");
+    assert_eq!(a.project.tags.len(), 1);
+    assert_eq!(a.project.tags[0].text, "inspect startup path");
+    click(&mut a, "tag-edit-0");
+    assert_eq!(a.tag_draft, "inspect startup path");
+    a.receive(&event(
+        "winc/input",
+        json!({"page":"explore","id":"tag-text","value":"updated note"}),
+    ));
+    a.receive(&event(
+        "winc/submit",
+        json!({"page":"explore","id":"tag-text","value":"submitted note"}),
+    ));
+    assert_eq!(a.project.tags[0].text, "submitted note");
+    click(&mut a, "tag-open-0");
+    assert!(a.outbox.iter().any(|m| m["method"] == "winc/openFile"));
+    click(&mut a, "tag-delete-0");
+    assert!(a.project.tags.is_empty());
+}
+
+#[test]
 fn independent_mark_slots_are_stable_and_reusable() {
     let mut app = App::default();
     let mut r = snapshot(
@@ -566,7 +608,7 @@ fn panel_actions_have_labels_and_visible_states_in_both_languages() {
             buttons(&view, &mut map);
             for id in [
                 "refresh", "lock", "live", "layout", "branches", "defines", "scope", "reindex",
-                "help", "history",
+                "help", "history", "tags",
             ] {
                 let b = map[id];
                 assert!(b["icon"].is_string(), "{id}");

@@ -2090,6 +2090,11 @@ fn codescope_press(app: &mut App, shortcut: &str) {
             KeyCode::F9,
             ModifiersState::CONTROL,
         ),
+        "ctrl+alt+l" => (
+            Key::Character("l".into()),
+            KeyCode::KeyL,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        ),
         _ => panic!("unhandled key"),
     };
     let physical = PhysicalKey::Code(code);
@@ -2169,6 +2174,14 @@ fn codescope_040_shortcuts() {
     assert_eq!(app.shown_panel_page(), Some(first));
     codescope_press(&mut app, "ctrl+f9");
     assert!(app.shown_panel_page().is_none());
+    app.code_fake_sent("lh.codescope");
+    codescope_press(&mut app, "ctrl+alt+l");
+    let lock_action = app
+        .code_fake_sent("lh.codescope")
+        .into_iter()
+        .find(|message| message.contains("winc/action") && message.contains("\"lock\""))
+        .expect("Ctrl+Alt+L should send the lock action to CodeScope");
+    assert!(lock_action.contains("\"action\":\"lock\""));
     assert!(
         button.w > 0. && button.w <= 40.,
         "Expected an icon-only button, got {button:?}"

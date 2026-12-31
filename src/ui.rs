@@ -948,6 +948,16 @@ fn utilities(app: &App, out: &mut Vec<Value>) {
         ),
         app.show_trail,
     ));
+    tools.push(tool(
+        "tags",
+        &localized!(l, "Notes  {}", "笔记  {}", app.project.tags.len()),
+        "winc:tag",
+        l.text(
+            "Add a text note to the current function and keep it with this workspace.",
+            "在当前函数下保存文字笔记，并与当前工作区一起保存。",
+        ),
+        app.show_tags,
+    ));
     if app.subscribed {
         let count = app.marks.iter().filter(|s| !s.is_empty()).count();
         tools.push(tool(
@@ -1484,6 +1494,9 @@ fn active_summary(app: &App) -> Option<String> {
     if app.show_marks {
         on.push(l.text("Marks", "标记"));
     }
+    if app.show_tags {
+        on.push(l.text("Notes", "笔记"));
+    }
     if on.is_empty() {
         None
     } else {
@@ -1857,6 +1870,7 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
         && !app.show_branches
         && !app.show_help
         && !app.show_marks
+        && !app.show_tags
     {
         out.push(hint(app.lang.text(
             "Open History or refresh on a macro name to inspect it here.",
@@ -1947,6 +1961,66 @@ fn detail_content(app: &App, out: &mut Vec<Value>, needs_setup: bool) {
             "Ctrl+Alt+M  ·  最多 4 个同名高亮，颜色跟随主题",
         )));
         out.push(section(marks));
+    }
+    if app.show_tags {
+        let l = app.lang;
+        let target = app.tag_target.as_ref().or(app.graph.center.as_ref());
+        let target_text = target.map_or_else(
+            || l.text("No function selected", "未选择函数").to_owned(),
+            |place| format!("{}  ·  {}", place.name, place.detail()),
+        );
+        let mut card = vec![
+            row(vec![
+                hint(l.text("Workspace notes", "工作区笔记")),
+                icon("clear-tags", l.text("Clear all", "清空全部"), "winc:delete"),
+            ]),
+            hint(target_text),
+            json!({
+                "type":"input",
+                "id":"tag-text",
+                "value":app.tag_draft,
+                "placeholder":l.text("Write a note for this function…", "为当前函数写一条笔记…"),
+                "keys":["enter"]
+            }),
+            action(
+                "tag-save",
+                l.text("Save note", "保存笔记"),
+                "winc:save",
+                l.text(
+                    "Create or replace the note for this function.",
+                    "新建或更新当前函数的笔记。",
+                ),
+            ),
+        ];
+        if app.project.tags.is_empty() {
+            card.push(hint(l.text(
+                "No notes yet. Notes stay in project preferences and never modify source files.",
+                "还没有笔记。笔记保存在工作区配置中，不会修改源代码文件。",
+            )));
+        } else {
+            for (i, tag) in app.project.tags.iter().enumerate() {
+                card.push(row(vec![
+                    action(
+                        &format!("tag-open-{i}"),
+                        &fit(&tag.place.name, 22),
+                        "winc:open",
+                        &format!("{}  {}", tag.place.detail(), tag.text),
+                    ),
+                    hint(fit(&tag.text, 28)),
+                    icon(
+                        &format!("tag-edit-{i}"),
+                        l.text("Edit", "编辑"),
+                        "winc:edit",
+                    ),
+                    icon(
+                        &format!("tag-delete-{i}"),
+                        l.text("Delete", "删除"),
+                        "winc:delete",
+                    ),
+                ]));
+            }
+        }
+        out.push(section(card));
     }
     if app.show_trail && !app.trail.items.is_empty() {
         out.push(json!({"type":"tree","id":"trail","items":trail(app,None,0),

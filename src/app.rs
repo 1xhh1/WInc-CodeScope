@@ -138,6 +138,9 @@ pub struct App {
     pub show_help: bool,
     pub show_marks: bool,
     pub show_trail: bool,
+    pub show_tags: bool,
+    pub tag_draft: String,
+    pub tag_target: Option<Place>,
     pub compat_040: bool,
     #[cfg(windows)]
     handoff: Option<crate::winc040::Jump>,
@@ -667,6 +670,22 @@ impl App {
                     self.ask_definition();
                 }
             }
+            "winc/action" if p["action"] == "lock" => self.toggle_lock(),
+            "winc/input" | "winc/submit"
+                if self.opened && p["page"] == "explore" && p["id"] == "tag-text" =>
+            {
+                self.tag_draft = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2048)
+                    .collect();
+                if method == "winc/submit" {
+                    self.save_tag();
+                } else {
+                    self.render();
+                }
+            }
             _ => (),
         }
     }
@@ -682,6 +701,11 @@ impl App {
         self.reset_queries(center, Cancel::All);
     }
     fn reset_queries(&mut self, center: Option<Place>, scope: Cancel) {
+        let old_center = self.graph.center.clone();
+        let center_changed = old_center
+            .as_ref()
+            .zip(center.as_ref())
+            .is_none_or(|(old, next)| !old.same(next));
         self.cancel(scope);
         self.semantic_deadline = None;
         self.semantic_results = [None, None];
@@ -689,9 +713,17 @@ impl App {
         self.epoch += 1;
         self.profiles.unknown = false;
         self.graph = Graph {
-            center,
+            center: center.clone(),
             ..Graph::default()
         };
+        if center_changed {
+            self.tag_target = center.clone();
+            self.tag_draft = center
+                .as_ref()
+                .and_then(|place| self.project.tags.iter().find(|tag| tag.place.same(place)))
+                .map(|tag| tag.text.clone())
+                .unwrap_or_default();
+        }
         self.preview = None;
         self.graph_preview = false;
         self.reader.clear_context();
@@ -1985,7 +2017,7 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.bookmark_click(id, p) {
+        if self.bookmark_click(id, p) || self.tag_click(id, p) {
             return;
         }
         if matches!(
@@ -2229,16 +2261,7 @@ impl App {
                 self.render();
             }
             "lock" => {
-                self.locked = !self.locked;
-                if !self.locked {
-                    // Snapshot hosts stop tracking the old center on unlock.
-                    if !self.subscribed {
-                        self.docs
-                            .retain(|&id, _| self.active.is_some_and(|a| a.0 == id));
-                    }
-                    self.schedule(true);
-                }
-                self.render();
+                self.toggle_lock();
             }
             "live" => {
                 self.authorize();
@@ -2295,6 +2318,18 @@ impl App {
                 }
             }
         }
+    }
+    fn toggle_lock(&mut self) {
+        self.locked = !self.locked;
+        if !self.locked {
+            // Snapshot hosts stop tracking the old center on unlock.
+            if !self.subscribed {
+                self.docs
+                    .retain(|&id, _| self.active.is_some_and(|a| a.0 == id));
+            }
+            self.schedule(true);
+        }
+        self.render();
     }
 }
 
