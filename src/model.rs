@@ -364,6 +364,142 @@ impl Graph {
     }
 }
 
+// Keep a function preview bounded even for generated files with huge bodies.
+pub const MAX_PREVIEW_LINES: usize = 400;
+
+fn conditional(op: &str) -> bool {
+    matches!(
+        op,
+        "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" | "else" | "endif"
+    )
+}
+
+// A #define's physical line range, including backslash continuation lines.
+// Conditional directives end the scan so a stray continuation cannot pull a
+// #if/#else/#endif block into the preview.
+fn macro_extent(text: &str, starts: &[usize], p: &Place) -> Option<(usize, usize)> {
+    let line = row(text, starts, p.line)?.trim_start_matches('\u{feff}');
+    let (op, rest) = crate::preproc::directive(line);
+    if op != "define" {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    if rest.get(..end) != Some(p.name.as_str()) {
+        return None;
+    }
+    let total = starts.len();
+    let mut end = p.line;
+    while end < total
+        && end - p.line + 1 < MAX_PREVIEW_LINES
+        && row(text, starts, end).is_some_and(|line| line.ends_with('\\'))
+    {
+        let next = end + 1;
+        let (op, _) = crate::preproc::directive(
+            row(text, starts, next)
+                .unwrap_or_default()
+                .trim_start_matches('\u{feff}')
+                .trim_start(),
+        );
+        if conditional(op) {
+            break;
+        }
+        end = next;
+    }
+    Some((p.line, end))
+}
+
+// Innermost enclosing #if/#ifdef/#ifndef/#elif/#else branch for a line,
+// returning the opening directive's inclusive physical line span.
+fn enclosing_condition(text: &str, target: usize) -> Option<(usize, usize)> {
+    let mut lines = text.split('\n').peekable();
+    let mut block = false;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while let Some(first) = lines.next() {
+        let start = at + 1;
+        let mut logical = first.trim_end_matches('\r').to_owned();
+        let mut end = start;
+        while logical.ends_with('\\') {
+            let Some(&next) = lines.peek() else { break };
+            let trimmed = next
+                .trim_end_matches('\r')
+                .trim_start_matches('\u{feff}')
+                .trim_start();
+            let (op, _) = crate::preproc::directive(trimmed);
+            if conditional(op) {
+                break;
+            }
+            logical.pop();
+            logical.push_str(next.trim_end_matches('\r'));
+            lines.next();
+            end += 1;
+        }
+        at = end;
+        let trimmed = logical.trim_start_matches('\u{feff}').trim_start();
+        let code;
+        let source = if block || logical.contains("/*") {
+            code = crate::preproc::clean(&logical, &mut block);
+            code.as_str()
+        } else if trimmed.starts_with('#') {
+            trimmed
+        } else {
+            ""
+        };
+        let (op, _) = crate::preproc::directive(source);
+        match op {
+            "if" | "ifdef" | "ifndef" => stack.push((start, end)),
+            "elif" | "elifdef" | "elifndef" | "else" => {
+                if let Some(top) = stack.last_mut() {
+                    *top = (start, end);
+                }
+            }
+            "endif" => {
+                stack.pop();
+            }
+            _ => (),
+        }
+        if target >= start && target <= end {
+            return stack.last().copied();
+        }
+    }
+    None
+}
+
+// The branch-switching or closing directive group directly after a line.
+fn closing_directive(text: &str, starts: &[usize], line: usize) -> Option<(usize, usize)> {
+    let total = starts.len();
+    let line = (line <= total).then_some(line)?;
+    let (op, _) = crate::preproc::directive(
+        row(text, starts, line)
+            .unwrap_or_default()
+            .trim_start_matches('\u{feff}')
+            .trim_start(),
+    );
+    if !matches!(op, "elif" | "elifdef" | "elifndef" | "else" | "endif") {
+        return None;
+    }
+    let mut end = line;
+    while end < total
+        && end - line + 1 < MAX_PREVIEW_LINES
+        && row(text, starts, end).is_some_and(|line| line.ends_with('\\'))
+    {
+        let next = end + 1;
+        let (op, _) = crate::preproc::directive(
+            row(text, starts, next)
+                .unwrap_or_default()
+                .trim_start_matches('\u{feff}')
+                .trim_start(),
+        );
+        if conditional(op) {
+            break;
+        }
+        end = next;
+    }
+    Some((line, end))
+}
+
 pub struct Preview {
     pub target: Option<PreviewTarget>,
     pub target_byte: Option<usize>,
@@ -394,13 +530,33 @@ impl Preview {
             kind: "symbol",
         }
     }
-    pub fn fill(&mut self, text: &str, source: &str) {
+    pub fn fill(&mut self, text: &str, source: &str, end_line: Option<usize>) {
         let starts = line_starts(text);
         if let Some(s) = row(text, &starts, self.hit.place.line) {
             self.hit.resolve(s);
             let p = &self.hit.place;
-            let start = p.line.saturating_sub(2).max(1);
-            let end = p.line.saturating_add(13).min(starts.len());
+            let (mut start, mut end) = (
+                p.line.saturating_sub(2).max(1),
+                p.line.saturating_add(13).min(starts.len()),
+            );
+            if let Some((def_start, def_end)) = macro_extent(text, &starts, p) {
+                start = def_start;
+                end = def_end;
+                let guard = enclosing_condition(text, p.line)
+                    .filter(|&(_, open_end)| open_end + 1 == def_start);
+                if let Some((open_start, _)) = guard {
+                    start = open_start;
+                    if let Some((_, close_end)) = closing_directive(text, &starts, def_end + 1) {
+                        end = close_end;
+                    }
+                }
+            } else if let Some(last) = end_line
+                && last >= p.line
+            {
+                end = end.max(last.min(starts.len()));
+            }
+            let requested = end;
+            end = end.min(start.saturating_add(MAX_PREVIEW_LINES - 1));
             self.start = start;
             let lines: Vec<String> = (start..=end)
                 .map(|n| {
@@ -417,7 +573,10 @@ impl Preview {
                 })
                 .collect();
             self.snippet = lines.join("\n");
-            self.info = format!("{source}  ·  L{start}–{end}");
+            self.info = format!(
+                "{source}  ·  L{start}–{end}{}",
+                if end < requested { "…" } else { "" }
+            );
         } else {
             self.info = self
                 .ui_lang

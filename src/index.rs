@@ -1036,6 +1036,23 @@ impl Index {
             docs,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_table(&mut self, docs: Vec<Doc>) {
+        let mut catalog = Catalog::new(Vec::new(), 0);
+        for mut doc in docs {
+            doc.parse_index();
+            let _ = catalog.insert(
+                doc.path,
+                doc.functions,
+                doc.macros,
+                doc.declarations,
+                doc.symbols,
+            );
+        }
+        catalog.finish();
+        self.table = Arc::new(catalog);
+        self.complete = true;
+    }
     pub fn scope_changed(&self) -> bool {
         self.complete && self.scope != self.table.scope
     }

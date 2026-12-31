@@ -165,6 +165,18 @@ pub struct App {
     force: bool,
 }
 
+fn parsed_end_line(text: &str, place: &Place) -> Option<usize> {
+    let lang = crate::index::language(std::path::Path::new(&place.path)).unwrap_or("c");
+    let mut doc = Doc::new(&place.path, lang, text.to_owned(), 0);
+    doc.parse_index();
+    let f = doc
+        .functions
+        .iter()
+        .filter(|f| f.place.name == place.name && f.place.line == place.line)
+        .min_by_key(|f| f.place.column.abs_diff(place.column))?;
+    Some(doc.line_number(f.end.saturating_sub(1)))
+}
+
 impl App {
     fn send(&mut self, method: &str, params: Value) {
         self.outbox.push(event(method, params));
@@ -1442,13 +1454,20 @@ impl App {
                 return;
             }
             Waiting::Read => {
+                let text = r["text"].as_str().map(|s| s.trim_start_matches('\u{feff}'));
+                let end = text.and_then(|text| {
+                    let place = &self.preview.as_ref()?.hit.place;
+                    let f = self.index.search(&self.docs).find(place)?;
+                    if f.place.name != place.name || f.place.line != place.line {
+                        return None;
+                    }
+                    indexed_end_line(text, f.end, f.source_len)
+                        .or_else(|| parsed_end_line(text, place))
+                });
                 let mut resolved = None;
                 if let Some(preview) = self.preview.as_mut() {
-                    if let Some(text) = r["text"].as_str() {
-                        preview.fill(
-                            text.trim_start_matches('\u{feff}'),
-                            self.lang.text("Workspace file", "工作区文件"),
-                        );
+                    if let Some(text) = text {
+                        preview.fill(text, self.lang.text("Workspace file", "工作区文件"), end);
                         resolved = Some(preview.hit.place.clone());
                     } else {
                         preview.info = self
@@ -2002,7 +2021,19 @@ impl App {
         let path = view.hit.place.path.clone();
         if let Some(d) = by_path(&self.docs, &path) {
             view.lang = d.lang.clone();
-            view.fill(&d.text, self.lang.text("Editor buffer", "编辑器缓冲区"));
+            let end = d
+                .functions
+                .iter()
+                .filter(|f| {
+                    f.place.name == view.hit.place.name && f.place.line == view.hit.place.line
+                })
+                .min_by_key(|f| f.place.column.abs_diff(view.hit.place.column))
+                .map(|f| d.line_number(f.end.saturating_sub(1)));
+            view.fill(
+                &d.text,
+                self.lang.text("Editor buffer", "编辑器缓冲区"),
+                end,
+            );
         } else {
             self.ask(
                 "winc/readFile",

@@ -18,7 +18,7 @@ pub fn ident(s: &str) -> bool {
 }
 
 // Splice continued directives first. Preserve quoted text while ignoring comments.
-fn clean(text: &str, block: &mut bool) -> String {
+pub(crate) fn clean(text: &str, block: &mut bool) -> String {
     let mut it = text.chars().peekable();
     let mut quote = None;
     let mut out = String::new();
@@ -48,7 +48,7 @@ fn clean(text: &str, block: &mut bool) -> String {
     }
     out
 }
-fn directive(s: &str) -> (&str, &str) {
+pub(crate) fn directive(s: &str) -> (&str, &str) {
     let Some(rest) = s.trim_start().strip_prefix('#') else {
         return ("", "");
     };

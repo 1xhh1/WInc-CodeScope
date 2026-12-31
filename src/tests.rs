@@ -193,20 +193,256 @@ fn preview_handles_column_encoding_and_outdated_lines() {
         },
         Default::default(),
     );
-    v.fill("header\n/*🚀*/fn fun(){}", "buffer");
+    v.fill("header\n/*🚀*/fn fun(){}", "buffer", None);
     assert_eq!(v.hit.place.column, 9);
     assert_eq!(v.snippet, "header\n/*🚀*/fn fun(){}");
     let mut old = Preview::new(Hit::local(location("fun", 60)), Default::default());
-    old.fill("hello", "buffer");
-    assert!(old.snippet.is_empty());
-    assert!(old.info.contains("Refresh"));
+    old.fill("hello", "buffer", None);
+    assert!(old.snippet.is_empty() && old.info.contains("Refresh"));
     let prefix = format!("/*{}*/ int ", "长行".repeat(90));
     let mut at = location("rpm", 1);
     at.column = prefix.chars().count() + 1;
     let mut view = Preview::new(Hit::local(at.clone()), Default::default());
-    view.fill(&format!("{prefix}rpm = 2;"), "buffer");
+    view.fill(&format!("{prefix}rpm = 2;"), "buffer", None);
     assert!(view.snippet.starts_with('…') && view.snippet.contains("rpm = 2;"));
     assert_eq!(view.hit.place, at);
+}
+
+#[test]
+fn preview_fill_extends_through_function_end_and_caps_length() {
+    let mut body = String::from("void f(){\n");
+    for i in 0..20 {
+        body.push_str(&format!("    step{i}();\n"));
+    }
+    body.push_str("}\nvoid g(){}\n");
+    let mut v = Preview::new(Hit::local(location("f", 1)), Default::default());
+    v.fill(&body, "buffer", Some(22));
+    assert_eq!(v.snippet.lines().count(), 22);
+    assert!(v.snippet.ends_with('}'));
+    assert!(v.info.ends_with("L1–22"));
+    assert!(!v.info.contains('…'));
+
+    let mut long = String::from("void f(){\n");
+    for i in 0..MAX_PREVIEW_LINES {
+        long.push_str(&format!("    step{i}();\n"));
+    }
+    long.push_str("}\n");
+    let mut v = Preview::new(Hit::local(location("f", 1)), Default::default());
+    v.fill(&long, "buffer", Some(MAX_PREVIEW_LINES + 2));
+    assert_eq!(v.snippet.lines().count(), MAX_PREVIEW_LINES);
+    assert!(v.info.ends_with('…'));
+}
+
+#[test]
+fn indexed_offsets_map_across_crlf_and_lf_text() {
+    let lf = "void f(){\n    one();\n}\n";
+    let end_lf = lf.find("}\n").unwrap() + 1;
+    assert_eq!(indexed_end_line(lf, end_lf, Some(lf.len())), Some(3));
+    let crlf = lf.replace('\n', "\r\n");
+    let end_crlf = crlf.find("}\r\n").unwrap() + 1;
+    assert_eq!(indexed_end_line(lf, end_crlf, Some(crlf.len())), Some(3));
+    assert_eq!(indexed_end_line(&crlf, end_lf, Some(lf.len())), Some(3));
+    assert_eq!(indexed_end_line(&crlf, end_crlf, Some(crlf.len())), Some(3));
+    assert_eq!(indexed_end_line(lf, end_lf, None), None);
+    assert_eq!(indexed_end_line(lf, 9999, Some(lf.len())), None);
+}
+
+fn preview_rendered_lines(app: &App) -> Vec<String> {
+    fn find(v: &Value) -> Option<Vec<String>> {
+        if v.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("preview-lines-"))
+        {
+            return Some(
+                v["children"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|line| {
+                        let spans = line["children"][0]["spans"].as_array()?;
+                        Some(
+                            spans
+                                .iter()
+                                .filter_map(|s| s.as_str().or_else(|| s["text"].as_str()))
+                                .collect::<String>(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        match v {
+            Value::Array(xs) => xs.iter().find_map(find),
+            Value::Object(_) => v.as_object()?.values().find_map(find),
+            _ => None,
+        }
+    }
+    find(&Value::Array(crate::ui::render(app))).unwrap_or_default()
+}
+
+#[test]
+fn eye_preview_shows_the_whole_long_function_from_the_editor_buffer() {
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 624;
+    a.height = 950;
+    a.subscribed = true;
+    let mut text = String::from("void Run(){\n");
+    for i in 0..24 {
+        text.push_str(&format!("    Step{i}();\n"));
+    }
+    text.push_str("}\n");
+    let mut d = Doc::new("D:/work/long.c", "c", text, 1);
+    d.parse();
+    a.docs.insert(1, d);
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    assert_eq!(a.graph.center.as_ref().unwrap().name, "Run");
+    eye(&mut a, "root");
+    let view = a.preview.as_ref().unwrap();
+    assert_eq!(view.snippet.lines().count(), 26);
+    assert!(view.snippet.ends_with('}'));
+    assert!(view.info.contains("L1–26"));
+    let lines = preview_rendered_lines(&a);
+    assert_eq!(lines.len(), 26);
+    assert!(lines[24].contains("Step23();"));
+    assert!(lines[25].ends_with('}'));
+}
+
+#[test]
+fn eye_preview_shows_the_whole_long_function_from_an_indexed_workspace_file() {
+    let mut a = ready();
+    let req = query(&a, "winc/lspServers");
+    a.receive(&json!({"id":req,"result":{"servers":[]}}));
+    let mut text = String::from("// header\nvoid external(void)\n{\n");
+    for i in 0..24 {
+        text.push_str(&format!("    Step{i}();\n"));
+    }
+    text.push_str("}\n");
+    let d = Doc::new(r"D:\work\other.c", "c", text.clone(), 1);
+    a.index.set_test_table(vec![d]);
+    a.graph = Graph::default();
+    a.graph.center = Some(location("run", 1));
+    a.graph.populate(
+        None,
+        Direction::In,
+        vec![Hit::local(Place {
+            path: r"D:\work\other.c".into(),
+            name: "external".into(),
+            line: 2,
+            column: 6,
+        })],
+        "test",
+    );
+    a.outbox.clear();
+    eye(&mut a, 0);
+    let req = query(&a, "winc/readFile");
+    a.receive(&json!({"id":req,"result":{"text":text}}));
+    let view = a.preview.as_ref().unwrap();
+    assert_eq!(view.snippet.lines().count(), 28);
+    assert!(view.snippet.ends_with('}'));
+    assert!(view.info.contains("Workspace file"));
+    assert!(view.info.contains("L1–28"));
+    let lines = preview_rendered_lines(&a);
+    assert_eq!(lines.len(), 28);
+    assert!(lines[26].contains("Step23();"));
+    assert!(lines[27].ends_with('}'));
+}
+
+#[test]
+fn macro_preview_stays_within_its_definition_and_conditions() {
+    let text = r#"#define A 1
+#define B(x) \
+    ((x) + A)
+#define C 3
+#if defined(BOARD)
+#define D(x) \
+    ((x) > A)
+#else
+#define D(x) 0
+#endif
+#define E 5
+"#;
+    let mut b = Preview::new(Hit::local(location("B", 2)), Default::default());
+    b.fill(text, "buffer", None);
+    assert_eq!(b.snippet, "#define B(x) \\\n    ((x) + A)");
+    assert_eq!(b.info, "buffer  ·  L2–3");
+
+    let mut d = Preview::new(Hit::local(location("D", 6)), Default::default());
+    d.fill(text, "buffer", None);
+    assert_eq!(
+        d.snippet,
+        "#if defined(BOARD)\n#define D(x) \\\n    ((x) > A)\n#else"
+    );
+    assert_eq!(d.info, "buffer  ·  L5–8");
+
+    let mut alt = Preview::new(Hit::local(location("D", 9)), Default::default());
+    alt.fill(text, "buffer", None);
+    assert_eq!(alt.snippet, "#else\n#define D(x) 0\n#endif");
+    assert_eq!(alt.info, "buffer  ·  L8–10");
+
+    let mut e = Preview::new(Hit::local(location("E", 11)), Default::default());
+    e.fill(text, "buffer", None);
+    assert_eq!(e.snippet, "#define E 5");
+    assert_eq!(e.info, "buffer  ·  L11–11");
+}
+
+#[test]
+fn macro_preview_ignores_nearby_blocks_and_stops_before_conditionals() {
+    let text = r#"#if A
+// gap
+// gap
+#define M 1
+#endif
+#if X
+#define X_MACRO \
+#if B
+#define INNER 1
+#endif
+#endif
+"#;
+    let mut m = Preview::new(Hit::local(location("M", 4)), Default::default());
+    m.fill(text, "buffer", None);
+    assert_eq!(m.snippet, "#define M 1");
+    assert_eq!(m.info, "buffer  ·  L4–4");
+
+    let mut x = Preview::new(Hit::local(location("X_MACRO", 7)), Default::default());
+    x.fill(text, "buffer", None);
+    assert_eq!(x.snippet, "#if X\n#define X_MACRO \\");
+    assert_eq!(x.info, "buffer  ·  L6–7");
+
+    let mut inner = Preview::new(Hit::local(location("INNER", 9)), Default::default());
+    inner.fill(text, "buffer", None);
+    assert_eq!(inner.snippet, "#if B\n#define INNER 1\n#endif");
+    assert_eq!(inner.info, "buffer  ·  L8–10");
+}
+
+#[test]
+fn macro_preview_after_auto_preview_keeps_the_adjacent_condition_guard() {
+    let mut a = App::default();
+    a.opened = true;
+    a.subscribed = true;
+    a.width = 624;
+    a.height = 950;
+    let source = "#define LIMIT 87U\n#if defined(BOARD)\n#define STATUS(n) \\\n    ((n) > LIMIT)\n#endif\n#define OTHER 1\nvoid Run(void){ STATUS(1); }\n";
+    let mut d = Doc::new("D:/work/macros.h", "c", source.into(), 1);
+    d.parse();
+    a.docs.insert(1, d);
+    a.active = Some((1, 7, 17));
+    a.panel = crate::app::Panel::Graph;
+    a.refresh();
+    click(&mut a, "auto-preview");
+    let view = a.preview.as_ref().unwrap();
+    assert_eq!(view.hit.place.name, "STATUS");
+    assert_eq!(view.hit.place.line, 3);
+    assert_eq!(
+        view.snippet,
+        "#if defined(BOARD)\n#define STATUS(n) \\\n    ((n) > LIMIT)\n#endif"
+    );
+    assert!(!view.snippet.contains("OTHER"));
+    assert!(view.info.contains("L2–5"));
+    let lines = preview_rendered_lines(&a);
+    assert_eq!(lines.len(), 4);
+    assert!(lines[1].contains("STATUS(n)"));
+    assert!(lines[3].contains("#endif"));
 }
 
 fn ready() -> App {

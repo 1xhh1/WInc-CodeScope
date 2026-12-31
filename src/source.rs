@@ -222,6 +222,60 @@ pub(crate) fn byte_in_line(s: &str, col: usize) -> Option<usize> {
         .nth(n)
 }
 
+// Index byte offsets were taken from the file on disk. The host may hand us
+// the same buffer with CRLF or LF normalized, so map the offset back to a
+// line in the received text before trusting it.
+pub(crate) fn indexed_end_line(
+    text: &str,
+    end_byte: usize,
+    indexed_len: Option<usize>,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let len = indexed_len?;
+    if end_byte == 0 {
+        return None;
+    }
+    if len == bytes.len() {
+        return (end_byte <= bytes.len())
+            .then(|| 1 + bytes[..end_byte].iter().filter(|&&b| b == b'\n').count());
+    }
+    if !text.contains('\r') && len == bytes.len() + text.bytes().filter(|&b| b == b'\n').count() {
+        let mut indexed = 0usize;
+        let mut lines = 1usize;
+        for &b in bytes {
+            indexed += if b == b'\n' { 2 } else { 1 };
+            if indexed >= end_byte {
+                return Some(lines);
+            }
+            if b == b'\n' {
+                lines += 1;
+            }
+        }
+        return None;
+    }
+    if text.contains("\r\n") && len == bytes.len() - text.matches("\r\n").count() {
+        let mut indexed = 0usize;
+        let mut lines = 1usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+                continue;
+            }
+            indexed += 1;
+            if indexed >= end_byte {
+                return Some(lines);
+            }
+            if bytes[i] == b'\n' {
+                lines += 1;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
+}
+
 pub fn coords(point: &Value) -> Option<(usize, usize)> {
     let line = point["line"].as_u64()? as usize;
     let col = point["column"].as_u64()? as usize;

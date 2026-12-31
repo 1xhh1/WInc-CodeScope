@@ -465,6 +465,10 @@ impl Catalog {
             place: self.place(entry.at),
             file_local: entry.file_local,
             role: entry.role,
+            end: entry.end as usize,
+            source_len: self.files[entry.at.file.0 as usize]
+                .stamp
+                .map(|(len, _)| len as usize),
             calls: Calls::Index(self, self.calls_of(entry)),
         }
     }
@@ -518,6 +522,8 @@ pub(crate) struct FunctionView<'a> {
     pub place: Place,
     pub file_local: bool,
     pub role: FunctionRole,
+    pub end: usize,
+    pub source_len: Option<usize>,
     calls: Calls<'a>,
 }
 impl<'a> FunctionView<'a> {
@@ -526,6 +532,8 @@ impl<'a> FunctionView<'a> {
             place: f.place.clone(),
             file_local: f.file_local,
             role: f.role,
+            end: f.end,
+            source_len: None,
             calls: Calls::Editor(&f.calls),
         }
     }
