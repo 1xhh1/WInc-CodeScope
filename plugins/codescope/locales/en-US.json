@@ -2,6 +2,7 @@
   "plugin.name": "CodeScope",
   "plugin.description": "Search project symbols, browse the file outline and preview definitions. Explore calls, macros and conditional branches with a reusable, on-demand index.",
   "command.definition": "CodeScope · Go to Definition / Switch Function Declaration",
+  "command.bookmark": "CodeScope · Toggle Bookmark at Cursor",
   "command.panel": "CodeScope · Toggle Panel",
   "command.panelTooltip": "CodeScope · Toggle Panel  (Ctrl+Alt+G / Ctrl+F9)"
 }

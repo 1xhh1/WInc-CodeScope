@@ -2,6 +2,7 @@
   "plugin.name": "CodeScope · 代码探索器",
   "plugin.description": "搜索工程符号，浏览文件大纲，跟随光标预览定义。手动建立并复用索引，查看调用关系、宏展开和条件编译分支。",
   "command.definition": "CodeScope · 跳转到定义或函数声明与定义互跳",
+  "command.bookmark": "CodeScope · 收藏或移除光标处书签",
   "command.panel": "CodeScope · 切换面板",
   "command.panelTooltip": "CodeScope · 切换面板  (Ctrl+Alt+G / Ctrl+F9)"
 }

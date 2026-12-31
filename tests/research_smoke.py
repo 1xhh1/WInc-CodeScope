@@ -144,26 +144,64 @@ with tempfile.TemporaryDirectory() as tmp:
         h.see({"Switch","Fast"})
         print("PASS three profiles, unknown guards, incoming and outgoing call filtering")
 
-        h.click("history")
-        h.take("winc/render",lambda _:node(h,"bookmark"))
-        h.click("bookmark")
-        h.take("winc/render",lambda _:node(h,"bookmarks"))
+        state = snapshot(1, main, "Switch")
+        state["selections"] = [dict(start=dict(line=3, column=3), end=dict(line=3, column=3))]
+        h.click("tags")
+        req = h.take("winc/getEditor")
+        assert req["params"] == {"text": False}
+        h.send(id=req["id"], result=state)
+        h.take("winc/render", lambda _: node(h,"bookmarks-panel") and "Fast" in h.screen and "L3:3" in h.screen)
+        h.send("winc/input", dict(page="explore", id="bookmark-note", value="check fast branch"))
+        h.click("bookmark-save")
+        req = h.take("winc/getEditor")
+        assert req["params"] == {"text": False}
+        h.send(id=req["id"], result=state)
+        h.take("winc/render", lambda _: node(h,"bookmark-open-0") and "check fast branch" in h.screen)
         h.click("graph-file")
         h.take("winc/render",lambda _: not node(h,"center-file"))
     put(root,"main.c","\n\n"+code)
     with session(Path(sys.argv[1]).resolve(),base,root) as h:
-        panel(h,snapshot(1,main,"Switch"),"已读取本地索引")
-        h.click("history")
-        h.take("winc/render",lambda _:node(h,"bookmarks"))
+        state = snapshot(1, main, "Switch")
+        panel(h,state,"已读取本地索引")
+        h.click("tags")
+        req = h.take("winc/getEditor")
+        h.send(id=req["id"], result=state)
+        h.take("winc/render", lambda _: node(h,"bookmark-open-0") and "check fast branch" in h.screen)
         assert not node(h,"center-file")
         h.click("graph-file")
         h.take("winc/render",lambda _:node(h,"center-file"))
-        assert "BOARD=1" in h.screen and "Run" in h.screen and "Switch" in h.screen
-        h.send("winc/click",dict(page="explore",id="bookmarks",item="0"))
-        h.jump(at(main,3,6))
-        h.click("bookmark")
-        h.take("winc/render",lambda _:not node(h,"bookmarks"))
-        print("PASS bookmarks, saved flags and reading history across restart")
+        assert "BOARD=1" in h.screen and "Fast" in h.screen and "Switch" in h.screen
+        h.click("bookmark-open-0")
+        h.jump(at(main,3,3))
+        h.click("bookmark-edit-0")
+        h.take("winc/render", lambda _: node(h,"bookmark-edit-text"))
+        h.send("winc/input", dict(page="explore", id="bookmark-edit-text", value="updated after restart"))
+        h.click("bookmark-edit-save")
+        h.take("winc/render", lambda _: "updated after restart" in h.screen and not node(h,"bookmark-edit-text"))
+        h.click("bookmark-delete-0")
+        h.take("winc/render", lambda _: not node(h,"bookmark-open-0"))
+        h.click("tags")
+        h.take("winc/render", lambda _: not node(h,"bookmarks-panel"))
+        print("PASS cursor bookmarks, notes, exact jumps and restart persistence")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        autosar_base = Path(tmp)
+        autosar_root = autosar_base / "autosar"
+        wrapped = put(
+            autosar_root,
+            "motor.c",
+            "#define APP_FUNC(ret, code) ret\n"
+            "#define RUNNABLE(name) void name(void)\n"
+            "APP_FUNC(void, APP_CODE) Motor_Start(void) { Helper(); }\n"
+            "RUNNABLE(RunTenMs) { Motor_Start(); }\n"
+            "void Helper(void) {}\n",
+        )
+        put(autosar_root, "caller.c", "void RunRemote(void) { Motor_Start(); }\n")
+        with session(Path(sys.argv[1]).resolve(), autosar_base, autosar_root) as h:
+            panel(h, snapshot(1, wrapped, "Motor_Start"), "建立工程索引")
+            h.rebuild()
+            h.see({"Motor_Start", "RunTenMs", "Helper", "RunRemote"})
+        print("PASS AUTOSAR macro-wrapped functions and cross-file callers")
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)

@@ -5,7 +5,7 @@
   "id": "lh.codescope",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "winc": ">=0.4.0",
   "platforms": [
     "windows"
@@ -55,6 +55,14 @@
         "icon": "winc:layers"
       },
       {
+        "command": "main:lh.codescope.bookmark",
+        "where": [
+          "editor",
+          "selection"
+        ],
+        "title": "%command.bookmark%"
+      },
+      {
         "command": "main:lh.codescope.definition",
         "where": [
           "editor",
@@ -89,6 +97,10 @@
       {
         "key": "ctrl+alt+l",
         "command": "main:lh.codescope.lock"
+      },
+      {
+        "key": "ctrl+alt+b",
+        "command": "main:lh.codescope.bookmark"
       }
     ]
   }

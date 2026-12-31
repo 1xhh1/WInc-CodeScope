@@ -1,9 +1,10 @@
-# CodeScope 1.7.0
+# CodeScope 1.7.1
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.7.1**: Redesigned bookmarks and notes. Bookmarks now capture the exact cursor file, line and column instead of the call-graph center function, with a dedicated Bookmarks card showing the current cursor target, source line, inline note editing and precise jumps. Toggle a bookmark at the cursor with **Ctrl+Alt+B**; existing function bookmarks and notes are merged automatically. Improved AUTOSAR macro-wrapped function recognition for custom uppercase return-type wrappers, task/function-name wrappers and declarations, so the call graph tracks the real function across files.
 - **1.7.0**: Added Ctrl+Alt+L to toggle the locked call graph. Added workspace notes with editable text, per-function persistence, open, edit and delete actions.
 - **1.6.1**: Variable reference rows now link to the owning function graph and entry chain. Added conservative callback candidates for function-pointer assignments, callback registrations and interface-table writes, with the static evidence shown beside each candidate. Fixed C/C++ struct variable, pointer, array, nested-member and cross-file field navigation, including same-name field isolation by owner type.
 - **1.5.2**: Added the in-plugin Changelog document and recent-version summary.
@@ -69,7 +70,7 @@ The file and line above the graph link to the center definition. Locking the gra
 
 Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. The labeled **Read/write**, **Call path** and **Entry points** buttons sit above the graph. Read/write is also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
 
-Open History to bookmark a function. Each authorized workspace keeps up to 100 bookmarks, 160 visits, graph preferences and three profiles locally.
+Open History to revisit functions. Open Bookmarks from the toolbar to bookmark the exact cursor position with an optional note. **Bookmark cursor** reads the current editor cursor and stores its file, line and column. The card shows the target, its source line and every saved bookmark; click a name or the open icon to jump back, use the edit icon for notes and the delete icon to remove one. **Ctrl+Alt+B** toggles a bookmark at the cursor. Each authorized workspace keeps up to 200 bookmarks, 160 visits, graph preferences and three profiles locally. Old function bookmarks and notes migrate automatically.
 
 ## Check conditional code
 

@@ -103,10 +103,13 @@ def exercise(exe,base,editor):
         assert not any(m['command'].endswith(('.collapse-all', '.expand-all')) for m in ui['menus'])
         if not (exe.parent / "CHANGELOG.md").is_file():
             raise AssertionError("CHANGELOG.md must be packaged for Winc update notes")
-        assert (exe.parent / "CHANGELOG.md").read_text(encoding="utf8").find("## 1.6.0") >= 0
+        assert (exe.parent / "CHANGELOG.md").read_text(encoding="utf8").find("## 1.7.1") >= 0
         keys = {k['key']: k['command'] for k in ui['keybindings']}
         assert keys['ctrl+alt+g'] == keys['ctrl+f9'] == tab['command']
         assert keys['ctrl+alt+d'] == 'main:lh.codescope.definition'
+        assert keys['ctrl+alt+l'] == 'main:lh.codescope.lock'
+        assert keys['ctrl+alt+b'] == 'main:lh.codescope.bookmark'
+        assert (exe.parent/'icons'/'bookmark.svg').is_file()
         for tag in ('en-US','zh-CN'):
             strings=json.loads((exe.parent/'locales'/f'{tag}.json').read_text(encoding='utf8'))
             expected = 'CodeScope · ' + ('Toggle Panel' if tag == 'en-US' else '切换面板')

@@ -810,6 +810,135 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                     save(&app, &format!("history-{locale}-{width}"));
                 }
             }
+            if width == 594 {
+                let bookmark_point = Json::object([
+                    ("line", Json::Number(4.)),
+                    ("column", Json::Number(5.)),
+                ]);
+                let bookmark_doc = Json::object([
+                    ("path", text(&input.to_string_lossy())),
+                    ("text", text(source)),
+                    ("document", Json::Number(31.)),
+                    ("revision", Json::Number(1.)),
+                    ("language", text("c")),
+                    (
+                        "selections",
+                        Json::Array(vec![Json::object([
+                            ("start", bookmark_point.clone()),
+                            ("end", bookmark_point.clone()),
+                        ])]),
+                    ),
+                ]);
+                app.code_fake_sent(plugin);
+                let xy = button(&app, "tags");
+                click(&mut app, xy);
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|m| m.contains("winc/click") && m.contains("\"tags\""))
+                    .unwrap();
+                send(&message);
+                let mut replied = false;
+                let body = loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    let msg = Json::parse(&body).unwrap();
+                    match msg.get("method").and_then(Json::as_str).unwrap() {
+                        "winc/getEditor" => {
+                            assert_eq!(
+                                msg.get("params").and_then(|p| p.get("text")),
+                                Some(&Json::Bool(false))
+                            );
+                            send(
+                                &Json::object([
+                                    ("jsonrpc", text("2.0")),
+                                    ("id", msg.get("id").unwrap().clone()),
+                                    ("result", bookmark_doc.clone()),
+                                ])
+                                .compact(),
+                            );
+                            replied = true;
+                        }
+                        "winc/render"
+                            if replied
+                                && body.contains("bookmarks-panel")
+                                && !body.contains("Reading")
+                                && body.contains("wait_ready") =>
+                        {
+                            break body;
+                        }
+                        "winc/render" | "winc/watchSelection" => (),
+                        _ => panic!("{body}"),
+                    }
+                };
+                app.codescope_message(plugin, &body);
+                draw_ready(&mut app);
+                settle_icons(&mut app);
+                app.on_mouse_move(0., 0.);
+                paint(&mut app);
+                save(&app, &format!("bookmarks-{locale}-{width}"));
+                app.code_fake_sent(plugin);
+                let rect = app
+                    .hits
+                    .plugin_page
+                    .iter()
+                    .find(|(_, hit)| &*hit.id == "bookmark-save")
+                    .unwrap()
+                    .0;
+                click(&mut app, (rect.x + rect.w / 2., rect.y + rect.h / 2.));
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|m| m.contains("winc/click") && m.contains("\"bookmark-save\""))
+                    .unwrap();
+                send(&message);
+                let mut replied = false;
+                let body = loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    let msg = Json::parse(&body).unwrap();
+                    match msg.get("method").and_then(Json::as_str).unwrap() {
+                        "winc/getEditor" => {
+                            send(
+                                &Json::object([
+                                    ("jsonrpc", text("2.0")),
+                                    ("id", msg.get("id").unwrap().clone()),
+                                    ("result", bookmark_doc.clone()),
+                                ])
+                                .compact(),
+                            );
+                            replied = true;
+                        }
+                        "winc/render" if replied && body.contains("bookmark-open-0") => {
+                            break body;
+                        }
+                        "winc/render" | "winc/watchSelection" => (),
+                        _ => panic!("{body}"),
+                    }
+                };
+                app.codescope_message(plugin, &body);
+                draw_ready(&mut app);
+                settle_icons(&mut app);
+                app.on_mouse_move(0., 0.);
+                paint(&mut app);
+                save(&app, &format!("bookmark-saved-{locale}-{width}"));
+                app.code_fake_sent(plugin);
+                let xy = button(&app, "tags");
+                click(&mut app, xy);
+                let message = app
+                    .code_fake_sent(plugin)
+                    .into_iter()
+                    .find(|m| m.contains("winc/click") && m.contains("\"tags\""))
+                    .unwrap();
+                send(&message);
+                let body = loop {
+                    let body = rx.recv_timeout(limit).unwrap();
+                    if body.contains("winc/render") {
+                        break body;
+                    }
+                };
+                app.codescope_message(plugin, &body);
+                paint(&mut app);
+                settle_icons(&mut app);
+            }
         }
         // Switch to a tall panel with one caller and 39 direct calls. Expand
         // two branches by clicking the rendered SVG, including the last sibling

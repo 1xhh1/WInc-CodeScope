@@ -277,35 +277,108 @@ fn lock_action_shortcut_toggles_the_graph_pin() {
 }
 
 #[test]
-fn workspace_notes_can_create_edit_open_and_delete() {
-    let mut a = ready();
-    a.graph.center = Some(location("run", 1));
+fn bookmarks_capture_exact_cursor_position_and_keep_notes() {
+    let mut a = App::default();
+    a.opened = true;
+    let text = "void Run(void){\n    int value = 1;\n    value++;\n}\nvoid Idle(void){}\n";
+    let mut d = Doc::new(r"D:\work\main.c", "c", text.into(), 1);
+    d.parse();
+    a.docs.insert(1, d);
+    // A completely different graph centre must not affect the saved cursor.
+    a.graph.center = Some(Place {
+        path: r"D:\work\main.c".into(),
+        name: "Run".into(),
+        line: 1,
+        column: 1,
+    });
     click(&mut a, "tags");
+    let req = query(&a, "winc/getEditor");
+    assert_eq!(
+        a.outbox.iter().rev().find(|m| m["id"] == req).unwrap()["params"],
+        json!({"text":false})
+    );
+    let editor = json!({
+        "document":1, "revision":1, "path":r"D:\work\main.c", "language":"c",
+        "selections":[{"start":{"line":3,"column":7},"end":{"line":3,"column":7}}]
+    });
+    a.receive(&json!({"id":req,"result":editor}));
+    assert!(a.show_bookmarks);
+    let target = a.bookmark_target.clone().unwrap();
+    assert_eq!(
+        (
+            target.path.as_str(),
+            target.name.as_str(),
+            target.line,
+            target.column
+        ),
+        (r"D:\work\main.c", "value", 3, 7)
+    );
     let rendered = serde_json::to_string(&crate::ui::render(&a)).unwrap();
-    assert!(rendered.contains("tag-text"));
-    assert!(rendered.contains("tag-save"));
+    assert!(rendered.contains("bookmarks-panel"));
+    assert!(rendered.contains("bookmark-note"));
+    assert!(rendered.contains("bookmark-save"));
     a.receive(&event(
         "winc/input",
-        json!({"page":"explore","id":"tag-text","value":"inspect startup path"}),
+        json!({"page":"explore","id":"bookmark-note","value":"inspect loop counter"}),
     ));
-    click(&mut a, "tag-save");
-    assert_eq!(a.project.tags.len(), 1);
-    assert_eq!(a.project.tags[0].text, "inspect startup path");
-    click(&mut a, "tag-edit-0");
-    assert_eq!(a.tag_draft, "inspect startup path");
+    click(&mut a, "bookmark-save");
+    let req = query(&a, "winc/getEditor");
+    a.receive(&json!({"id":req,"result":editor}));
+    assert_eq!(a.project.bookmarks.len(), 1);
+    assert_eq!(a.project.bookmarks[0].place.line, 3);
+    assert_eq!(a.project.bookmarks[0].place.column, 7);
+    assert_eq!(a.project.bookmarks[0].place.name, "value");
+    assert_eq!(a.project.bookmarks[0].note, "inspect loop counter");
+    let rendered = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(rendered.contains("bookmark-open-0") && rendered.contains("inspect loop counter"));
+    click(&mut a, "bookmark-edit-0");
+    assert_eq!(a.bookmark_edit, Some(0));
+    assert_eq!(a.bookmark_edit_draft, "inspect loop counter");
     a.receive(&event(
         "winc/input",
-        json!({"page":"explore","id":"tag-text","value":"updated note"}),
+        json!({"page":"explore","id":"bookmark-edit-text","value":"updated note"}),
     ));
     a.receive(&event(
         "winc/submit",
-        json!({"page":"explore","id":"tag-text","value":"submitted note"}),
+        json!({"page":"explore","id":"bookmark-edit-text","value":"submitted note"}),
     ));
-    assert_eq!(a.project.tags[0].text, "submitted note");
-    click(&mut a, "tag-open-0");
-    assert!(a.outbox.iter().any(|m| m["method"] == "winc/openFile"));
-    click(&mut a, "tag-delete-0");
-    assert!(a.project.tags.is_empty());
+    assert_eq!(a.project.bookmarks[0].note, "submitted note");
+    click(&mut a, "bookmark-open-0");
+    let jump = a
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "winc/openFile")
+        .unwrap();
+    assert_eq!(jump["params"]["line"], 3);
+    assert_eq!(jump["params"]["column"], 7);
+    click(&mut a, "bookmark-delete-0");
+    assert!(a.project.bookmarks.is_empty());
+}
+
+#[test]
+fn bookmark_shortcut_toggles_only_the_current_cursor_location() {
+    let mut a = App::default();
+    a.opened = true;
+    let text = "void Run(void){\n    value++;\n}\n";
+    let mut d = Doc::new(r"D:\work\main.c", "c", text.into(), 1);
+    d.parse();
+    a.docs.insert(1, d);
+    let editor = json!({
+        "document":1, "revision":1, "path":r"D:\work\main.c", "language":"c",
+        "selections":[{"start":{"line":2,"column":9},"end":{"line":2,"column":9}}]
+    });
+    a.receive(&event("winc/action", json!({"action":"bookmark"})));
+    let req = query(&a, "winc/getEditor");
+    a.receive(&json!({"id":req,"result":editor}));
+    assert_eq!(a.project.bookmarks.len(), 1);
+    assert_eq!(a.project.bookmarks[0].place.line, 2);
+    assert_eq!(a.project.bookmarks[0].place.column, 9);
+    assert_eq!(a.project.bookmarks[0].place.name, "value");
+    a.receive(&event("winc/action", json!({"action":"bookmark"})));
+    let req = query(&a, "winc/getEditor");
+    a.receive(&json!({"id":req,"result":editor}));
+    assert!(a.project.bookmarks.is_empty());
 }
 
 #[test]
@@ -420,6 +493,125 @@ void read_channel(void) {}"#;
             ["Motor_Control", "ReadTemp", "on_change"]
         );
         assert_eq!(syntax_calls(&docs, &center, false)[0].name, "read_channel");
+    }
+}
+
+#[test]
+fn custom_autosar_macro_wrappers_keep_call_graph_edges_in_c_and_cpp() {
+    for lang in ["c", "cpp"] {
+        let mut header = Doc::new(
+            r"D:\work\motor.h",
+            lang,
+            "APP_FUNC(void, APP_CODE) Motor_Start(void);\n".into(),
+            1,
+        );
+        header.parse();
+        let mut motor = Doc::new(
+            r"D:\work\motor.c",
+            lang,
+            "#define APP_FUNC(ret, code) ret\n\
+             #define RUNNABLE(name) void name(void)\n\
+             APP_FUNC(void, APP_CODE) Motor_Start(void) { Scale(); }\n\
+             void Scale(void) {}\n"
+                .into(),
+            1,
+        );
+        motor.parse();
+        let mut caller = Doc::new(
+            r"D:\work\caller.c",
+            lang,
+            "TASK(TenMillisecondTask) {\n    Motor_Start();\n}\n\
+             RUNNABLE(PeriodicTask) { OneShotHelper(); }\n\
+             void Idle(void) { PeriodicTask(); }\n\
+             void OneShotHelper(void) { Motor_Start(); }\n"
+                .into(),
+            1,
+        );
+        caller.parse();
+        assert_eq!(
+            motor
+                .functions
+                .iter()
+                .map(|f| f.place.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Motor_Start", "Scale"],
+            "{lang} motor"
+        );
+        assert!(
+            motor
+                .functions
+                .iter()
+                .flat_map(|f| f.calls.iter())
+                .any(|c| c.name == "Scale"),
+            "{lang} body call"
+        );
+        assert!(
+            header
+                .declarations
+                .iter()
+                .any(|d| d.place.name == "Motor_Start"),
+            "{lang} declaration"
+        );
+        assert_eq!(
+            caller
+                .functions
+                .iter()
+                .map(|f| f.place.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "TenMillisecondTask",
+                "PeriodicTask",
+                "Idle",
+                "OneShotHelper"
+            ],
+            "{lang} caller"
+        );
+        assert!(
+            caller.functions[0].calls.iter().all(|c| c.name != "TASK"),
+            "{lang} wrapper call leaked"
+        );
+        let docs = Docs::from([(1, header), (2, motor), (3, caller)]);
+        let task = &docs[&3].functions[0].place;
+        let calls = syntax_calls(&docs, task, false);
+        assert_eq!(
+            calls.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Motor_Start"],
+            "{lang}"
+        );
+        assert_eq!(calls[0].path, r"D:\work\motor.c");
+        let task_calls = syntax_calls(&docs, calls.first().unwrap(), true);
+        assert!(
+            task_calls.iter().any(|p| p.name == "TenMillisecondTask"),
+            "{lang} incoming: {task_calls:?}"
+        );
+        let idle = &docs[&3].functions[2].place;
+        let periodic = syntax_calls(&docs, idle, false);
+        assert_eq!(
+            periodic.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["PeriodicTask"],
+            "{lang}"
+        );
+        assert_eq!(periodic[0].path, r"D:\work\caller.c");
+        assert_eq!(periodic[0].line, 4);
+        if lang == "cpp" {
+            let mut external = Doc::new(
+                r"D:\work\external.cpp",
+                "cpp",
+                "extern \"C\" {\nAPP_FUNC(void, CODE) ExternCall(void) {}\n}\nvoid Run(void) { ExternCall(); }\n"
+                    .into(),
+                1,
+            );
+            external.parse();
+            assert_eq!(
+                external
+                    .functions
+                    .iter()
+                    .map(|f| f.place.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["ExternCall", "Run"],
+                "cpp extern C wrapper"
+            );
+        }
     }
 }
 

@@ -44,12 +44,20 @@ enum Refresh {
     Filter,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BookmarkAction {
+    Refresh,
+    Save,
+    Toggle,
+}
+
 enum Waiting {
     Watch,
     Unwatch,
     Defines,
     Editor,
     Mark,
+    Bookmark { action: BookmarkAction, full: bool },
     References,
     ReferencesAt(Place),
     Sites(u64),
@@ -138,9 +146,11 @@ pub struct App {
     pub show_help: bool,
     pub show_marks: bool,
     pub show_trail: bool,
-    pub show_tags: bool,
-    pub tag_draft: String,
-    pub tag_target: Option<Place>,
+    pub show_bookmarks: bool,
+    pub bookmark_draft: String,
+    pub bookmark_target: Option<Place>,
+    pub bookmark_edit: Option<usize>,
+    pub bookmark_edit_draft: String,
     pub compat_040: bool,
     #[cfg(windows)]
     handoff: Option<crate::winc040::Jump>,
@@ -165,6 +175,7 @@ impl App {
         self.pending.retain(|&id, w| match w {
             Waiting::Mark
             | Waiting::Editor
+            | Waiting::Bookmark { .. }
             | Waiting::Watch
             | Waiting::Unwatch
             | Waiting::Defines
@@ -258,6 +269,11 @@ impl App {
         self.subscribed = false;
         self.live = false;
         self.once = false;
+        self.show_bookmarks = false;
+        self.bookmark_draft.clear();
+        self.bookmark_target = None;
+        self.bookmark_edit = None;
+        self.bookmark_edit_draft.clear();
     }
     // Winc 0.4 has no standalone file permission query. A nonempty filter
     // checks WorkspaceFiles. Queue the unsubscribe immediately, before either
@@ -671,19 +687,38 @@ impl App {
                 }
             }
             "winc/action" if p["action"] == "lock" => self.toggle_lock(),
+            "winc/action" if p["action"] == "bookmark" => {
+                self.show_bookmarks = true;
+                self.authorize();
+                self.request_bookmark(BookmarkAction::Toggle);
+                self.render();
+            }
             "winc/input" | "winc/submit"
-                if self.opened && p["page"] == "explore" && p["id"] == "tag-text" =>
+                if self.opened && p["page"] == "explore" && p["id"] == "bookmark-note" =>
             {
-                self.tag_draft = p["value"]
+                self.bookmark_draft = p["value"]
                     .as_str()
                     .unwrap_or_default()
                     .chars()
+                    .filter(|c| !matches!(c, '\0' | '\n' | '\r'))
                     .take(2048)
                     .collect();
                 if method == "winc/submit" {
-                    self.save_tag();
-                } else {
-                    self.render();
+                    self.request_bookmark(BookmarkAction::Save);
+                }
+            }
+            "winc/input" | "winc/submit"
+                if self.opened && p["page"] == "explore" && p["id"] == "bookmark-edit-text" =>
+            {
+                self.bookmark_edit_draft = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !matches!(c, '\0' | '\n' | '\r'))
+                    .take(2048)
+                    .collect();
+                if method == "winc/submit" {
+                    self.save_bookmark_edit();
                 }
             }
             _ => (),
@@ -701,11 +736,6 @@ impl App {
         self.reset_queries(center, Cancel::All);
     }
     fn reset_queries(&mut self, center: Option<Place>, scope: Cancel) {
-        let old_center = self.graph.center.clone();
-        let center_changed = old_center
-            .as_ref()
-            .zip(center.as_ref())
-            .is_none_or(|(old, next)| !old.same(next));
         self.cancel(scope);
         self.semantic_deadline = None;
         self.semantic_results = [None, None];
@@ -716,14 +746,6 @@ impl App {
             center: center.clone(),
             ..Graph::default()
         };
-        if center_changed {
-            self.tag_target = center.clone();
-            self.tag_draft = center
-                .as_ref()
-                .and_then(|place| self.project.tags.iter().find(|tag| tag.place.same(place)))
-                .map(|tag| tag.text.clone())
-                .unwrap_or_default();
-        }
         self.preview = None;
         self.graph_preview = false;
         self.reader.clear_context();
@@ -1233,6 +1255,10 @@ impl App {
             }
             Waiting::Mark => {
                 self.mark(r);
+                return;
+            }
+            Waiting::Bookmark { action, full } => {
+                self.bookmark_reply(r, action, full);
                 return;
             }
             Waiting::Editor => {
@@ -2017,7 +2043,7 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.bookmark_click(id, p) || self.tag_click(id, p) {
+        if self.bookmark_click(id, p) {
             return;
         }
         if matches!(
