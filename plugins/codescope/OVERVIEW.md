@@ -1,6 +1,15 @@
-# CodeScope 1.5.1
+# CodeScope 1.5.2
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
+
+## Recent changes
+
+- **1.5.2**: Added the in-plugin Changelog document: the Installed plugin page now shows a Changelog button and Git update confirmation can show release notes. Overview also summarizes recent versions. Reading, navigation, graph and index behavior is unchanged from 1.5.1.
+- **1.5.1**: Fixed conditional graph refresh dropping an in-flight or visible preview when file reads finish after filtering; locked graphs keep remaining expanded branches and previews.
+- **1.5.0**: Filled active eye preview with click-to-close, per-call-site cycling and Definition return, independent auto-preview frame toggle, and editor-colors edition as default recommendation.
+- **1.4.1**: Preserve expanded branches across pinned navigation and filter refreshes; Collapse all returns to direct calls and Expand all walks the current reachable graph.
+- **1.4.0**: Exact matching by default for symbol search and outline; definition file and line above the graph; whole-graph collapse, depth and call-site details.
+- **1.3.0**: Redesigned variable and reference views with clickable types, hidden unresolved C library calls and callback candidates.
 
 Click an eye to preview. The active eye is filled. Click it again to close, or choose another eye. Use Call site to inspect each occurrence and Definition to return without moving the editor. The checked frame indicates auto preview.
 

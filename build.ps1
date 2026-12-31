@@ -28,7 +28,7 @@ function New-CodeScopeArchive([string]$Folder, [string]$Zip, [string]$Unpacked) 
     python .\tests\package_icons.py $Folder $Zip
     Assert-CodeScopeSuccess 'package page icons'
     Expand-Archive -LiteralPath $Zip -DestinationPath $Unpacked
-    foreach ($name in 'codescope.exe','plugin.json','OVERVIEW.md','OVERVIEW.zh.md','locales/en-US.json','locales/zh-CN.json','LICENSES-THIRD-PARTY.txt') {
+    foreach ($name in 'codescope.exe','plugin.json','OVERVIEW.md','OVERVIEW.zh.md','CHANGELOG.md','locales/en-US.json','locales/zh-CN.json','LICENSES-THIRD-PARTY.txt') {
         if ((Get-FileHash -LiteralPath "$Folder\$name").Hash -ne (Get-FileHash -LiteralPath "$Unpacked\$name").Hash) {
             throw "Package mismatch for $name"
         }

@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "codescope"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "hashbrown",
  "regex",

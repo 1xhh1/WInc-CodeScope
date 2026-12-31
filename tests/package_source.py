@@ -10,7 +10,7 @@ def pack(target):
         ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "build.ps1",
         ".github/workflows/*.yml", "tools/*.py", "src/**/*.rs", "tests/*.py", "tests/host/*.rs", "tests/host/*.patch", "docs/*.md", "demo/Cargo.*", "demo/src/*.rs",
         "demo/macros/app/*.c", "demo/macros/include/*.h",
-        "plugins/codescope/icons/*.svg", "plugins/codescope/plugin.json", "plugins/codescope/OVERVIEW*.md", "plugins/codescope/locales/*.json",
+        "plugins/codescope/icons/*.svg", "plugins/codescope/plugin.json", "plugins/codescope/OVERVIEW*.md", "plugins/codescope/CHANGELOG*.md", "plugins/codescope/locales/*.json",
         "plugins/codescope/LICENSES-THIRD-PARTY.txt",
     )
     files = {f"CodeScope/{p.relative_to(root).as_posix()}": p

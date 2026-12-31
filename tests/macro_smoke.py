@@ -101,6 +101,9 @@ def exercise(exe,base,editor):
         panel, = [m for m in ui['menus'] if m['command'] == tab['command']]
         assert set(panel['where']) == {'editor', 'selection'} and panel['icon'] == 'winc:layers'
         assert not any(m['command'].endswith(('.collapse-all', '.expand-all')) for m in ui['menus'])
+        if not (exe.parent / "CHANGELOG.md").is_file():
+            raise AssertionError("CHANGELOG.md must be packaged for Winc update notes")
+        assert (exe.parent / "CHANGELOG.md").read_text(encoding="utf8").find("## 1.5.2") >= 0
         keys = {k['key']: k['command'] for k in ui['keybindings']}
         assert keys['ctrl+alt+g'] == keys['ctrl+f9'] == tab['command']
         assert keys['ctrl+alt+d'] == 'main:lh.codescope.definition'

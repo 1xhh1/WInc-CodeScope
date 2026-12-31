@@ -13,7 +13,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = Path("plugins/codescope")
 CHANNELS = {"colors": "-editor-colors", "lite": "-lite"}
-FILES = {"LICENSES-THIRD-PARTY.txt", "OVERVIEW.md", "OVERVIEW.zh.md", "codescope.exe",
+FILES = {"CHANGELOG.md", "LICENSES-THIRD-PARTY.txt", "OVERVIEW.md", "OVERVIEW.zh.md", "codescope.exe",
          "locales/en-US.json", "locales/zh-CN.json", "plugin.json"}
 
 
@@ -69,7 +69,8 @@ def unpack(path, version, channel, dest):
     with ZipFile(path) as z:
         names = z.namelist()
         icons = {n for n in names if re.fullmatch(r"icons/[a-z0-9_-]+\.svg", n)}
-        require(icons and set(names) == FILES | icons and len(set(names)) == len(names),
+        files = FILES if version_number(version) >= (1, 5, 2) else FILES - {"CHANGELOG.md"}
+        require(icons and set(names) == files | icons and len(set(names)) == len(names),
                 "unexpected or missing files")
         require(manifest(z.read("plugin.json"), channel) == version, "wrong version")
         for locale in ("en-US", "zh-CN"):
