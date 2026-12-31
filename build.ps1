@@ -100,6 +100,8 @@ try {
     Assert-CodeScopeSuccess 'C/C++ declaration and definition navigation'
     python .\tests\reader_smoke.py --exe "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'project search, live outline and context preview'
+    python .\tests\preview_smoke.py --exe "$unpacked\codescope.exe"
+    Assert-CodeScopeSuccess 'function and macro eye preview smoke'
     python .\tests\incremental_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'incremental indexing'
     python .\tests\locked_graph_smoke.py "$unpacked\codescope.exe"
