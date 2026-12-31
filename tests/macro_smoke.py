@@ -103,7 +103,7 @@ def exercise(exe,base,editor):
         assert not any(m['command'].endswith(('.collapse-all', '.expand-all')) for m in ui['menus'])
         if not (exe.parent / "CHANGELOG.md").is_file():
             raise AssertionError("CHANGELOG.md must be packaged for Winc update notes")
-        assert (exe.parent / "CHANGELOG.md").read_text(encoding="utf8").find("## 1.7.1") >= 0
+        assert (exe.parent / "CHANGELOG.md").read_text(encoding="utf8").find("## 1.7.2") >= 0
         keys = {k['key']: k['command'] for k in ui['keybindings']}
         assert keys['ctrl+alt+g'] == keys['ctrl+f9'] == tab['command']
         assert keys['ctrl+alt+d'] == 'main:lh.codescope.definition'

@@ -1,9 +1,10 @@
-# CodeScope 1.7.1
+# CodeScope 1.7.2
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.7.2**: Call-graph macro expansion at call sites. A statement such as `SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1();` defined as `SuspendAllInterrupts()` now contributes the real function edge and incoming callers across files while keeping the macro node. Resolves object-like and function-like, nested and conditional macros from workspace headers.
 - **1.7.1**: Redesigned bookmarks and notes. Bookmarks now capture the exact cursor file, line and column instead of the call-graph center function, with a dedicated Bookmarks card showing the current cursor target, source line, inline note editing and precise jumps. Toggle a bookmark at the cursor with **Ctrl+Alt+B**; existing function bookmarks and notes are merged automatically. Improved AUTOSAR macro-wrapped function recognition for custom uppercase return-type wrappers, task/function-name wrappers and declarations, so the call graph tracks the real function across files.
 - **1.7.0**: Added Ctrl+Alt+L to toggle the locked call graph. Added workspace notes with editable text, per-function persistence, open, edit and delete actions.
 - **1.6.1**: Variable reference rows now link to the owning function graph and entry chain. Added conservative callback candidates for function-pointer assignments, callback registrations and interface-table writes, with the static evidence shown beside each candidate. Fixed C/C++ struct variable, pointer, array, nested-member and cross-file field navigation, including same-name field isolation by owner type.

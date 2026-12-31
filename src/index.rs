@@ -130,6 +130,75 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
     (!doc.dirty).then_some(doc)
 }
 
+struct CatalogFiles<'a> {
+    catalog: &'a Catalog,
+    cache: std::cell::RefCell<HashMap<String, String>>,
+}
+impl crate::preproc::MacroEnv for CatalogFiles<'_> {
+    fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
+        if language(Path::new(origin)) == Some("rust") {
+            return Vec::new();
+        }
+        let visible = |p: &Place| same_path(origin, &p.path) || is_header(&p.path);
+        self.catalog
+            .macro_defs(name)
+            .filter(|p| visible(p))
+            .collect()
+    }
+    fn read_source(&self, path: &str) -> Option<String> {
+        if let Some(text) = self.cache.borrow().get(path) {
+            return Some(text.clone());
+        }
+        if linked(&fs::symlink_metadata(path).ok()?) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_TEXT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = source_text(bytes, is_header(path))?;
+        self.cache
+            .borrow_mut()
+            .insert(path.to_owned(), text.clone());
+        Some(text)
+    }
+}
+
+fn expand_catalog_macros(catalog: &mut Catalog, real: &Path) -> Option<()> {
+    let groups = catalog.macro_call_files();
+    if groups.is_empty() {
+        return Some(());
+    }
+    let replacements = {
+        let env = CatalogFiles {
+            catalog,
+            cache: std::cell::RefCell::new(HashMap::new()),
+        };
+        let mut replacements = Vec::new();
+        for (path, calls) in groups {
+            let file = Path::new(&path);
+            let meta = fs::symlink_metadata(file).ok()?;
+            let Some(doc) = parse_file(file, real, &meta) else {
+                continue;
+            };
+            for (function, call) in calls {
+                let Some(expanded) = crate::preproc::expand_call(&env, &doc, &call) else {
+                    continue;
+                };
+                let mut targets = crate::preproc::called_names(&expanded);
+                targets.retain(|name| name != &call.name && env.catalog.has_definition(name));
+                if !targets.is_empty() {
+                    replacements.push((function, call, targets));
+                }
+            }
+        }
+        replacements
+    };
+    catalog.apply_macro_expansions(replacements)
+}
+
 // A build is a transaction. The UI owns the last usable catalog until a
 // completed replacement is accepted. Only the explicit build action calls walk.
 #[derive(Default)]
@@ -388,6 +457,17 @@ fn build(
         progress.parsed.store(count, Ordering::Relaxed);
         return Some(Build::Unchanged);
     }
+    let mut header_changed = saves.iter().any(|p| is_header(&p.to_string_lossy()));
+    if !header_changed && let Some(old) = previous {
+        header_changed = files.iter().any(|f| {
+            let Some(path) = f.path.to_str() else {
+                return false;
+            };
+            is_header(path)
+                && f.stamp
+                    .is_some_and(|s| old.matching_file(path, s).is_none())
+        });
+    }
     let mut catalog = Catalog::new(scope, skipped);
     if let Some(old) = previous {
         files.retain(|f| {
@@ -397,7 +477,12 @@ fn build(
             let reused = f
                 .stamp
                 .zip(f.path.to_str())
-                .and_then(|(s, p)| old.reuse(p, s, &mut catalog))
+                .and_then(|(s, p)| {
+                    if header_changed && !is_header(p) {
+                        return None;
+                    }
+                    old.reuse(p, s, &mut catalog)
+                })
                 .is_some();
             if reused {
                 progress.parsed.fetch_add(1, Ordering::Relaxed);
@@ -484,6 +569,8 @@ fn build(
         (progress.parsed.load(Ordering::Relaxed) == count && !stop.load(Ordering::Relaxed))
             .then_some(())
     })?;
+    catalog.prepare_macro_calls();
+    expand_catalog_macros(&mut catalog, &real)?;
     catalog.finish();
     let pending = cache::prepare(root, &catalog, stop).ok()?;
     Some(Build::Updated(Arc::new(catalog), pending, reused))
@@ -872,6 +959,23 @@ pub struct Search<'a> {
     table: &'a Catalog,
     docs: &'a Docs,
 }
+impl crate::preproc::MacroEnv for Search<'_> {
+    fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
+        Search::macro_defs(self, name, origin)
+    }
+    fn read_source(&self, path: &str) -> Option<String> {
+        if let Some(doc) = by_path(self.docs, path) {
+            return Some(doc.text.clone());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX_TEXT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        source_text(bytes, is_header(path))
+    }
+}
 
 fn field_type_name(raw: &str) -> Option<String> {
     raw.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -908,21 +1012,32 @@ impl<'a> Search<'a> {
             |d| d.lang == "rust",
         )
     }
+    fn expanded_call_names(&self, doc: &Doc, call: &Place) -> Vec<String> {
+        crate::preproc::expand_call(self, doc, call)
+            .map(|expanded| crate::preproc::called_names(&expanded))
+            .unwrap_or_default()
+    }
     fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
         let rust = self.is_rust(&p.path);
         let mut list: Vec<_> = self
             .docs
             .values()
             .filter(|d| (d.lang == "rust") == rust)
-            .flat_map(|d| &d.functions)
-            .filter(|f| {
-                if incoming {
-                    f.calls.iter().any(|c| c.name == p.name)
-                } else {
-                    f.place.name == p.name
-                }
+            .flat_map(|doc| {
+                doc.functions
+                    .iter()
+                    .filter(move |f| {
+                        if incoming {
+                            f.calls.iter().any(|c| {
+                                c.name == p.name
+                                    || self.expanded_call_names(doc, c).contains(&p.name)
+                            })
+                        } else {
+                            f.place.name == p.name
+                        }
+                    })
+                    .map(FunctionView::editor)
             })
-            .map(FunctionView::editor)
             .chain(self.table.candidates(&p.name, incoming).filter(|f| {
                 by_path(self.docs, &f.place.path).is_none()
                     && (language(Path::new(&f.place.path)) == Some("rust")) == rust
@@ -1213,6 +1328,24 @@ impl<'a> Search<'a> {
     pub fn graph_calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
         self.relations(center, incoming, true)
     }
+    fn incoming_sites(&self, caller: &FunctionView<'a>, target: &str) -> Vec<Place> {
+        let mut sites: Vec<Place> = caller.sites(Some(target)).collect();
+        if sites.is_empty()
+            && let Some(doc) = by_path(self.docs, &caller.place.path)
+            && let Some(function) = doc.functions.iter().find(|f| f.place.same(&caller.place))
+        {
+            for call in &function.calls {
+                if self
+                    .expanded_call_names(doc, call)
+                    .iter()
+                    .any(|name| name == target)
+                {
+                    sites.push(call.clone());
+                }
+            }
+        }
+        sites
+    }
     fn relations(&self, center: &Place, incoming: bool, graph: bool) -> Vec<Relation> {
         let Some(f) = self.find(center) else {
             return vec![];
@@ -1221,7 +1354,7 @@ impl<'a> Search<'a> {
             self.incoming(f)
                 .take(81)
                 .map(|caller| Relation {
-                    sites: caller.sites(Some(&center.name)).collect(),
+                    sites: self.incoming_sites(&caller, &center.name),
                     place: caller.place,
                     ..Relation::default()
                 })
@@ -1230,47 +1363,73 @@ impl<'a> Search<'a> {
             let mut out: Vec<Relation> = Vec::new();
             let mut seen = HashMap::<String, usize>::new();
             let rust = self.is_rust(&f.place.path);
+            let source = by_path(self.docs, &f.place.path);
             let mut hidden = HashSet::new();
             let qualified = self.qualified_calls(&f.place.path);
             for c in f.sites(None) {
-                // Member and non-std namespace calls can share the final identifier
-                // with libc, even in a function that also calls the real libc symbol.
-                let library = graph
-                    && !rust
-                    && c_library::contains(&c.name)
-                    && qualified
-                        .binary_search(&(c.line as u32, c.column as u32))
-                        .is_err();
-                if library && hidden.contains(&c.name) {
-                    continue;
+                let mut calls = vec![c.clone()];
+                if !rust
+                    && source.is_some()
+                    && self.definitions(&c).is_empty()
+                    && !self.macro_defs(&c.name, &c.path).is_empty()
+                    && let Some(doc) = source
+                {
+                    let expanded: Vec<Place> = self
+                        .expanded_call_names(doc, &c)
+                        .into_iter()
+                        .filter(|name| {
+                            let target = Place {
+                                name: name.clone(),
+                                ..c.clone()
+                            };
+                            name != &c.name && !self.definitions(&target).is_empty()
+                        })
+                        .map(|name| Place { name, ..c.clone() })
+                        .collect();
+                    if !expanded.is_empty() {
+                        calls.extend(expanded);
+                    }
                 }
-                if let Some(&i) = seen.get(c.name.as_str()) {
-                    if !library || !out[i].unresolved || !out[i].alternatives.is_empty() {
-                        out[i].sites.push(c);
+                for c in calls {
+                    // Member and non-std namespace calls can share the final identifier
+                    // with libc, even in a function that also calls the real libc symbol.
+                    let library = graph
+                        && !rust
+                        && c_library::contains(&c.name)
+                        && qualified
+                            .binary_search(&(c.line as u32, c.column as u32))
+                            .is_err();
+                    if library && hidden.contains(&c.name) {
+                        continue;
                     }
-                } else if out.len() < 81 {
-                    let mut defs = self.definitions(&c);
-                    let mut is_macro = false;
-                    if defs.is_empty() && !rust {
-                        defs = self.macro_defs(&c.name, &c.path);
-                        is_macro = !defs.is_empty();
-                        if library && !is_macro {
-                            hidden.insert(c.name);
-                            continue;
+                    if let Some(&i) = seen.get(c.name.as_str()) {
+                        if !library || !out[i].unresolved || !out[i].alternatives.is_empty() {
+                            out[i].sites.push(c);
                         }
+                    } else if out.len() < 81 {
+                        let mut defs = self.definitions(&c);
+                        let mut is_macro = false;
+                        if defs.is_empty() && !rust {
+                            defs = self.macro_defs(&c.name, &c.path);
+                            is_macro = !defs.is_empty();
+                            if library && !is_macro {
+                                hidden.insert(c.name);
+                                continue;
+                            }
+                        }
+                        seen.insert(c.name.clone(), out.len());
+                        out.push(Relation {
+                            place: if defs.len() == 1 {
+                                defs[0].clone()
+                            } else {
+                                c.clone()
+                            },
+                            sites: vec![c],
+                            unresolved: defs.len() != 1,
+                            is_macro,
+                            alternatives: if defs.len() > 1 { defs } else { vec![] },
+                        });
                     }
-                    seen.insert(c.name.clone(), out.len());
-                    out.push(Relation {
-                        place: if defs.len() == 1 {
-                            defs[0].clone()
-                        } else {
-                            c.clone()
-                        },
-                        sites: vec![c],
-                        unresolved: defs.len() != 1,
-                        is_macro,
-                        alternatives: if defs.len() > 1 { defs } else { vec![] },
-                    });
                 }
             }
             out

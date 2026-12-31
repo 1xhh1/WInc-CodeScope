@@ -616,6 +616,85 @@ fn custom_autosar_macro_wrappers_keep_call_graph_edges_in_c_and_cpp() {
 }
 
 #[test]
+fn autosar_call_wrapper_macros_expand_to_function_edges() {
+    for lang in ["c", "cpp"] {
+        let mut header = Doc::new(
+            r"D:\work\include\SchM_Can.h",
+            lang,
+            "# define SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1() SuspendAllInterrupts()\n\
+             #define CAN_LEAVE() SuspendAllInterrupts()\n"
+                .into(),
+            1,
+        );
+        header.parse();
+        let mut motor = Doc::new(
+            r"D:\work\motor.c",
+            lang,
+            "FUNC(void, OS_CODE) SuspendAllInterrupts(void)\n{\n    PAL_DisableInterrupts();\n}\n\
+             void PAL_DisableInterrupts(void) {}\n"
+                .into(),
+            1,
+        );
+        motor.parse();
+        let mut task = Doc::new(
+            r"D:\work\task.c",
+            lang,
+            "void Task(void) {\n    SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1();\n    CAN_LEAVE();\n}\n"
+                .into(),
+            1,
+        );
+        task.parse();
+        assert_eq!(
+            motor
+                .functions
+                .iter()
+                .map(|f| f.place.name.as_str())
+                .collect::<Vec<_>>(),
+            ["SuspendAllInterrupts", "PAL_DisableInterrupts"],
+            "{lang} motor"
+        );
+        let docs = Docs::from([(1, header), (2, motor), (3, task)]);
+        let index = crate::index::Index::default();
+        let search = index.search(&docs);
+        let task_fn = &docs[&3].functions[0].place;
+        let relations = search.calls(task_fn, false);
+        let suspend_rel = relations
+            .iter()
+            .find(|r| r.place.name == "SuspendAllInterrupts")
+            .unwrap_or_else(|| panic!("{lang} outgoing {relations:?}"));
+        assert_eq!(suspend_rel.place.path, r"D:\work\motor.c");
+        assert!(!suspend_rel.unresolved);
+        assert!(!suspend_rel.is_macro);
+        assert_eq!(
+            suspend_rel.sites.len(),
+            2,
+            "{lang} both macro invocations: {suspend_rel:?}"
+        );
+        assert_eq!(suspend_rel.sites[0].line, 2, "{lang} call site line");
+        assert_eq!(suspend_rel.sites[0].column, 5, "{lang} call site column");
+        assert_eq!(suspend_rel.sites[1].line, 3, "{lang} second wrapper line");
+        assert!(
+            relations
+                .iter()
+                .any(|r| r.is_macro && r.place.name == "SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1"),
+            "{lang} macro relation remains visible"
+        );
+        let suspend = &docs[&2].functions[0].place;
+        let callers = search.calls(suspend, true);
+        assert_eq!(
+            callers
+                .iter()
+                .map(|r| r.place.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Task"],
+            "{lang} incoming callers"
+        );
+        assert_eq!(callers[0].sites.len(), 2, "{lang} incoming macro sites");
+        assert_eq!(callers[0].sites[0].line, 2);
+    }
+}
+
+#[test]
 fn function_wrapper_prefix_preserves_ordinary_functions_and_calls() {
     for lang in ["c", "cpp"] {
         let parsed = doc(

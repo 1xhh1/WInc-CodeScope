@@ -187,21 +187,31 @@ with tempfile.TemporaryDirectory() as tmp:
     with tempfile.TemporaryDirectory() as tmp:
         autosar_base = Path(tmp)
         autosar_root = autosar_base / "autosar"
+        put(
+            autosar_root,
+            "include/SchM_Can.h",
+            "# define SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1() SuspendAllInterrupts()\n",
+        )
         wrapped = put(
             autosar_root,
-            "motor.c",
+            "app/motor.c",
             "#define APP_FUNC(ret, code) ret\n"
             "#define RUNNABLE(name) void name(void)\n"
-            "APP_FUNC(void, APP_CODE) Motor_Start(void) { Helper(); }\n"
-            "RUNNABLE(RunTenMs) { Motor_Start(); }\n"
-            "void Helper(void) {}\n",
+            "APP_FUNC(void, OS_CODE) SuspendAllInterrupts(void)\n{\n    PAL_DisableInterrupts();\n}\n"
+            "RUNNABLE(RunTenMs) { SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1(); }\n"
+            "void PAL_DisableInterrupts(void) {}\n",
         )
-        put(autosar_root, "caller.c", "void RunRemote(void) { Motor_Start(); }\n")
+        put(
+            autosar_root,
+            "app/caller.c",
+            "void RunRemote(void) { SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1(); }\n",
+        )
         with session(Path(sys.argv[1]).resolve(), autosar_base, autosar_root) as h:
-            panel(h, snapshot(1, wrapped, "Motor_Start"), "建立工程索引")
+            panel(h, snapshot(1, wrapped, "SuspendAllInterrupts"), "建立工程索引")
+            h.scope("include;app")
             h.rebuild()
-            h.see({"Motor_Start", "RunTenMs", "Helper", "RunRemote"})
-        print("PASS AUTOSAR macro-wrapped functions and cross-file callers")
+            h.see({"SuspendAllInterrupts", "RunTenMs", "RunRemote", "PAL_DisableInterrupts"})
+        print("PASS AUTOSAR macro-wrapped functions and cross-file call-site wrappers")
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)

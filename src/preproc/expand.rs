@@ -179,9 +179,36 @@ fn substitute(
     (!paste).then_some(out)
 }
 
+pub(crate) trait MacroEnv {
+    fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place>;
+    fn read_source(&self, path: &str) -> Option<String>;
+}
+
+pub(crate) struct IndexEnv<'a> {
+    pub index: &'a Index,
+    pub docs: &'a Docs,
+}
+impl MacroEnv for IndexEnv<'_> {
+    fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
+        self.index.search(self.docs).macro_defs(name, origin)
+    }
+    fn read_source(&self, path: &str) -> Option<String> {
+        if let Some(doc) = by_path(self.docs, path) {
+            return Some(doc.text.clone());
+        }
+        let file = self.index.jump_path(path)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&file)
+            .ok()?
+            .take(MAX_TEXT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        source_text(bytes, is_header(path))
+    }
+}
+
 struct Resolver<'a> {
-    index: &'a Index,
-    docs: &'a Docs,
+    env: &'a dyn MacroEnv,
     origin: &'a str,
     files: HashMap<String, String>,
     known: HashMap<String, Option<Definition>>,
@@ -191,21 +218,11 @@ struct Resolver<'a> {
 }
 impl Resolver<'_> {
     fn read(&mut self, p: &Place) -> Option<Definition> {
-        if let Some(d) = by_path(self.docs, &p.path) {
-            return read_definition(&d.text, p);
-        }
         if !self.files.contains_key(&p.path) {
             if self.files.len() >= 8 {
                 return None;
             }
-            let path = self.index.jump_path(&p.path)?;
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)
-                .ok()?
-                .take(MAX_TEXT as u64 + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            let text = source_text(bytes, is_header(&p.path))?;
+            let text = self.env.read_source(&p.path)?;
             self.files.insert(p.path.clone(), text);
         }
         read_definition(self.files.get(&p.path)?, p)
@@ -218,7 +235,7 @@ impl Resolver<'_> {
             self.partial = true;
             return None;
         }
-        let defs = self.index.search(self.docs).macro_defs(name, self.origin);
+        let defs = self.env.macro_defs(name, self.origin);
         let def = match defs.as_slice() {
             [] => None,
             [p] => {
@@ -283,6 +300,34 @@ impl Resolver<'_> {
     }
 }
 
+fn invocation_tokens(
+    doc: &Doc,
+    name: &str,
+    def: &Definition,
+    offset: usize,
+) -> Option<Vec<String>> {
+    if def.params.is_none() {
+        return Some(vec![name.to_owned()]);
+    }
+    let part = &doc.text[offset..];
+    let mut end = part.len().min(MAX_CHARS);
+    while !part.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut source = String::new();
+    let mut block = false;
+    for row in part[..end].lines().take(60) {
+        source.push_str(&clean(row.trim_end_matches('\\'), &mut block));
+        source.push(' ');
+        if let Some(t) = tokens(&source)
+            && let Some((_, n)) = arguments(&t, 1)
+        {
+            return Some(t[..n].to_vec());
+        }
+    }
+    None
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct Inspector {
     pub sites: Vec<Place>,
@@ -304,7 +349,8 @@ impl Inspector {
             return None;
         }
         let (name, offset) = doc.word_offset(line, col)?;
-        let sites = index.search(docs).macro_defs(name, &doc.path);
+        let env = IndexEnv { index, docs };
+        let sites = env.macro_defs(name, &doc.path);
         if sites.is_empty() {
             return None;
         }
@@ -317,8 +363,7 @@ impl Inspector {
         }
         view.selected = choice.unwrap_or_default();
         let mut r = Resolver {
-            index,
-            docs,
+            env: &env,
             origin: &doc.path,
             known: HashMap::new(),
             files: HashMap::new(),
@@ -341,35 +386,98 @@ impl Inspector {
         {
             return Some(view);
         }
-        let input = if def.params.is_some() {
-            let part = &doc.text[offset..];
-            let mut end = part.len().min(MAX_CHARS);
-            while !part.is_char_boundary(end) {
-                end -= 1;
-            }
-            let mut source = String::new();
-            let mut block = false;
-            let mut found = None;
-            for row in part[..end].lines().take(60) {
-                source.push_str(&clean(row.trim_end_matches('\\'), &mut block));
-                source.push(' ');
-                if let Some(t) = tokens(&source)
-                    && let Some((_, n)) = arguments(&t, 1)
-                {
-                    found = Some(t[..n].to_vec());
-                    break;
-                }
-            }
-            let Some(t) = found else {
-                return Some(view);
-            };
-            t
-        } else {
-            vec![name.to_owned()]
+        let Some(input) = invocation_tokens(doc, name, &def, offset) else {
+            return Some(view);
         };
         r.known.insert(name.into(), Some(def));
         view.expanded = r.expand(&input, 0).map(|t| display(&t));
         view.partial = r.partial || view.expanded.is_none();
         Some(view)
     }
+}
+
+fn expand_named(
+    env: &dyn MacroEnv,
+    doc: &Doc,
+    name: &str,
+    offset: usize,
+    line: usize,
+) -> Option<String> {
+    let sites = env.macro_defs(name, &doc.path);
+    if sites.len() != 1 || (same_path(&sites[0].path, &doc.path) && sites[0].line == line) {
+        return None;
+    }
+    let mut r = Resolver {
+        env,
+        origin: &doc.path,
+        known: HashMap::new(),
+        files: HashMap::new(),
+        stack: HashSet::new(),
+        budget: MAX_NODES,
+        partial: false,
+    };
+    let def = r.read(&sites[0])?;
+    let input = invocation_tokens(doc, name, &def, offset)?;
+    r.known.insert(name.to_owned(), Some(def));
+    r.expand(&input, 0).map(|t| display(&t))
+}
+
+/// Expand a macro call using its recorded source position without requiring
+/// editor-only identifier tables.
+pub(crate) fn expand_call(env: &dyn MacroEnv, doc: &Doc, call: &Place) -> Option<String> {
+    if doc.lang == "rust" {
+        return None;
+    }
+    let offset = doc.offset(call.line, call.column)?;
+    expand_named(env, doc, &call.name, offset, call.line)
+}
+
+fn reserved_call_name(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "default"
+            | "return"
+            | "sizeof"
+            | "alignof"
+            | "decltype"
+            | "typeof"
+            | "__typeof__"
+            | "_Generic"
+            | "defined"
+            | "offsetof"
+            | "__attribute__"
+            | "__attribute"
+            | "__declspec"
+            | "static_assert"
+            | "_Static_assert"
+    ) || name.starts_with("__builtin_")
+}
+
+/// Extract function-like call names from an expanded macro replacement.
+pub(crate) fn called_names(expanded: &str) -> Vec<String> {
+    let Some(tokens) = tokens(expanded) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in tokens.windows(2) {
+        let name = &pair[0];
+        if pair[1] == "("
+            && ident(name)
+            && !reserved_call_name(name)
+            && !name.starts_with("__")
+            && !out.contains(name)
+        {
+            out.push(name.clone());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
 }

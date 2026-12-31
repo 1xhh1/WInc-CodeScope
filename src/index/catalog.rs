@@ -6,7 +6,7 @@ use hashbrown::HashTable;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SymbolId(u32);
 
 #[derive(Clone, Copy)]
@@ -249,6 +249,94 @@ impl Catalog {
             declarations: start_d..self.declarations.len(),
             extras: start_x..self.extras.len(),
         });
+        Some(())
+    }
+    fn add_macro_calls(
+        &self,
+        file: &File,
+        out: &mut Vec<(usize, Place)>,
+        macro_names: &HashSet<SymbolId>,
+    ) {
+        for (i, entry) in self.functions[file.functions.clone()].iter().enumerate() {
+            let function = file.functions.start + i;
+            for site in self.calls_of(entry) {
+                if macro_names.contains(&site.name) {
+                    out.push((function, self.place(*site)));
+                }
+            }
+        }
+    }
+    pub fn prepare_macro_calls(&mut self) {
+        self.definitions.finish();
+        self.macro_names.finish();
+    }
+    pub fn has_definition(&self, name: &str) -> bool {
+        self.definitions
+            .matching(self.names.id(name))
+            .next()
+            .is_some()
+    }
+    pub fn macro_call_files(&self) -> Vec<(String, Vec<(usize, Place)>)> {
+        let macro_names: HashSet<SymbolId> = self.macro_names.0.iter().map(|&(id, _)| id).collect();
+        let mut out = Vec::new();
+        for file in &self.files {
+            let mut calls = Vec::new();
+            self.add_macro_calls(file, &mut calls, &macro_names);
+            if !calls.is_empty() {
+                out.push((self.file_path(file).to_owned(), calls));
+            }
+        }
+        out
+    }
+    pub fn apply_macro_expansions(
+        &mut self,
+        replacements: Vec<(usize, Place, Vec<String>)>,
+    ) -> Option<()> {
+        if replacements.is_empty() {
+            return Some(());
+        }
+        let mut by_function: HashMap<usize, HashMap<(u32, u32), Vec<String>>> = HashMap::new();
+        for (function, place, targets) in replacements {
+            let line = place.line.try_into().ok()?;
+            let column = place.column.try_into().ok()?;
+            by_function
+                .entry(function)
+                .or_default()
+                .insert((line, column), targets);
+        }
+        let old_calls = std::mem::take(&mut self.calls);
+        let _old_callers = std::mem::take(&mut self.callers.0);
+        let mut calls = Vec::with_capacity(old_calls.len());
+        let mut callers = Vec::new();
+        let Catalog {
+            functions, names, ..
+        } = self;
+        for (function, entry) in functions.iter_mut().enumerate() {
+            let start = entry.calls.start as usize;
+            let end = entry.calls.end as usize;
+            let first = calls.len().try_into().ok()?;
+            let table = by_function.get(&function);
+            for &site in &old_calls[start..end] {
+                callers.push((site.name, function.try_into().ok()?));
+                calls.push(site);
+                if let Some(targets) = table.and_then(|t| t.get(&(site.line, site.column))) {
+                    for name in targets {
+                        let target = Site {
+                            name: names.intern(name)?,
+                            file: site.file,
+                            line: site.line,
+                            column: site.column,
+                        };
+                        callers.push((target.name, function.try_into().ok()?));
+                        calls.push(target);
+                    }
+                }
+            }
+            entry.calls = first..calls.len().try_into().ok()?;
+        }
+        self.calls = calls;
+        self.callers.0 = callers;
+        self.callers.finish();
         Some(())
     }
     pub fn finish(&mut self) {
