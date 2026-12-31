@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 import tempfile
-from index_smoke import put,snapshot,at
+from index_smoke import put,snapshot,at,names,names
 from manual_smoke import session,panel
 from reader_smoke import node
 
@@ -157,6 +157,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert req["params"] == {"text": False}
         h.send(id=req["id"], result=state)
         h.take("winc/render", lambda _: node(h,"bookmark-open-0") and "check fast branch" in h.screen)
+        h.send("winc/input", dict(page="explore", id="bookmark-search", value="no-such-bookmark"))
+        h.take("winc/render", lambda _: not node(h,"bookmark-open-0") and "没有匹配" in h.screen)
+        h.send("winc/input", dict(page="explore", id="bookmark-search", value="fast branch"))
+        h.take("winc/render", lambda _: node(h,"bookmark-open-0") and "main.c" in h.screen)
+        h.click("bookmark-export")
+        write = h.take("winc/writeFile")
+        assert write["params"]["path"].endswith(".codescope-bookmarks.json")
+        exported = write["params"]["text"]
+        assert "check fast branch" in exported and "Fast" in exported
+        h.take("winc/notify")
+        h.take("winc/render")
+        h.send(id=write["id"], result={})
+        h.take("winc/notify")
+        h.take("winc/render")
+        h.click("bookmark-import")
+        choose = h.take("winc/chooseFile")
+        assert "json" in choose["params"]["extensions"]
+        h.send(id=choose["id"], result={"paths": [str(root / "import.json")]})
+        read = h.take("winc/readFile")
+        h.send(id=read["id"], result={"text": exported})
+        h.take("winc/notify")
+        h.take("winc/render", lambda _: node(h,"bookmark-open-0"))
         h.click("graph-file")
         h.take("winc/render",lambda _: not node(h,"center-file"))
     put(root,"main.c","\n\n"+code)
@@ -172,7 +194,7 @@ with tempfile.TemporaryDirectory() as tmp:
         h.take("winc/render",lambda _:node(h,"center-file"))
         assert "BOARD=1" in h.screen and "Fast" in h.screen and "Switch" in h.screen
         h.click("bookmark-open-0")
-        h.jump(at(main,3,3))
+        h.jump(at(main,5,2))
         h.click("bookmark-edit-0")
         h.take("winc/render", lambda _: node(h,"bookmark-edit-text"))
         h.send("winc/input", dict(page="explore", id="bookmark-edit-text", value="updated after restart"))
@@ -182,7 +204,7 @@ with tempfile.TemporaryDirectory() as tmp:
         h.take("winc/render", lambda _: not node(h,"bookmark-open-0"))
         h.click("tags")
         h.take("winc/render", lambda _: not node(h,"bookmarks-panel"))
-        print("PASS cursor bookmarks, notes, exact jumps and restart persistence")
+        print("PASS cursor bookmarks, notes, search, export/import, exact jumps and restart persistence")
 
     with tempfile.TemporaryDirectory() as tmp:
         autosar_base = Path(tmp)
@@ -211,7 +233,57 @@ with tempfile.TemporaryDirectory() as tmp:
             h.scope("include;app")
             h.rebuild()
             h.see({"SuspendAllInterrupts", "RunTenMs", "RunRemote", "PAL_DisableInterrupts"})
-        print("PASS AUTOSAR macro-wrapped functions and cross-file call-site wrappers")
+            assert any(
+                "via" in (s.get("tooltip") or "") and "SchM_Enter" in (s.get("tooltip") or "")
+                and "SuspendAllInterrupts" in (s.get("tooltip") or "")
+                for s in h.graph["hotspots"]
+            )
+            assert "可运行实体" in h.screen
+        with session(Path(sys.argv[1]).resolve(), autosar_base, autosar_root) as h:
+            panel(h, snapshot(1, wrapped, "SuspendAllInterrupts"), "已读取本地索引")
+            assert names(h.graph) == {"SuspendAllInterrupts", "RunTenMs", "RunRemote", "PAL_DisableInterrupts"}
+            assert "可运行实体" in h.screen
+        print("PASS AUTOSAR macro-wrapped functions, roles, provenance and cross-file call-site wrappers")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        graph_base = Path(tmp)
+        graph_root = graph_base / "graph"
+        main = put(
+            graph_root,
+            "app/main.c",
+            "void Run(void) { AppWork(); DeepWork(); Rte_Generated(); }\n",
+        )
+        put(graph_root, "app/app.c", "void AppWork(void) { AppHelper(); }\nvoid AppHelper(void) {}\n")
+        put(graph_root, "lib/deep.c", "void DeepWork(void) { DeepHelper(); }\nvoid DeepHelper(void) {}\n")
+        put(graph_root, "gen/Rte_Generated.c", "void Rte_Generated(void) { GenHelper(); }\nvoid GenHelper(void) {}\n")
+        with session(Path(sys.argv[1]).resolve(), graph_base, graph_root) as h:
+            panel(h, snapshot(1, main, "Run"), "建立工程索引")
+            h.scope("app;lib;gen")
+            h.rebuild()
+            h.see({"Run", "AppWork", "DeepWork", "Rte_Generated"})
+            h.click("graph-options")
+            h.take("winc/render", lambda _: node(h, "graph-filter-files"))
+            h.send("winc/input", dict(page="explore", id="graph-filter-files", value="app.c"))
+            h.click("graph-apply")
+            h.take("winc/render", lambda _: h.graph and names(h.graph) == {"Run", "AppWork"})
+            h.send("winc/input", dict(page="explore", id="graph-filter-files", value=""))
+            h.click("graph-apply")
+            h.take("winc/render", lambda _: h.graph and names(h.graph) == {"Run", "AppWork", "DeepWork", "Rte_Generated"})
+            h.click("graph-generated")
+            h.take("winc/render", lambda _: h.graph and names(h.graph) == {"Run", "AppWork", "DeepWork"})
+            h.click("graph-depth")
+            h.take("winc/render", lambda _: "深度：1 层" in h.screen)
+            h.click("expand-all")
+            h.take("winc/render", lambda _: h.graph and "DeepHelper" not in h.screen and "AppHelper" not in h.screen)
+            h.click("graph-export-mermaid")
+            write = h.take("winc/writeFile")
+            assert write["params"]["path"].endswith(".codescope-callgraph.mmd")
+            assert "flowchart LR" in write["params"]["text"]
+            h.take("winc/notify")
+            h.send(id=write["id"], result={})
+            h.take("winc/notify")
+            h.take("winc/render")
+        print("PASS graph file/generated/depth filters and Mermaid export")
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)

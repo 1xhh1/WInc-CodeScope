@@ -5,8 +5,10 @@ pub(crate) mod c_library;
 mod cache;
 pub(crate) mod callbacks;
 mod catalog;
+pub use cache::CacheFailure;
 pub mod conditions;
 pub mod references;
+use crate::model::Via;
 use crate::source::*;
 use catalog::{Catalog, FunctionView};
 use serde_json::Value;
@@ -107,27 +109,59 @@ fn read_source(path: &Path, real_root: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     read_text(path, real_root, &meta)
 }
-fn read_text(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<String> {
-    if linked(meta) || !meta.is_file() || meta.len() > MAX_TEXT as u64 {
-        return None;
+fn read_text_reason(
+    path: &Path,
+    real_root: &Path,
+    meta: &fs::Metadata,
+) -> Result<String, &'static str> {
+    if linked(meta) {
+        return Err("linked-file");
     }
-    let real = path.canonicalize().ok()?;
+    if !meta.is_file() {
+        return Err("not-a-file");
+    }
+    if meta.len() > MAX_TEXT as u64 {
+        return Err("file-too-large");
+    }
+    let real = path.canonicalize().map_err(|_| "unreadable")?;
     if !real.starts_with(real_root) {
-        return None;
+        return Err("outside-workspace");
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     fs::File::open(real)
-        .ok()?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission-denied"
+            } else {
+                "unreadable"
+            }
+        })?
         .take(MAX_TEXT as u64 + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    source_text(bytes, is_header(path.to_str()?))
+        .map_err(|_| "unreadable")?;
+    source_text(bytes, is_header(path.to_str().ok_or("unreadable")?))
+        .ok_or("unsupported-encoding-or-size")
+}
+fn read_text(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<String> {
+    read_text_reason(path, real_root, meta).ok()
+}
+fn parse_file_reason(
+    path: &Path,
+    real_root: &Path,
+    meta: &fs::Metadata,
+) -> Result<Doc, &'static str> {
+    let text = read_text_reason(path, real_root, meta)?;
+    let mut doc = Doc::new(
+        path.to_str().ok_or("unreadable")?,
+        language(path).ok_or("unreadable")?,
+        text,
+        0,
+    );
+    doc.parse_index();
+    (!doc.dirty).then_some(doc).ok_or("parse-failed")
 }
 fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc> {
-    let text = read_text(path, real_root, meta)?;
-    let mut doc = Doc::new(path.to_str()?, language(path)?, text, 0);
-    doc.parse_index();
-    (!doc.dirty).then_some(doc)
+    parse_file_reason(path, real_root, meta).ok()
 }
 
 struct CatalogFiles<'a> {
@@ -187,7 +221,8 @@ fn expand_catalog_macros(catalog: &mut Catalog, real: &Path) -> Option<()> {
                 let Some(expanded) = crate::preproc::expand_call(&env, &doc, &call) else {
                     continue;
                 };
-                let mut targets = crate::preproc::called_names(&expanded);
+                let expansion = expanded.text;
+                let mut targets = crate::preproc::called_names(&expansion);
                 targets.retain(|name| name != &call.name && env.catalog.has_definition(name));
                 if !targets.is_empty() {
                     replacements.push((function, call, targets));
@@ -478,7 +513,7 @@ fn build(
                 .stamp
                 .zip(f.path.to_str())
                 .and_then(|(s, p)| {
-                    if header_changed && !is_header(p) {
+                    if old.missing_roles || header_changed && !is_header(p) {
                         return None;
                     }
                     old.reuse(p, s, &mut catalog)
@@ -500,15 +535,15 @@ fn build(
     files.sort_unstable_by_key(|f| std::cmp::Reverse(f.size));
     const LARGE_FILE: u64 = 640 * 1024;
     let (large, small) = files.split_at(files.partition_point(|f| f.size >= LARGE_FILE));
-    let parse = |input: &Input| {
+    let parse = |input: &Input| -> Result<_, &'static str> {
         let path = &input.path;
-        let meta = fs::symlink_metadata(path).ok()?;
-        let doc = parse_file(path, &real, &meta)?;
-        let signature = stamp(&meta);
-        if signature != stamp(&fs::symlink_metadata(path).ok()?) {
-            return None;
+        let meta = fs::symlink_metadata(path).map_err(|_| "unreadable")?;
+        let doc = parse_file_reason(path, &real, &meta)?;
+        let signature = stamp(&meta).ok_or("metadata-unavailable")?;
+        if Some(signature) != stamp(&fs::symlink_metadata(path).map_err(|_| "unreadable")?) {
+            return Err("changed-during-scan");
         }
-        Some((
+        Ok((
             signature,
             doc.path,
             doc.functions,
@@ -552,17 +587,23 @@ fn build(
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some((signature, path, functions, macros, declarations, extras, qualified)) =
+            if let Ok((signature, path, functions, macros, declarations, extras, qualified)) =
                 result
             {
                 catalog.insert(path, functions, macros, declarations, extras)?;
                 let file = catalog.files.last_mut()?;
-                file.stamp = signature;
+                file.stamp = Some(signature);
                 file.qualified_calls = qualified.into_boxed_slice();
             } else if !saves.is_empty() {
                 return None;
             } else {
                 catalog.skipped += 1;
+                if let Err(reason) = result {
+                    *catalog
+                        .skipped_reasons
+                        .entry(reason.to_owned())
+                        .or_default() += 1;
+                }
             }
             progress.parsed.fetch_add(1, Ordering::Relaxed);
         }
@@ -581,6 +622,7 @@ pub struct Index {
     pub lang: crate::locale::Lang,
     pub root: Option<PathBuf>,
     pub failed: bool,
+    pub issue: Option<CacheFailure>,
     pub denied: bool,
     pub waiting: bool,
     pub due: Option<Instant>,
@@ -697,15 +739,77 @@ impl Index {
                 self.complete = true;
                 self.notice = Some(self.lang.text("Index loaded", "已读取本地索引"));
             }
-            Ok(None) => (),
-            Err(_) => {
+            Ok(None) => {
+                self.issue = None;
+            }
+            Err(issue) => {
                 self.failed = true;
+                self.complete = false;
+                self.issue = Some(issue);
                 self.notice = Some(self.lang.text(
                     "Cannot read the index. Rebuild it manually.",
                     "索引无法读取，请手动重建",
                 ));
             }
         }
+    }
+    pub fn issue_detail(&self) -> Option<String> {
+        let issue = self.issue?;
+        let lang = self.lang;
+        let (en, zh) = match issue {
+            CacheFailure::Corrupt => (
+                "The saved index is invalid or truncated. Rebuild to replace it; CodeScope keeps the old file until you confirm.",
+                "已保存的索引内容损坏或已截断。点击重建可重新生成，确认前不会覆盖原文件。",
+            ),
+            CacheFailure::UnsupportedFormat => (
+                "The saved index uses a format from another CodeScope version. Rebuild to migrate it.",
+                "已保存的索引来自其他 CodeScope 版本。点击重建可迁移为当前格式。",
+            ),
+            CacheFailure::WrongWorkspace => (
+                "The saved index belongs to a different workspace. Rebuild for the current folder.",
+                "已保存的索引属于其他工作区。请为当前文件夹重新构建。",
+            ),
+            CacheFailure::TooLarge => (
+                "The saved index exceeds the safe size limit. Rebuild to create a smaller snapshot.",
+                "已保存的索引超过安全大小限制。请重建以生成更小的索引文件。",
+            ),
+            CacheFailure::Permission => (
+                "CodeScope cannot read the saved index. Check folder permissions, then rebuild.",
+                "CodeScope 没有权限读取已保存的索引。请检查目录权限后重建。",
+            ),
+            CacheFailure::Io => (
+                "The saved index could not be read. Check the workspace folder, then rebuild.",
+                "读取已保存的索引时发生 I/O 错误。请检查工作区目录后重建。",
+            ),
+        };
+        Some(lang.text(en, zh).into())
+    }
+    pub fn skipped_reason(&self, key: &str) -> String {
+        let lang = self.lang;
+        let (en, zh) = match key {
+            "linked-file" => ("linked files", "符号链接文件"),
+            "not-a-file" => ("non-regular files", "非普通文件"),
+            "file-too-large" => ("files over 2 MiB", "超过 2 MiB 的文件"),
+            "outside-workspace" => ("paths outside the workspace", "工作区外的路径"),
+            "permission-denied" => ("permission denied", "没有权限"),
+            "unreadable" => ("unreadable files", "无法读取"),
+            "unsupported-encoding-or-size" => ("unsupported encoding", "不支持的编码"),
+            "changed-during-scan" => ("changed during scan", "扫描期间发生变化"),
+            "metadata-unavailable" => ("missing metadata", "无法读取文件元数据"),
+            "parse-failed" => ("parse failures", "解析失败"),
+            _ => ("other", "其他原因"),
+        };
+        lang.text(en, zh).into()
+    }
+    pub fn skipped_reasons(&self) -> Vec<(String, usize)> {
+        let mut reasons: Vec<_> = self
+            .table
+            .skipped_reasons
+            .iter()
+            .map(|(key, count)| (self.skipped_reason(key), *count))
+            .collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        reasons
     }
     pub fn saved(&mut self, path: &str) {
         if !self.on_save
@@ -756,6 +860,7 @@ impl Index {
             return;
         };
         self.failed = false;
+        self.issue = None;
         self.notice = None;
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -803,6 +908,7 @@ impl Index {
         self.scan = None;
         if let Some(Build::Unchanged) = result {
             self.reused = self.table.files.len();
+            self.issue = None;
             self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
             // Only redraw status. No symbol, graph or condition data changed.
             return false;
@@ -813,6 +919,7 @@ impl Index {
             self.table = catalog;
             self.reused = reused;
             self.complete = true;
+            self.issue = None;
             self.notice = Some(self.lang.text("Index ready", "工程索引完成"));
             return true;
         }
@@ -920,6 +1027,9 @@ impl Index {
             self.table.functions.len()
         )
     }
+    pub fn skipped(&self) -> usize {
+        self.table.skipped
+    }
     pub fn search<'a>(&'a self, docs: &'a Docs) -> Search<'a> {
         Search {
             table: &self.table,
@@ -938,6 +1048,9 @@ impl Index {
     pub fn missing_declarations(&self) -> bool {
         self.table.missing_declarations
     }
+    pub fn missing_roles(&self) -> bool {
+        self.table.missing_roles
+    }
     pub fn file_counts(&self) -> (usize, usize) {
         (self.table.files.len(), self.table.skipped)
     }
@@ -953,6 +1066,8 @@ pub struct Relation {
     pub alternatives: Vec<Place>,
     pub unresolved: bool,
     pub is_macro: bool,
+    pub role: FunctionRole,
+    pub via: Option<Via>,
 }
 
 pub struct Search<'a> {
@@ -1012,10 +1127,54 @@ impl<'a> Search<'a> {
             |d| d.lang == "rust",
         )
     }
-    fn expanded_call_names(&self, doc: &Doc, call: &Place) -> Vec<String> {
+    fn expanded_call(&self, doc: &Doc, call: &Place) -> Option<crate::preproc::Expansion> {
         crate::preproc::expand_call(self, doc, call)
-            .map(|expanded| crate::preproc::called_names(&expanded))
+    }
+    fn expanded_call_names(&self, doc: &Doc, call: &Place) -> Vec<String> {
+        self.expanded_call(doc, call)
+            .map(|expanded| crate::preproc::called_names(&expanded.text))
             .unwrap_or_default()
+    }
+    fn function_vias(&self, path: &str, function: &Place) -> HashMap<(usize, usize, String), Via> {
+        let mut out = HashMap::new();
+        let disk;
+        let doc = match by_path(self.docs, path) {
+            Some(doc) => doc,
+            None => {
+                let Some(text) = crate::preproc::MacroEnv::read_source(self, path) else {
+                    return out;
+                };
+                let Some(lang) = language(Path::new(path)) else {
+                    return out;
+                };
+                let mut parsed = Doc::new(path, lang, text, 0);
+                parsed.parse();
+                disk = parsed;
+                &disk
+            }
+        };
+        let Some(func) = doc.functions.iter().find(|f| f.place.same(function)) else {
+            return out;
+        };
+        for call in &func.calls {
+            if self.macro_defs(&call.name, &call.path).is_empty() {
+                continue;
+            }
+            let Some(expanded) = self.expanded_call(doc, call) else {
+                continue;
+            };
+            let via = Via {
+                macros: expanded.macros.clone(),
+                expansion: expanded.text.clone(),
+            };
+            for name in crate::preproc::called_names(&expanded.text) {
+                if name != call.name {
+                    out.entry((call.line, call.column, name))
+                        .or_insert_with(|| via.clone());
+                }
+            }
+        }
+        out
     }
     fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
         let rust = self.is_rust(&p.path);
@@ -1328,23 +1487,46 @@ impl<'a> Search<'a> {
     pub fn graph_calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
         self.relations(center, incoming, true)
     }
-    fn incoming_sites(&self, caller: &FunctionView<'a>, target: &str) -> Vec<Place> {
+    fn incoming_sites(&self, caller: &FunctionView<'a>, target: &str) -> (Vec<Place>, Option<Via>) {
         let mut sites: Vec<Place> = caller.sites(Some(target)).collect();
-        if sites.is_empty()
-            && let Some(doc) = by_path(self.docs, &caller.place.path)
+        let mut via = None;
+        if let Some(doc) = by_path(self.docs, &caller.place.path)
             && let Some(function) = doc.functions.iter().find(|f| f.place.same(&caller.place))
         {
             for call in &function.calls {
-                if self
-                    .expanded_call_names(doc, call)
+                if call.name == target {
+                    continue;
+                }
+                let Some(expanded) = self.expanded_call(doc, call) else {
+                    continue;
+                };
+                if crate::preproc::called_names(&expanded.text)
                     .iter()
                     .any(|name| name == target)
                 {
-                    sites.push(call.clone());
+                    if !sites
+                        .iter()
+                        .any(|p| p.line == call.line && p.column == call.column)
+                    {
+                        sites.push(call.clone());
+                    }
+                    via.get_or_insert_with(|| Via {
+                        macros: expanded.macros.clone(),
+                        expansion: expanded.text.clone(),
+                    });
                 }
             }
         }
-        sites
+        if via.is_none() && !sites.is_empty() {
+            let vias = self.function_vias(&caller.place.path, &caller.place);
+            for site in &sites {
+                if let Some(found) = vias.get(&(site.line, site.column, target.to_owned())) {
+                    via = Some(found.clone());
+                    break;
+                }
+            }
+        }
+        (sites, via)
     }
     fn relations(&self, center: &Place, incoming: bool, graph: bool) -> Vec<Relation> {
         let Some(f) = self.find(center) else {
@@ -1353,13 +1535,19 @@ impl<'a> Search<'a> {
         if incoming {
             self.incoming(f)
                 .take(81)
-                .map(|caller| Relation {
-                    sites: self.incoming_sites(&caller, &center.name),
-                    place: caller.place,
-                    ..Relation::default()
+                .map(|caller| {
+                    let (sites, via) = self.incoming_sites(&caller, &center.name);
+                    Relation {
+                        sites,
+                        place: caller.place,
+                        role: caller.role,
+                        via,
+                        ..Relation::default()
+                    }
                 })
                 .collect()
         } else {
+            let vias = self.function_vias(&f.place.path, &f.place);
             let mut out: Vec<Relation> = Vec::new();
             let mut seen = HashMap::<String, usize>::new();
             let rust = self.is_rust(&f.place.path);
@@ -1367,30 +1555,31 @@ impl<'a> Search<'a> {
             let mut hidden = HashSet::new();
             let qualified = self.qualified_calls(&f.place.path);
             for c in f.sites(None) {
-                let mut calls = vec![c.clone()];
+                let mut calls: Vec<(Place, Option<Via>)> = Vec::new();
+                let direct_via = vias.get(&(c.line, c.column, c.name.clone())).cloned();
+                calls.push((c.clone(), direct_via));
                 if !rust
                     && source.is_some()
                     && self.definitions(&c).is_empty()
                     && !self.macro_defs(&c.name, &c.path).is_empty()
                     && let Some(doc) = source
+                    && let Some(expanded) = self.expanded_call(doc, &c)
                 {
-                    let expanded: Vec<Place> = self
-                        .expanded_call_names(doc, &c)
-                        .into_iter()
-                        .filter(|name| {
-                            let target = Place {
-                                name: name.clone(),
-                                ..c.clone()
-                            };
-                            name != &c.name && !self.definitions(&target).is_empty()
-                        })
-                        .map(|name| Place { name, ..c.clone() })
-                        .collect();
-                    if !expanded.is_empty() {
-                        calls.extend(expanded);
+                    let via = Via {
+                        macros: expanded.macros.clone(),
+                        expansion: expanded.text.clone(),
+                    };
+                    for name in crate::preproc::called_names(&expanded.text) {
+                        let target = Place {
+                            name: name.clone(),
+                            ..c.clone()
+                        };
+                        if name != c.name && !self.definitions(&target).is_empty() {
+                            calls.push((target, Some(via.clone())));
+                        }
                     }
                 }
-                for c in calls {
+                for (c, via) in calls {
                     // Member and non-std namespace calls can share the final identifier
                     // with libc, even in a function that also calls the real libc symbol.
                     let library = graph
@@ -1405,6 +1594,9 @@ impl<'a> Search<'a> {
                     if let Some(&i) = seen.get(c.name.as_str()) {
                         if !library || !out[i].unresolved || !out[i].alternatives.is_empty() {
                             out[i].sites.push(c);
+                            if out[i].via.is_none() {
+                                out[i].via = via;
+                            }
                         }
                     } else if out.len() < 81 {
                         let mut defs = self.definitions(&c);
@@ -1417,17 +1609,28 @@ impl<'a> Search<'a> {
                                 continue;
                             }
                         }
+                        let target_place = if defs.len() == 1 {
+                            defs[0].clone()
+                        } else {
+                            c.clone()
+                        };
+                        let role = if is_macro {
+                            FunctionRole::Normal
+                        } else if defs.len() == 1 {
+                            self.find(&target_place)
+                                .map_or(FunctionRole::Normal, |f| f.role)
+                        } else {
+                            FunctionRole::Normal
+                        };
                         seen.insert(c.name.clone(), out.len());
                         out.push(Relation {
-                            place: if defs.len() == 1 {
-                                defs[0].clone()
-                            } else {
-                                c.clone()
-                            },
+                            place: target_place,
                             sites: vec![c],
                             unresolved: defs.len() != 1,
                             is_macro,
+                            role,
                             alternatives: if defs.len() > 1 { defs } else { vec![] },
+                            via,
                         });
                     }
                 }

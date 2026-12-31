@@ -4,6 +4,7 @@ mod expand;
 use crate::index::Index;
 use crate::source::{Doc, Docs, Place, by_path, same_path};
 pub use branches::{Branches, State, flags};
+pub(crate) use expand::Expansion;
 pub use expand::Inspector;
 pub(crate) use expand::{MacroEnv, called_names, expand_call};
 use std::collections::{HashMap, HashSet};

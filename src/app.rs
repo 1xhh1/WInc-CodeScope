@@ -4,6 +4,7 @@ use crate::preproc::{Branches, Inspector};
 use crate::source::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod navigation;
@@ -11,7 +12,7 @@ mod profiles;
 mod project;
 mod reader;
 pub use profiles::Profiles;
-pub use project::Project;
+pub use project::{Bookmark, Project};
 mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
@@ -58,11 +59,15 @@ enum Waiting {
     Editor,
     Mark,
     Bookmark { action: BookmarkAction, full: bool },
+    BookmarkExport(PathBuf),
+    BookmarkImportChoose,
+    BookmarkImport,
     References,
     ReferencesAt(Place),
     Sites(u64),
     Path(Place),
     Definition { start: Instant, full: bool },
+    GraphExport(PathBuf),
     Pick(Vec<Place>),
     Servers(Query),
     Prepare(Query),
@@ -151,6 +156,7 @@ pub struct App {
     pub bookmark_target: Option<Place>,
     pub bookmark_edit: Option<usize>,
     pub bookmark_edit_draft: String,
+    pub bookmark_query: String,
     pub compat_040: bool,
     #[cfg(windows)]
     handoff: Option<crate::winc040::Jump>,
@@ -176,6 +182,10 @@ impl App {
             Waiting::Mark
             | Waiting::Editor
             | Waiting::Bookmark { .. }
+            | Waiting::BookmarkExport(_)
+            | Waiting::BookmarkImportChoose
+            | Waiting::BookmarkImport
+            | Waiting::GraphExport(_)
             | Waiting::Watch
             | Waiting::Unwatch
             | Waiting::Defines
@@ -274,6 +284,7 @@ impl App {
         self.bookmark_target = None;
         self.bookmark_edit = None;
         self.bookmark_edit_draft.clear();
+        self.bookmark_query.clear();
     }
     // Winc 0.4 has no standalone file permission query. A nonempty filter
     // checks WorkspaceFiles. Queue the unsubscribe immediately, before either
@@ -660,6 +671,20 @@ impl App {
                     self.rebuild_graph();
                 }
             }
+            "winc/input" | "winc/submit"
+                if self.opened && p["page"] == "explore" && p["id"] == "graph-filter-files" =>
+            {
+                self.changed_project();
+                self.options.file_filter = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1024)
+                    .collect();
+                if method == "winc/submit" {
+                    self.rebuild_graph();
+                }
+            }
             "winc/input" | "winc/key" | "winc/submit" | "winc/change"
                 if self.opened
                     && p["page"] == "explore"
@@ -706,6 +731,17 @@ impl App {
                 if method == "winc/submit" {
                     self.request_bookmark(BookmarkAction::Save);
                 }
+            }
+            "winc/input" | "winc/submit"
+                if self.opened && p["page"] == "explore" && p["id"] == "bookmark-search" =>
+            {
+                self.bookmark_query = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(256)
+                    .collect();
+                self.render();
             }
             "winc/input" | "winc/submit"
                 if self.opened && p["page"] == "explore" && p["id"] == "bookmark-edit-text" =>
@@ -781,6 +817,9 @@ impl App {
         }
         let force = std::mem::take(&mut self.force);
         self.parse_dirty();
+        if !self.project.bookmarks.is_empty() {
+            self.reconcile_bookmarks();
+        }
         let changed = self.inspect_macros(None, force);
         let refresh_reader = self.reader.visible() || self.reader.auto;
         let moved = self.active != self.observed_at;
@@ -1078,6 +1117,12 @@ impl App {
             self.profiles.unknown |= map.filter(&mut relations);
         }
         relations.retain(|r| self.accept_call(&r.place, r.is_macro, r.unresolved));
+        let child_depth = q
+            .parent
+            .map_or(1, |i| self.graph.nodes[i].depth.saturating_add(1));
+        if self.options.max_depth > 0 && child_depth > self.options.max_depth {
+            relations.clear();
+        }
         // Respect an empty server answer unless we have local evidence.
         if matches!(reason, Fallback::Empty) && relations.is_empty() {
             self.graph.populate(q.parent, dir, vec![], &q.server);
@@ -1120,6 +1165,8 @@ impl App {
         for (node, rel) in self.graph.nodes[first..].iter_mut().zip(relations) {
             node.call_site = rel.unresolved;
             node.is_macro = rel.is_macro;
+            node.role = rel.role;
+            node.via = rel.via;
             node.indexed = !node.call_site && !node.is_macro;
             node.sites = rel.sites;
             node.alternatives = rel.alternatives;
@@ -1259,6 +1306,64 @@ impl App {
             }
             Waiting::Bookmark { action, full } => {
                 self.bookmark_reply(r, action, full);
+                return;
+            }
+            Waiting::GraphExport(path) => {
+                let message = localized!(
+                    self.lang,
+                    "Saved call graph: {}",
+                    "已保存调用图：{}",
+                    path.display()
+                );
+                self.send("winc/notify", json!({"message": message}));
+                self.render();
+                return;
+            }
+            Waiting::BookmarkExport(path) => {
+                let message = localized!(
+                    self.lang,
+                    "Saved bookmarks: {}",
+                    "已保存书签：{}",
+                    path.display()
+                );
+                self.send("winc/notify", json!({"message": message}));
+                self.render();
+                return;
+            }
+            Waiting::BookmarkImportChoose => {
+                if let Some(path) = r["paths"]
+                    .as_array()
+                    .and_then(|paths| paths.first())
+                    .and_then(Value::as_str)
+                {
+                    self.ask(
+                        "winc/readFile",
+                        json!({"path": path}),
+                        Waiting::BookmarkImport,
+                    );
+                }
+                return;
+            }
+            Waiting::BookmarkImport => {
+                let message = match r["text"].as_str() {
+                    Some(text) => match self.import_bookmarks(text) {
+                        Ok(count) => localized!(
+                            self.lang,
+                            "Imported {count} bookmark(s)",
+                            "已导入 {count} 条书签"
+                        ),
+                        Err(reason) => reason.to_owned(),
+                    },
+                    None => self
+                        .lang
+                        .text(
+                            "Cannot read the selected bookmarks file.",
+                            "无法读取所选书签文件。",
+                        )
+                        .into(),
+                };
+                self.send("winc/notify", json!({"message": message}));
+                self.render();
                 return;
             }
             Waiting::Editor => {
@@ -1500,6 +1605,8 @@ impl App {
                             .find(|edge| !edge.unresolved && edge.place.same(&f.place))
                         {
                             node.sites.clone_from(&edge.sites);
+                            node.via = edge.via.clone();
+                            node.role = edge.role;
                         }
                     }
                 }
@@ -2233,7 +2340,7 @@ impl App {
                 self.index.on_save ^= true;
                 self.render();
             }
-            "reindex" if self.index.authorized && !self.index.busy() => {
+            "reindex" | "index-rebuild" if self.index.authorized && !self.index.busy() => {
                 self.index.start();
                 self.render();
             }

@@ -6,6 +6,12 @@ pub struct GraphOptions {
     pub visible: bool,
     pub exclude: String,
     #[serde(default)]
+    pub file_filter: String,
+    #[serde(default)]
+    pub hide_generated: bool,
+    #[serde(default)]
+    pub max_depth: usize,
+    #[serde(default)]
     pub hide_center_file: bool,
     pub hide_macros: bool,
     pub resolved_only: bool,
@@ -14,13 +20,52 @@ pub struct GraphOptions {
 }
 impl GraphOptions {
     pub fn active(&self) -> bool {
-        self.hide_macros || self.resolved_only || !self.exclude.trim().is_empty() || self.levels > 0
+        self.hide_macros
+            || self.resolved_only
+            || !self.exclude.trim().is_empty()
+            || !self.file_filter.trim().is_empty()
+            || self.hide_generated
+            || self.max_depth > 0
+            || self.levels > 0
     }
 }
+pub fn generated_path(path: &str) -> bool {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    file.starts_with("rte_")
+        || file.contains("_generated")
+        || file.contains("generated_")
+        || file.contains(".generated.")
+        || file.ends_with("_cfg.c")
+        || file.ends_with("_cfg.h")
+        || file.ends_with("_config.c")
+        || file.ends_with("_config.h")
+}
 impl App {
+    fn file_filter_accepts(&self, p: &Place) -> bool {
+        let terms: Vec<String> = self
+            .options
+            .file_filter
+            .split([',', ';', ' ', '\n', '，'])
+            .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return true;
+        }
+        let path = p.path.replace('\\', "/").to_ascii_lowercase();
+        terms
+            .iter()
+            .any(|term| path.contains(term.trim_matches('*')))
+    }
     pub(super) fn accept_call(&self, p: &Place, is_macro: bool, unresolved: bool) -> bool {
         !(self.options.hide_macros && is_macro
             || self.options.resolved_only && unresolved
+            || self.options.hide_generated && generated_path(&p.path)
+            || !self.file_filter_accepts(p)
             || self
                 .options
                 .exclude
@@ -81,6 +126,7 @@ impl App {
             }
             let n = &self.graph.nodes[i];
             if n.depth <= levels
+                && (self.options.max_depth == 0 || n.depth < self.options.max_depth)
                 && self.focus.is_none_or(|dir| dir == n.dir)
                 && n.parent.is_none_or(|p| self.graph.nodes[p].expanded)
                 && n.expandable(&self.docs)
@@ -113,13 +159,134 @@ impl App {
             i += 1;
         }
     }
-    pub(super) fn rebuild_graph(&mut self) {
+    pub(crate) fn rebuild_graph(&mut self) {
         if let Some(center) = self.graph.center.clone() {
             self.restore.clear();
             self.reset_graph(Some(center.clone()));
             self.start_query(center, None, false);
         }
         self.render();
+    }
+    pub(super) fn export_graph(&mut self, kind: &str) {
+        let Some(root) = self.index.root.clone() else {
+            self.send("winc/notify", json!({"message": self.lang.text("Open a workspace folder before exporting.", "请先打开工作区文件夹再导出。")}));
+            return;
+        };
+        let Some(center) = self.graph.center.clone() else {
+            self.send("winc/notify", json!({"message": self.lang.text("Open a call graph before exporting.", "请先打开调用图再导出。")}));
+            return;
+        };
+        let id = |index: usize| format!("n{}", index + 1);
+        let mut nodes = vec![json!({
+            "id":"n0", "name":center.name, "path":center.path, "line":center.line,
+            "column":center.column, "direction":"center", "depth":0, "parent":null,
+            "via":null
+        })];
+        let mut edges = Vec::new();
+        for (i, node) in self.graph.nodes.iter().enumerate() {
+            let place = &node.hit.place;
+            nodes.push(json!({
+                "id":id(i), "name":place.name, "path":place.path, "line":place.line,
+                "column":place.column,
+                "direction":if node.dir == Direction::In {"in"} else {"out"},
+                "depth":node.depth,
+                "parent":node.parent.map(id).unwrap_or_else(|| "n0".to_owned()),
+                "via":node.via.as_ref().map(|v| json!({"macros":v.macros,"expansion":v.expansion})),
+                "sites":node.sites.iter().map(|s| json!({"path":s.path,"line":s.line,"column":s.column})).collect::<Vec<_>>()
+            }));
+            let from = node.parent.map(id).unwrap_or_else(|| "n0".to_owned());
+            edges.push(json!({
+                "from": from, "to": id(i),
+                "via": node.via.as_ref().map(|v| v.label()),
+                "expansion": node.via.as_ref().map(|v| v.detail()),
+            }));
+        }
+        let text = match kind {
+            "mmd" => {
+                let mut out = String::from("flowchart LR\n");
+                let clean = |s: &str| s.replace('"', "'").replace(['\r', '\n'], " ");
+                out.push_str(&format!(
+                    "  n0[\"{} ({}:{})\"]\n",
+                    clean(&center.name),
+                    clean(center.file()),
+                    center.line
+                ));
+                for (i, node) in self.graph.nodes.iter().enumerate() {
+                    let p = &node.hit.place;
+                    out.push_str(&format!(
+                        "  {}[\"{} ({}:{})\"]\n",
+                        id(i),
+                        clean(&p.name),
+                        clean(p.file()),
+                        p.line
+                    ));
+                }
+                for edge in &edges {
+                    let from = edge["from"].as_str().unwrap_or("n0");
+                    let to = edge["to"].as_str().unwrap_or("n0");
+                    if let Some(via) = edge["via"].as_str() {
+                        out.push_str(&format!("  {from} -->|\"via {}\"| {to}\n", clean(via)));
+                    } else {
+                        out.push_str(&format!("  {from} --> {to}\n"));
+                    }
+                }
+                out
+            }
+            "dot" => {
+                let mut out = String::from(
+                    "digraph CallGraph {\n  graph [rankdir=LR];\n  node [shape=box, fontname=\"Consolas\"];\n",
+                );
+                let clean = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                out.push_str(&format!(
+                    "  n0 [label=\"{}\\n{}:{}\"];\n",
+                    clean(&center.name),
+                    clean(center.file()),
+                    center.line
+                ));
+                for (i, node) in self.graph.nodes.iter().enumerate() {
+                    let p = &node.hit.place;
+                    out.push_str(&format!(
+                        "  {} [label=\"{}\\n{}:{}\"];\n",
+                        id(i),
+                        clean(&p.name),
+                        clean(p.file()),
+                        p.line
+                    ));
+                }
+                for edge in &edges {
+                    let from = edge["from"].as_str().unwrap_or("n0");
+                    let to = edge["to"].as_str().unwrap_or("n0");
+                    if let Some(via) = edge["via"].as_str() {
+                        out.push_str(&format!(
+                            "  {from} -> {to} [label=\"via {}\", style=dashed];\n",
+                            clean(via)
+                        ));
+                    } else {
+                        out.push_str(&format!("  {from} -> {to};\n"));
+                    }
+                }
+                out.push_str("}\n");
+                out
+            }
+            _ => serde_json::to_string_pretty(&json!({
+                "version": 1, "center": center, "nodes": nodes, "edges": edges
+            }))
+            .unwrap_or_default(),
+        };
+        let path = root.join(format!(".codescope-callgraph.{kind}"));
+        let path_text = path.to_string_lossy().into_owned();
+        self.ask(
+            "winc/writeFile",
+            json!({"path": path.to_string_lossy(), "text": text}),
+            Waiting::GraphExport(path),
+        );
+        let message = localized!(
+            self.lang,
+            "Exporting call graph to {}",
+            "正在导出调用图到 {}",
+            path_text
+        );
+        self.send("winc/notify", json!({"message": message}));
     }
     pub(super) fn navigation_click(&mut self, id: &str) -> bool {
         match id {
@@ -145,8 +312,32 @@ impl App {
             }
             "graph-macros" => self.options.hide_macros ^= true,
             "graph-resolved" => self.options.resolved_only ^= true,
+            "graph-generated" => self.options.hide_generated ^= true,
             "graph-unique" => self.options.unique ^= true,
             "graph-levels" => self.options.levels = (self.options.levels + 1) % 4,
+            "graph-depth" => {
+                self.options.max_depth = match self.options.max_depth {
+                    0 => 1,
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
+                    4 => 6,
+                    6 => 8,
+                    _ => 0,
+                }
+            }
+            "graph-export-mermaid" => {
+                self.export_graph("mmd");
+                return true;
+            }
+            "graph-export-dot" => {
+                self.export_graph("dot");
+                return true;
+            }
+            "graph-export-json" => {
+                self.export_graph("json");
+                return true;
+            }
             "graph-apply" => {}
             "graph-clear" => {
                 self.options = GraphOptions {

@@ -20,6 +20,31 @@ pub struct Bookmark {
     pub place: Place,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub anchor: String,
+    #[serde(skip)]
+    pub moved: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct BookmarkAnchor {
+    path: String,
+    line: usize,
+    column: usize,
+    anchor: String,
+}
+#[derive(Serialize, Deserialize)]
+struct BookmarkFile {
+    version: u32,
+    bookmarks: Vec<Bookmark>,
+}
+const ANCHOR_LIMIT: usize = 240;
+
+fn clean_anchor(line: &str) -> String {
+    line.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(ANCHOR_LIMIT)
+        .collect()
 }
 // Notes used to be stored separately from plain function bookmarks. Keep
 // reading and writing that shape so existing project preferences survive and
@@ -37,6 +62,8 @@ struct Stored {
     bookmarks: Vec<Place>,
     #[serde(default)]
     tags: Vec<Tag>,
+    #[serde(default)]
+    bookmark_anchors: Vec<BookmarkAnchor>,
     options: GraphOptions,
     profiles: [String; 3],
     selected: usize,
@@ -71,7 +98,9 @@ impl App {
             || state.tags.len() > MAX_BOOKMARKS
             || state.selected >= 3
             || state.options.levels > 3
+            || state.options.max_depth > 8
             || state.options.exclude.len() > 2048
+            || state.options.file_filter.len() > 1024
             || state
                 .profiles
                 .iter()
@@ -105,6 +134,8 @@ impl App {
             .map(|place| Bookmark {
                 place,
                 note: String::new(),
+                anchor: String::new(),
+                moved: false,
             })
             .collect();
         for tag in state.tags {
@@ -114,13 +145,33 @@ impl App {
                 bookmarks.push(Bookmark {
                     place: tag.place,
                     note: tag.text,
+                    anchor: String::new(),
+                    moved: false,
                 });
+            }
+        }
+        for anchor in state.bookmark_anchors {
+            if anchor.anchor.len() > ANCHOR_LIMIT
+                || anchor.anchor.chars().any(|c| c.is_control())
+                || !self.index.includes(&anchor.path)
+            {
+                continue;
+            }
+            if let Some(bookmark) = bookmarks.iter_mut().find(|b| {
+                b.place.line == anchor.line
+                    && b.place.column == anchor.column
+                    && same_path(&b.place.path, &anchor.path)
+            }) {
+                bookmark.anchor = anchor.anchor;
             }
         }
         for bookmark in &pending {
             if let Some(existing) = bookmarks.iter_mut().find(|b| b.place.same(&bookmark.place)) {
                 if !bookmark.note.is_empty() {
                     existing.note.clone_from(&bookmark.note);
+                }
+                if !bookmark.anchor.is_empty() {
+                    existing.anchor.clone_from(&bookmark.anchor);
                 }
             } else if bookmarks.len() < MAX_BOOKMARKS {
                 bookmarks.push(bookmark.clone());
@@ -188,6 +239,18 @@ impl App {
                     text: b.note.clone(),
                 })
                 .collect(),
+            bookmark_anchors: self
+                .project
+                .bookmarks
+                .iter()
+                .filter(|b| !b.anchor.is_empty())
+                .map(|b| BookmarkAnchor {
+                    path: b.place.path.clone(),
+                    line: b.place.line,
+                    column: b.place.column,
+                    anchor: b.anchor.clone(),
+                })
+                .collect(),
             options: self.options.clone(),
             profiles: self.profiles.values.clone(),
             selected: self.profiles.selected,
@@ -248,7 +311,7 @@ impl App {
             .trim()
             .to_owned()
     }
-    fn save_bookmark_note(&mut self, place: Place, note: String) {
+    fn save_bookmark_note(&mut self, place: Place, note: String, anchor: String) {
         if let Some(bookmark) = self
             .project
             .bookmarks
@@ -256,8 +319,17 @@ impl App {
             .find(|b| b.place.same(&place))
         {
             bookmark.note = note;
+            if !anchor.is_empty() {
+                bookmark.anchor = anchor;
+            }
+            bookmark.moved = false;
         } else if self.project.bookmarks.len() < MAX_BOOKMARKS {
-            self.project.bookmarks.push(Bookmark { place, note });
+            self.project.bookmarks.push(Bookmark {
+                place,
+                note,
+                anchor,
+                moved: false,
+            });
         } else {
             self.bookmark_notice(&localized!(
                 self.lang,
@@ -267,6 +339,164 @@ impl App {
             return;
         }
         self.changed_project();
+    }
+    pub(super) fn reconcile_bookmarks(&mut self) {
+        type Update = (usize, Option<(usize, usize)>, Option<String>, bool);
+        let mut updates: Vec<Update> = Vec::new();
+        for (i, bookmark) in self.project.bookmarks.iter().enumerate() {
+            let Some(doc) = by_path(&self.docs, &bookmark.place.path) else {
+                continue;
+            };
+            let max = doc.lines.len();
+            if bookmark.place.line == 0 || bookmark.place.line > max {
+                continue;
+            }
+            let current = clean_anchor(doc.line(bookmark.place.line));
+            if bookmark.anchor.is_empty() {
+                if !current.is_empty() {
+                    updates.push((i, None, Some(current), false));
+                }
+                continue;
+            }
+            if current == bookmark.anchor {
+                continue;
+            }
+            let mut found = None;
+            for delta in 1..=300usize {
+                for line in [
+                    bookmark.place.line.checked_sub(delta),
+                    bookmark
+                        .place
+                        .line
+                        .checked_add(delta)
+                        .filter(|&line| line <= max),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if clean_anchor(doc.line(line)) == bookmark.anchor {
+                        found = Some(line);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(line) = found {
+                let text = doc.line(line);
+                let column = if !bookmark.place.name.starts_with('L')
+                    || !bookmark.place.name[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    text.find(&bookmark.place.name)
+                        .map(|byte| text[..byte].chars().count() + 1)
+                        .unwrap_or(bookmark.place.column.min(text.chars().count() + 1))
+                } else {
+                    bookmark.place.column.min(text.chars().count() + 1)
+                };
+                updates.push((i, Some((line, column)), None, true));
+            } else if !bookmark.place.name.starts_with('L')
+                && current.contains(&bookmark.place.name)
+            {
+                // The same line was edited in place; follow the new text.
+                updates.push((i, None, Some(current), false));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        for (i, position, anchor, moved) in updates {
+            let Some(bookmark) = self.project.bookmarks.get_mut(i) else {
+                continue;
+            };
+            if let Some((line, column)) = position {
+                bookmark.place.line = line;
+                bookmark.place.column = column;
+                bookmark.moved = moved;
+            }
+            if let Some(anchor) = anchor {
+                bookmark.anchor = anchor;
+            }
+        }
+        self.changed_project();
+    }
+    pub(super) fn export_bookmarks(&mut self) {
+        let Some(root) = self.index.root.clone() else {
+            return;
+        };
+        let file = BookmarkFile {
+            version: 1,
+            bookmarks: self.project.bookmarks.clone(),
+        };
+        let Ok(text) = serde_json::to_string_pretty(&file) else {
+            return;
+        };
+        let path = root.join(".codescope-bookmarks.json");
+        let path_text = path.to_string_lossy().into_owned();
+        self.ask(
+            "winc/writeFile",
+            json!({"path": path.to_string_lossy(), "text": text}),
+            Waiting::BookmarkExport(path),
+        );
+        let message = localized!(
+            self.lang,
+            "Exporting bookmarks to {}",
+            "正在导出书签到 {}",
+            path_text
+        );
+        self.bookmark_notice(&message);
+    }
+    pub(super) fn import_bookmarks(&mut self, text: &str) -> Result<usize, &'static str> {
+        let Ok(file) = serde_json::from_str::<BookmarkFile>(text) else {
+            return Err(self
+                .lang
+                .text("Invalid bookmarks file.", "书签文件格式无效。"));
+        };
+        if file.version != 1 || file.bookmarks.len() > MAX_BOOKMARKS {
+            return Err(self
+                .lang
+                .text("Unsupported bookmarks file.", "不支持的书签文件版本。"));
+        }
+        let mut imported = 0;
+        for mut bookmark in file.bookmarks {
+            let place = &mut bookmark.place;
+            if place.path.len() > 4096
+                || place.name.is_empty()
+                || place.name.len() > 1024
+                || place.name.contains(['\n', '\r', '\0'])
+                || place.line == 0
+                || place.column == 0
+                || place.line > MAX_TEXT + 1
+                || place.column > MAX_TEXT + 1
+                || !self.index.includes(&place.path)
+            {
+                continue;
+            }
+            bookmark.note = Self::clean_note(&bookmark.note);
+            bookmark.anchor = clean_anchor(&bookmark.anchor);
+            bookmark.moved = false;
+            if let Some(existing) = self
+                .project
+                .bookmarks
+                .iter_mut()
+                .find(|b| b.place.same(&bookmark.place))
+            {
+                if !bookmark.note.is_empty() {
+                    existing.note = bookmark.note;
+                }
+                if !bookmark.anchor.is_empty() {
+                    existing.anchor = bookmark.anchor;
+                }
+                imported += 1;
+            } else if self.project.bookmarks.len() < MAX_BOOKMARKS {
+                self.project.bookmarks.push(bookmark);
+                imported += 1;
+            }
+        }
+        if imported > 0 {
+            self.changed_project();
+        }
+        Ok(imported)
     }
     pub(super) fn bookmark_reply(&mut self, r: &Value, action: BookmarkAction, full: bool) {
         let Some(doc_id) = r["document"].as_u64() else {
@@ -351,6 +581,7 @@ impl App {
             line,
             column,
         };
+        let anchor = doc.map_or_else(String::new, |d| clean_anchor(d.line(line)));
         let old_target = self.bookmark_target.clone();
         let existing = self
             .project
@@ -372,7 +603,7 @@ impl App {
                     return;
                 }
                 let note = Self::clean_note(&self.bookmark_draft);
-                self.save_bookmark_note(place.clone(), note.clone());
+                self.save_bookmark_note(place.clone(), note.clone(), anchor.clone());
                 if existing.is_some() || self.project.bookmarks.iter().any(|b| b.place.same(&place))
                 {
                     self.bookmark_draft = note;
@@ -405,7 +636,7 @@ impl App {
                         String::new()
                     };
                     let before = self.project.bookmarks.len();
-                    self.save_bookmark_note(place.clone(), note.clone());
+                    self.save_bookmark_note(place.clone(), note.clone(), anchor.clone());
                     if self.project.bookmarks.len() > before {
                         self.bookmark_draft = note;
                     }
@@ -494,6 +725,23 @@ impl App {
                 self.bookmark_edit = None;
                 self.bookmark_edit_draft.clear();
                 self.render();
+                true
+            }
+            "bookmark-export" => {
+                self.export_bookmarks();
+                self.render();
+                true
+            }
+            "bookmark-import" => {
+                self.ask(
+                    "winc/chooseFile",
+                    json!({
+                        "title": self.lang.text("Import bookmarks", "导入书签"),
+                        "extensions": ["json"],
+                        "multiple": false
+                    }),
+                    Waiting::BookmarkImportChoose,
+                );
                 true
             }
             "bookmarks" => {

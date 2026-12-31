@@ -166,20 +166,21 @@ fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
             ));
         }
         cells.push(peek_button(app, Some(i), &key, p));
+        let note = format!(
+            "{}  {}{}",
+            p.detail(),
+            b.note(&app.docs, app.lang),
+            b.via
+                .as_ref()
+                .map(|v| format!("  via {}", v.label()))
+                .unwrap_or_default()
+        );
         if app.width >= 460 {
-            cells.push(hint(format!(
-                "{}  {}",
-                p.detail(),
-                b.note(&app.docs, app.lang)
-            )));
+            cells.push(hint(&note));
         }
         out.push(strip(cells));
         if app.width < 460 {
-            out.push(hint(format!(
-                "{}  {}",
-                p.detail(),
-                b.note(&app.docs, app.lang)
-            )));
+            out.push(hint(note));
         }
         if b.expanded {
             branches(app, &b.children, out);
@@ -635,9 +636,26 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         display.push(file_toggle);
         out.push(strip(display));
         out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
+        out.push(json!({
+            "type":"input",
+            "id":"graph-filter-files",
+            "value":f.file_filter,
+            "placeholder":lang.text("Only files or folders · app/, motor.c","只看文件或目录 · app/, motor.c"),
+            "keys":["enter"],
+            "tooltip":lang.text(
+                "Filter callers and callees by file path. Use commas for alternatives, then Apply or Enter.",
+                "按文件路径筛选调用者和被调用者。多个条件用逗号分隔，按应用或回车生效。"
+            )
+        }));
         let depth = f.levels + 1;
+        let max_depth = if f.max_depth == 0 {
+            lang.text("Depth: all", "深度：不限").to_owned()
+        } else {
+            localized!(lang, "Depth: {}", "深度：{} 层", f.max_depth)
+        };
         let controls = vec![
             json!({"type":"button","id":"graph-levels","text":localized!(lang,"Initial {depth}","初始 {depth} 层"),"tooltip":lang.text("Initial depth for a new graph. Expand all goes deeper.","设置新图的初始层数。全部展开可继续深入。")}),
+            json!({"type":"button","id":"graph-depth","text":max_depth,"tooltip":lang.text("Limit the maximum graph depth. Click to cycle unlimited, 1, 2, 3, 4, 6 and 8 levels.","限制调用图的最大展开深度。点击循环切换不限、1、2、3、4、6、8 层。")}),
             tool(
                 "graph-unique",
                 lang.text("Expand each symbol once", "重复分支只展开一次"),
@@ -659,6 +677,16 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
                 "",
                 f.resolved_only,
             ),
+            tool(
+                "graph-generated",
+                lang.text("Hide generated files", "隐藏生成文件"),
+                "icons/constant.svg",
+                lang.text(
+                    "Hide callers and callees in RTE, *_Cfg and generated files.",
+                    "隐藏 RTE、*_Cfg 和生成代码文件中的调用者与被调用者。",
+                ),
+                f.hide_generated,
+            ),
             icon("graph-apply", lang.text("Apply", "应用"), "icons/apply.svg"),
             icon(
                 "graph-clear",
@@ -667,6 +695,19 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
             ),
         ];
         toolbar(app, controls, out);
+        if center.is_some() {
+            let mut export = vec![
+                json!({"type":"button","id":"graph-export-mermaid","text":"Mermaid","icon":"winc:export","subtle":true,"tooltip":lang.text("Export the loaded graph as Mermaid to .codescope-callgraph.mmd in the workspace root.","将当前已加载的调用图导出为 Mermaid 文件到工作区根目录的 .codescope-callgraph.mmd。")}),
+                json!({"type":"button","id":"graph-export-dot","text":"Graphviz","icon":"winc:export","subtle":true,"tooltip":lang.text("Export the loaded graph as Graphviz DOT to .codescope-callgraph.dot.","将当前已加载的调用图导出为 Graphviz DOT 文件到 .codescope-callgraph.dot。")}),
+                json!({"type":"button","id":"graph-export-json","text":"JSON","icon":"winc:export","subtle":true,"tooltip":lang.text("Export the loaded graph, call sites and macro provenance as JSON.","将当前调用图、调用点和宏展开来源导出为 JSON。")}),
+            ];
+            if app.width != 0 && app.width < 360 {
+                out.push(strip(export.drain(..2).collect()));
+                out.push(strip(export));
+            } else {
+                out.push(strip(export));
+            }
+        }
         if center.is_some() && app.panel == Panel::Graph {
             let mut items = vec![
                 json!({"type":"button","id":"call-sites","text":lang.text("Call sites","调用明细")}),
@@ -833,7 +874,7 @@ fn index_notice(app: &App, out: &mut Vec<Value>) {
                 let stage = if done == total {
                     l.text("Saving", "正在保存")
                 } else {
-                    l.text("Indexing", "正在索引")
+                    l.text("Indexing", "建立索引")
                 };
                 localized!(
                     l,
@@ -844,26 +885,111 @@ fn index_notice(app: &App, out: &mut Vec<Value>) {
             None => i.status(),
         };
         out.push(json!({"type":"progress","kind":"bar","id":"index-progress","value":fraction,"text":label}));
-    } else if !i.complete || i.failed || !i.authorized {
+    } else if (!i.complete || i.failed || !i.authorized) && i.issue_detail().is_none() {
         out.push(hint(i.status()));
     }
-    if i.scope_changed() && !i.busy() {
-        out.push(hint(l.text(
-            "Rebuild to apply the folder changes.",
-            "范围已更改，重建后生效。",
-        )));
+    let skipped = i.skipped_reasons();
+    let needs_action = i.failed
+        || i.issue.is_some()
+        || i.scope_changed()
+        || i.old_index()
+        || i.missing_declarations()
+        || i.missing_roles()
+        || !skipped.is_empty();
+    if !needs_action || i.busy() {
+        return;
     }
-    if i.old_index() {
-        out.push(hint(l.text(
-            "Rebuild once to add function declarations and macro definitions.",
-            "重建一次索引即可加入函数声明和宏定义。",
-        )));
+    let mut children = Vec::new();
+    let (title, detail) = if let Some(detail) = i.issue_detail() {
+        (
+            l.text("Index cache needs attention", "索引缓存需要处理")
+                .to_owned(),
+            detail,
+        )
+    } else if i.scope_changed() {
+        (
+            l.text("Folder selection changed", "索引范围已更改").to_owned(),
+            l.text(
+                "Rebuild to apply the folder changes. The old index is kept until the rebuild succeeds.",
+                "重建以应用新的目录范围。重建成功前会保留旧索引。",
+            )
+            .to_owned(),
+        )
+    } else if i.old_index() {
+        (
+            l.text("Older index format detected", "检测到旧版索引")
+                .to_owned(),
+            l.text(
+                "Rebuild once to add function declarations and macro definitions.",
+                "重建一次以补全函数声明和宏定义。",
+            )
+            .to_owned(),
+        )
+    } else if i.missing_roles() {
+        (
+            l.text("AUTOSAR labels need a rebuild", "AUTOSAR 标签需要重建")
+                .to_owned(),
+            l.text(
+                "Rebuild once to add task, ISR and Runnable roles and macro expansion provenance.",
+                "重建一次以补全任务、中断和 Runnable 角色以及宏展开来源。",
+            )
+            .to_owned(),
+        )
     } else if i.missing_declarations() {
-        out.push(hint(l.text(
-            "Rebuild once to switch between declarations and definitions.",
-            "重建一次索引即可在函数声明和定义之间切换。",
-        )));
+        (
+            l.text("Function declarations missing", "缺少函数声明")
+                .to_owned(),
+            l.text(
+                "Rebuild once to switch between declarations and definitions.",
+                "重建一次以在函数声明和定义之间切换。",
+            )
+            .to_owned(),
+        )
+    } else {
+        (
+            localized!(l, "{} file(s) skipped", "已跳过 {} 个文件", i.skipped()),
+            l.text(
+                "Skipped files do not affect the remaining index. See the reasons below.",
+                "跳过文件不会影响其余索引。原因如下。",
+            )
+            .to_owned(),
+        )
+    };
+    children.push(row(vec![json!({"type":"text","spans":[
+        {"text":title,"bold":true},
+        {"text":"   !","fg":"ansi:yellow","bold":true}
+    ]})]));
+    children.push(hint(detail));
+    if !skipped.is_empty() {
+        let reasons = skipped
+            .iter()
+            .map(|(reason, count)| localized!(l, "{} {}", "{} 个{}", count, reason))
+            .collect::<Vec<_>>()
+            .join(l.text(" · ", "、"));
+        children.push(hint(localized!(l, "Skipped: {}", "跳过原因：{}", reasons)));
     }
+    if i.authorized && i.root.is_some() {
+        children.push(strip(vec![
+            json!({
+                "type":"button",
+                "id":"index-rebuild",
+                "text":if i.complete || i.failed { l.text("Rebuild index","重建索引") } else { l.text("Build index","建立工程索引") },
+                "icon":"icons/database.svg",
+                "primary":true,
+                "tooltip":l.text("Replace the saved index with a fresh scan. The old index is kept if this fails.", "重新扫描并替换已保存的索引。失败时保留旧索引。")
+            }),
+            json!({
+                "type":"button",
+                "id":"scope",
+                "text":l.text("Folders","索引范围"),
+                "icon":"winc:folder",
+                "subtle":true
+            }),
+        ]));
+    }
+    out.push(json!({
+        "type":"box","id":"index-diagnostics","style":"card","gap":6,"children":children
+    }));
 }
 
 fn is_native(app: &App) -> bool {
@@ -1638,7 +1764,8 @@ pub fn render(app: &App) -> Vec<Value> {
         || app.index.failed
         || app.index.scope_changed()
         || app.index.old_index()
-        || app.index.missing_declarations();
+        || app.index.missing_declarations()
+        || app.index.missing_roles();
     if details && setup {
         utilities(app, &mut out);
         index_notice(app, &mut out);
@@ -1822,10 +1949,16 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 app.lang.text("Open a workspace folder and a local Rust, C or C++ file up to 2 MiB.", "请在 Winc 中打开工程文件夹，再打开 Rust、C 或 C++ 文件。支持 2 MiB 以内的本地源码。")
             }
         };
-        out.push(section(vec![
-            json!({"type":"heading","text":app.lang.text("Select a function or macro", "从一个函数开始")}),
-            hint(msg),
-        ]));
+        out.push(json!({
+            "type":"box","id":"empty-graph","style":"card","gap":6,"children":[
+                json!({"type":"heading","text":app.lang.text("Select a function or macro", "从一个函数开始")}),
+                hint(msg),
+                hint(app.lang.text(
+                    "Ctrl+Alt+G or Ctrl+F9 opens this panel. Ctrl+Alt+D jumps to a definition. Ctrl+Alt+B toggles a cursor bookmark.",
+                    "Ctrl+Alt+G 或 Ctrl+F9 打开面板，Ctrl+Alt+D 跳转定义，Ctrl+Alt+B 收藏或移除光标处书签。"
+                ))
+            ]
+        }));
     }
 }
 
@@ -1959,12 +2092,31 @@ fn bookmark_line(app: &App, place: &Place) -> Option<String> {
     })
 }
 
+fn bookmark_is_stale(app: &App, bookmark: &crate::app::Bookmark) -> bool {
+    let Some(doc) = by_path(&app.docs, &bookmark.place.path) else {
+        return false;
+    };
+    if bookmark.place.line == 0 || bookmark.place.line > doc.lines.len() {
+        return true;
+    }
+    if bookmark.anchor.is_empty() {
+        return false;
+    }
+    let current: String = doc
+        .line(bookmark.place.line)
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    current != bookmark.anchor
+}
+
 fn bookmarks_panel(app: &App) -> Value {
     let l = app.lang;
     let width = if app.width == 0 { 640 } else { app.width };
     // Card padding, page inset and the compact edit/delete icons.
-    let units = width.saturating_sub(92) / 8;
-    let units = units.max(16);
+    let units = (width.saturating_sub(92) / 8).max(16);
     let count = app.project.bookmarks.len();
     let target = app.bookmark_target.as_ref();
     let existing = target.and_then(|t| app.project.bookmarks.iter().position(|b| b.place.same(t)));
@@ -1980,6 +2132,16 @@ fn bookmarks_panel(app: &App) -> Value {
         l.text("Read current cursor", "重新读取当前光标"),
         "winc:refresh",
     ));
+    header.push(icon(
+        "bookmark-export",
+        l.text("Export bookmarks", "导出书签"),
+        "winc:export",
+    ));
+    header.push(icon(
+        "bookmark-import",
+        l.text("Import bookmarks", "导入书签"),
+        "winc:upload",
+    ));
     if count > 0 {
         header.push(icon(
             "clear-bookmarks",
@@ -1988,6 +2150,13 @@ fn bookmarks_panel(app: &App) -> Value {
         ));
     }
     children.push(row(header));
+    children.push(json!({
+        "type":"input",
+        "id":"bookmark-search",
+        "value":app.bookmark_query,
+        "placeholder":l.text("Filter symbol, note or file…", "筛选符号、备注或文件…"),
+        "keys":["escape"]
+    }));
 
     let mut current = vec![];
     let mut current_header = vec![json!({"type":"text","spans":[
@@ -2070,92 +2239,132 @@ fn bookmarks_panel(app: &App) -> Value {
             "还没有书签。把光标放到源码行上，再点「收藏光标位置」。",
         )));
     } else {
-        let mut list = Vec::new();
+        let query = app.bookmark_query.trim().to_lowercase();
+        let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
         for (i, bookmark) in app.project.bookmarks.iter().enumerate() {
-            let place = &bookmark.place;
-            let is_target = target.is_some_and(|t| t.same(place));
-            let location = fit(&relative_location(app, place), units.max(10));
-            // The name sits alone before the open/edit/delete icons; the
-            // location is drawn on its own line.
-            let name = fit(&place.name, units.saturating_sub(10).max(8));
-            let open = format!("bookmark-open-{i}");
-            let edit = format!("bookmark-edit-{i}");
-            let delete = format!("bookmark-delete-{i}");
-            let mut spans = vec![json!({
-                "text":name,"bold":true,"fg":"ansi:cyan","link":open
-            })];
-            if is_target {
-                spans.push(json!({
-                    "text":l.text("   Current","   当前"),"fg":"ansi:green","bold":true
-                }));
+            if !query.is_empty() {
+                let haystack = format!(
+                    "{} {} {}",
+                    bookmark.place.name,
+                    bookmark.note,
+                    relative_location(app, &bookmark.place)
+                )
+                .to_lowercase();
+                if !query.split_whitespace().all(|term| haystack.contains(term)) {
+                    continue;
+                }
             }
-            let mut card = vec![row(vec![
-                json!({"type":"text","spans":spans}),
-                icon(&open, l.text("Open location", "打开位置"), "winc:open"),
-                icon(&edit, l.text("Edit note", "编辑备注"), "winc:edit"),
-                icon(
-                    &delete,
-                    l.text("Delete bookmark", "删除书签"),
-                    "winc:delete",
-                ),
-            ])];
-            card.push(json!({"type":"text","spans":[
-                {"text":location,"dim":true}
-            ]}));
-            if let Some(line) = bookmark_line(app, place) {
-                card.push(json!({
-                    "type":"text","mono":true,"muted":true,"text":fit(&line, units)
-                }));
-            }
-            if app.bookmark_edit == Some(i) {
-                card.push(json!({
-                    "type":"input",
-                    "id":"bookmark-edit-text",
-                    "value":app.bookmark_edit_draft,
-                    "placeholder":l.text("Write a note for this bookmark…", "给这个书签写一条备注…"),
-                    "keys":["enter"]
-                }));
-                card.push(strip(vec![
-                    json!({
-                        "type":"button","id":"bookmark-edit-save",
-                        "text":l.text("Save note","保存备注"),
-                        "icon":"winc:save","primary":true
-                    }),
-                    json!({
-                        "type":"button","id":"bookmark-edit-cancel",
-                        "text":l.text("Cancel","取消"),"subtle":true
-                    }),
-                ]));
-            } else if bookmark.note.is_empty() {
-                card.push(json!({"type":"text","spans":[{
-                    "text":l.text("+ Add a note…","+ 添加备注…"),
-                    "dim":true,"italic":true,"link":edit
-                }]}));
-            } else {
-                card.push(json!({"type":"text","spans":[
-                    {"text":l.text("NOTE  ","备注  "),"dim":true,"bold":true},
-                    {
-                        "text":fit(&bookmark.note, units.saturating_sub(6).max(8)),
-                        "italic":true,
-                        "link":edit
-                    }
-                ]}));
-            }
-            list.push(json!({
-                "type":"box",
-                "style":if is_target { "card" } else { "surface" },
-                "selected":is_target,
-                "gap":3,
-                "children":card
-            }));
+            let file = relative_location(app, &bookmark.place)
+                .split("  L")
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            groups.entry(file).or_default().push(i);
         }
-        children.push(json!({
-            "type":"box","id":"bookmarks","gap":6,"children":list
-        }));
+        if groups.is_empty() {
+            children.push(hint(l.text(
+                "No bookmarks match this filter.",
+                "没有匹配当前筛选条件的书签。",
+            )));
+        }
+        for (file, indices) in groups {
+            children.push(json!({"type":"text","spans":[
+                {"text":fit(&file, units.max(10)),"bold":true},
+                {"text":format!("   {}", indices.len()),"dim":true}
+            ]}));
+            let mut list = Vec::new();
+            for i in indices {
+                let bookmark = &app.project.bookmarks[i];
+                let place = &bookmark.place;
+                let is_target = target.is_some_and(|t| t.same(place));
+                let location = fit(&relative_location(app, place), units.max(10));
+                let name = fit(&place.name, units.max(10));
+                let open = format!("bookmark-open-{i}");
+                let edit = format!("bookmark-edit-{i}");
+                let delete = format!("bookmark-delete-{i}");
+                let mut spans = vec![json!({
+                    "text":name,"bold":true,"fg":"ansi:cyan","link":open
+                })];
+                if is_target {
+                    spans.push(json!({
+                        "text":l.text("   Current","   当前"),"fg":"ansi:green","bold":true
+                    }));
+                } else if bookmark.moved {
+                    spans.push(json!({
+                        "text":l.text("   Moved","   已重定位"),"fg":"ansi:yellow","bold":true
+                    }));
+                } else if bookmark_is_stale(app, bookmark) {
+                    spans.push(json!({
+                        "text":l.text("   Changed","   行已变化"),"fg":"ansi:yellow","bold":true
+                    }));
+                }
+                let mut card = vec![row(vec![
+                    json!({"type":"text","spans":spans}),
+                    icon(&open, l.text("Open location", "打开位置"), "winc:open"),
+                    icon(&edit, l.text("Edit note", "编辑备注"), "winc:edit"),
+                    icon(
+                        &delete,
+                        l.text("Delete bookmark", "删除书签"),
+                        "winc:delete",
+                    ),
+                ])];
+                card.push(json!({"type":"text","spans":[
+                    {"text":location,"dim":true}
+                ]}));
+                if let Some(line) = bookmark_line(app, place) {
+                    card.push(json!({
+                        "type":"text","mono":true,"muted":true,"text":fit(&line, units)
+                    }));
+                }
+                if app.bookmark_edit == Some(i) {
+                    card.push(json!({
+                        "type":"input",
+                        "id":"bookmark-edit-text",
+                        "value":app.bookmark_edit_draft,
+                        "placeholder":l.text("Write a note for this bookmark…", "给这个书签写一条备注…"),
+                        "keys":["enter"]
+                    }));
+                    card.push(strip(vec![
+                        json!({
+                            "type":"button","id":"bookmark-edit-save",
+                            "text":l.text("Save note","保存备注"),
+                            "icon":"winc:save","primary":true
+                        }),
+                        json!({
+                            "type":"button","id":"bookmark-edit-cancel",
+                            "text":l.text("Cancel","取消"),"subtle":true
+                        }),
+                    ]));
+                } else if bookmark.note.is_empty() {
+                    card.push(json!({"type":"text","spans":[{
+                        "text":l.text("+ Add a note…","+ 添加备注…"),
+                        "dim":true,"italic":true,"link":edit
+                    }]}));
+                } else {
+                    card.push(json!({"type":"text","spans":[
+                        {"text":l.text("NOTE  ","备注  "),"dim":true,"bold":true},
+                        {
+                            "text":fit(&bookmark.note, units.saturating_sub(6).max(8)),
+                            "italic":true,
+                            "link":edit
+                        }
+                    ]}));
+                }
+                list.push(json!({
+                    "type":"box",
+                    "style":if is_target { "card" } else { "surface" },
+                    "selected":is_target,
+                    "gap":3,
+                    "children":card
+                }));
+            }
+            children.push(json!({"type":"box","gap":5,"children":list}));
+        }
     }
     children.push(hint(l.text(
-        "Ctrl+Alt+B  ·  Bookmark or remove at the cursor. Notes stay with this workspace.",
-        "Ctrl+Alt+B  ·  收藏或移除光标处书签。备注随当前工作区保存。",
+        "Ctrl+Alt+B  ·  Bookmark or remove at the cursor. Anchors follow nearby edits; notes stay with this workspace.",
+        "Ctrl+Alt+B  ·  收藏或移除光标处书签。源码编辑后会按上下文重定位；备注随当前工作区保存。",
     )));
     json!({
         "type":"box","id":"bookmarks-panel","style":"card","gap":8,"children":children
@@ -2771,6 +2980,12 @@ fn report(app: &App) -> Vec<Value> {
         let list = json!({"type":"box","id":key,"maxHeight":height.saturating_sub(reserve).max(160),
             "gap":10,"children":groups});
         out.push(json!({"type":"box","id":"report-tree","children":[list]}));
+    }
+    if out.len() > 1 {
+        let body = std::mem::take(&mut out);
+        out.push(json!({
+            "type":"box","id":"report-card","style":"card","gap":6,"children":body
+        }));
     }
     out
 }

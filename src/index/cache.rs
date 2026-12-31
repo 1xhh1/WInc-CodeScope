@@ -12,6 +12,44 @@ type Site = (String, usize, usize);
 #[derive(Deserialize)]
 struct Symbol(Site, bool, usize, usize, Vec<Site>);
 
+/// Reasons a saved snapshot cannot be used. The UI maps these to actionable
+/// text and never overwrites a damaged or foreign cache automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheFailure {
+    Corrupt,
+    UnsupportedFormat,
+    WrongWorkspace,
+    TooLarge,
+    Permission,
+    Io,
+}
+impl std::fmt::Display for CacheFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Corrupt => "corrupt",
+            Self::UnsupportedFormat => "unsupported format",
+            Self::WrongWorkspace => "wrong workspace",
+            Self::TooLarge => "too large",
+            Self::Permission => "permission denied",
+            Self::Io => "io error",
+        })
+    }
+}
+impl From<io::Error> for CacheFailure {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied => Self::Permission,
+            io::ErrorKind::InvalidData => Self::Corrupt,
+            _ => Self::Io,
+        }
+    }
+}
+impl From<serde_json::Error> for CacheFailure {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Corrupt
+    }
+}
+
 // Keep each file's arrays in the input buffer, decoding one file at a time.
 // This also permits legacy snapshots with fields in any order.
 #[derive(Deserialize)]
@@ -24,8 +62,14 @@ struct Snapshot<'a> {
     root: String,
     scope: Vec<String>,
     skipped: usize,
+    #[serde(default)]
+    skipped_reasons: BTreeMap<String, usize>,
+    #[serde(default)]
+    has_roles: bool,
     #[serde(borrow)]
     files: Vec<(String, &'a RawValue)>,
+    #[serde(default, borrow)]
+    roles: BTreeMap<String, &'a RawValue>,
     #[serde(default, borrow)]
     macros: BTreeMap<String, &'a RawValue>,
     #[serde(default, borrow)]
@@ -115,7 +159,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
+pub(super) fn load(root: &Path) -> Result<Option<Catalog>, CacheFailure> {
     let primary = location(root)?;
     let (file, legacy) = match fs::File::open(&primary) {
         Ok(f) => (f, false),
@@ -123,39 +167,44 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
             match legacy_location(root).and_then(fs::File::open) {
                 Ok(f) => (f, true),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     let size = file.metadata()?.len();
     if size > LIMIT {
-        return Err(invalid());
+        return Err(CacheFailure::TooLarge);
     }
     let mut data = Vec::with_capacity(size as usize + 1);
     file.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
-        return Err(invalid());
+        return Err(CacheFailure::TooLarge);
     }
     let mut saved: Snapshot = serde_json::from_slice(&data)?;
     let root_key = key(&root.to_string_lossy());
-    if !matches!(saved.format, 1..=FORMAT) || saved.root != root_key {
-        return Err(invalid());
+    if saved.root != root_key {
+        return Err(CacheFailure::WrongWorkspace);
+    }
+    if !matches!(saved.format, 1..=FORMAT) {
+        return Err(CacheFailure::UnsupportedFormat);
     }
     if !valid_scope(&saved.scope) {
-        return Err(invalid());
+        return Err(CacheFailure::Corrupt);
     }
     let mut table = Catalog::new(saved.scope, saved.skipped);
+    table.skipped_reasons = saved.skipped_reasons;
     table.legacy = saved.format == 1;
     table.missing_declarations = saved.format < 3;
     table.missing_extras = saved.format < 4;
+    table.missing_roles = !saved.has_roles;
     for (relative, symbols) in saved.files {
         let rel = Path::new(&relative);
         if relative.is_empty()
             || relative.contains([':', '\0', '\r', '\n'])
             || !rel.components().all(|c| matches!(c, Component::Normal(_)))
         {
-            return Err(invalid());
+            return Err(CacheFailure::Corrupt);
         }
         if !table.scope.is_empty()
             && !table.scope.iter().any(|name| {
@@ -166,23 +215,27 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
                     && parts.next().is_some()
             })
         {
-            return Err(invalid());
+            return Err(CacheFailure::Corrupt);
         }
         let path = root.join(rel);
-        let path = path.to_str().ok_or_else(invalid)?;
+        let path = path.to_str().ok_or(CacheFailure::Corrupt)?;
         if !in_scope(root, Path::new(path)) {
-            return Err(invalid());
+            return Err(CacheFailure::Corrupt);
         }
         let symbols: Vec<Symbol> = serde_json::from_str(symbols.get())?;
         let mut functions = Vec::with_capacity(symbols.len());
         for Symbol(at, file_local, start, end, sites) in symbols {
             if start > end || end > MAX_TEXT {
-                return Err(invalid());
+                return Err(CacheFailure::Corrupt);
             }
-            let calls = sites.into_iter().map(place).collect::<io::Result<_>>()?;
+            let calls = sites
+                .into_iter()
+                .map(place)
+                .collect::<Result<_, io::Error>>()?;
             functions.push(Function {
-                place: place(at)?,
+                place: place(at).map_err(CacheFailure::from)?,
                 file_local,
+                role: FunctionRole::Normal,
                 start,
                 end,
                 calls,
@@ -196,7 +249,7 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
             .unwrap_or_default()
             .into_iter()
             .map(place)
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, io::Error>>()?;
         let declarations = saved
             .declarations
             .remove(&relative)
@@ -206,16 +259,16 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
             .into_iter()
             .map(|(s, file_local)| {
                 Ok(Declaration {
-                    place: place(s)?,
+                    place: place(s).map_err(CacheFailure::from)?,
                     file_local,
                 })
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, CacheFailure>>()?;
         if (language(Path::new(path)) == Some("rust")
             && (!macros.is_empty() || !declarations.is_empty()))
             || (saved.format < 3 && !declarations.is_empty())
         {
-            return Err(invalid());
+            return Err(CacheFailure::Corrupt);
         }
         type SymbolData = (Site, Kind, bool, Option<String>);
         let extras = saved
@@ -232,19 +285,32 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
                 ) || ty.as_ref().is_some_and(|t| {
                     t.is_empty() || t.len() > 160 || t.contains(['\0', '\n', '\r'])
                 }) {
-                    return Err(invalid());
+                    return Err(CacheFailure::Corrupt);
                 }
                 Ok(Extra {
-                    place: place(s)?,
+                    place: place(s).map_err(CacheFailure::from)?,
                     kind,
                     file_local,
                     ty,
                 })
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, CacheFailure>>()?;
+        let first = functions.len();
+        let function_count = first;
         table
             .insert(path.to_owned(), functions, macros, declarations, extras)
-            .ok_or_else(invalid)?;
+            .ok_or(CacheFailure::Corrupt)?;
+        if let Some(raw) = saved.roles.remove(&relative) {
+            let roles: Vec<u8> = serde_json::from_str(raw.get())?;
+            if roles.len() != function_count || roles.iter().any(|&code| code > 4) {
+                return Err(CacheFailure::Corrupt);
+            }
+            let file = table.files.last().unwrap();
+            let start = file.functions.start;
+            for (entry, code) in table.functions[start..].iter_mut().zip(roles) {
+                entry.role = FunctionRole::from_code(code);
+            }
+        }
         if saved.format == FORMAT {
             let file = table.files.last_mut().unwrap();
             file.stamp = saved.stamps.remove(&relative);
@@ -254,8 +320,12 @@ pub(super) fn load(root: &Path) -> io::Result<Option<Catalog>> {
             }
         }
     }
-    if !saved.macros.is_empty() || !saved.declarations.is_empty() || !saved.symbols.is_empty() {
-        return Err(invalid());
+    if !saved.macros.is_empty()
+        || !saved.declarations.is_empty()
+        || !saved.symbols.is_empty()
+        || !saved.roles.is_empty()
+    {
+        return Err(CacheFailure::Corrupt);
     }
     // Migrate an older LocalAppData cache beside the project for later upgrades.
     if legacy {
@@ -289,10 +359,14 @@ struct Output<'a> {
     root: String,
     scope: &'a [String],
     skipped: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_reasons: &'a BTreeMap<String, usize>,
+    has_roles: bool,
     stamps: BTreeMap<&'a str, (u64, u64)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     qualified_calls: BTreeMap<&'a str, &'a [(u32, u32)]>,
     files: Files<'a>,
+    roles: BTreeMap<&'a str, Vec<u8>>,
     macros: BTreeMap<&'a str, Sites<'a>>,
     declarations: BTreeMap<&'a str, Prototypes<'a>>,
     symbols: BTreeMap<&'a str, Extras<'a>>,
@@ -377,6 +451,7 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
     let mut macros = BTreeMap::new();
     let mut declarations = BTreeMap::new();
     let mut symbols = BTreeMap::new();
+    let mut roles = BTreeMap::new();
     for file in &table.files {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -387,6 +462,13 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
             .and_then(Path::to_str)
             .ok_or_else(invalid)?;
         names.push(name);
+        roles.insert(
+            name,
+            table.functions[file.functions.clone()]
+                .iter()
+                .map(|entry| entry.role.code())
+                .collect::<Vec<u8>>(),
+        );
         if let Some(s) = file.stamp {
             stamps.insert(name, s);
         }
@@ -411,9 +493,12 @@ pub(super) fn prepare(root: &Path, table: &Catalog, stop: &AtomicBool) -> io::Re
         root: root_key,
         scope: &table.scope,
         skipped: table.skipped,
+        skipped_reasons: &table.skipped_reasons,
+        has_roles: true,
         stamps,
         qualified_calls,
         files: Files(table, names),
+        roles,
         macros,
         declarations,
         symbols,

@@ -1,4 +1,4 @@
-# CodeScope 1.7.2 · Winc 0.4.0
+# CodeScope 1.8.0 · Winc 0.4.0
 
 ## 工程符号、文件大纲与上下文
 

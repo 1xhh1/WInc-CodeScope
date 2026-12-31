@@ -1,5 +1,6 @@
 //! Normalize declaration macros only in the parser input. All locations,
 //! identifiers, highlights and previews still refer to the original buffer.
+use crate::source::FunctionRole;
 use tree_sitter::Node;
 
 fn type_wrapper(s: &str) -> bool {
@@ -302,6 +303,29 @@ fn declares_function(src: &[u8], mut i: usize) -> bool {
         return false;
     }
     src.get(trivia(src, i)) == Some(&b'(')
+}
+
+pub fn function_role(text: &str, start: usize, name_start: usize) -> FunctionRole {
+    let Some(prefix) = text.get(start..name_start) else {
+        return FunctionRole::Normal;
+    };
+    let mut role = FunctionRole::Normal;
+    for word in prefix.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if word.is_empty() {
+            continue;
+        }
+        let next = match word {
+            "TASK" => FunctionRole::Task,
+            "ISR" => FunctionRole::Isr,
+            "ALARMCALLBACK" => FunctionRole::Alarm,
+            _ if word.contains("RUNNABLE") => FunctionRole::Runnable,
+            _ => continue,
+        };
+        if role == FunctionRole::Normal {
+            role = next;
+        }
+    }
+    role
 }
 
 pub fn definition_name<'a>(node: Node<'a>, name: Node<'a>, text: &str) -> Option<Node<'a>> {

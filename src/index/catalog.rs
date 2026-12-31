@@ -93,6 +93,7 @@ pub(super) struct ExtraSite {
 pub(super) struct Entry {
     pub at: Site,
     pub file_local: bool,
+    pub role: FunctionRole,
     pub start: u32,
     pub end: u32,
     pub calls: Range<u32>,
@@ -134,7 +135,9 @@ pub(super) struct Catalog {
     pub missing_extras: bool,
     pub legacy: bool,
     pub missing_declarations: bool,
+    pub missing_roles: bool,
     pub skipped: usize,
+    pub skipped_reasons: std::collections::BTreeMap<String, usize>,
     pub macro_count: usize,
     // Keep small, long-lived path strings out of the parser's temporary heap.
     paths: String,
@@ -200,6 +203,7 @@ impl Catalog {
             self.functions.push(Entry {
                 at,
                 file_local: f.file_local,
+                role: f.role,
                 start: f.start.try_into().ok()?,
                 end: f.end.try_into().ok()?,
                 calls: first..self.calls.len().try_into().ok()?,
@@ -375,6 +379,7 @@ impl Catalog {
             .map(|e| Function {
                 place: unpack(e.at),
                 file_local: e.file_local,
+                role: e.role,
                 start: e.start as usize,
                 end: e.end as usize,
                 calls: self.calls_of(e).iter().copied().map(unpack).collect(),
@@ -459,6 +464,7 @@ impl Catalog {
         FunctionView {
             place: self.place(entry.at),
             file_local: entry.file_local,
+            role: entry.role,
             calls: Calls::Index(self, self.calls_of(entry)),
         }
     }
@@ -511,6 +517,7 @@ enum Calls<'a> {
 pub(crate) struct FunctionView<'a> {
     pub place: Place,
     pub file_local: bool,
+    pub role: FunctionRole,
     calls: Calls<'a>,
 }
 impl<'a> FunctionView<'a> {
@@ -518,6 +525,7 @@ impl<'a> FunctionView<'a> {
         Self {
             place: f.place.clone(),
             file_local: f.file_local,
+            role: f.role,
             calls: Calls::Editor(&f.calls),
         }
     }

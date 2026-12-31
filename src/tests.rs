@@ -673,6 +673,13 @@ fn autosar_call_wrapper_macros_expand_to_function_edges() {
         assert_eq!(suspend_rel.sites[0].line, 2, "{lang} call site line");
         assert_eq!(suspend_rel.sites[0].column, 5, "{lang} call site column");
         assert_eq!(suspend_rel.sites[1].line, 3, "{lang} second wrapper line");
+        let via = suspend_rel
+            .via
+            .as_ref()
+            .unwrap_or_else(|| panic!("{lang} macro provenance missing"));
+        assert_eq!(via.macros[0], "SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1");
+        assert!(via.expansion.contains("SuspendAllInterrupts"));
+        assert!(via.detail().contains("SuspendAllInterrupts"));
         assert!(
             relations
                 .iter()
@@ -691,6 +698,33 @@ fn autosar_call_wrapper_macros_expand_to_function_edges() {
         );
         assert_eq!(callers[0].sites.len(), 2, "{lang} incoming macro sites");
         assert_eq!(callers[0].sites[0].line, 2);
+        assert!(callers[0].via.is_some(), "{lang} incoming provenance");
+    }
+}
+
+#[test]
+fn autosar_task_isr_alarm_and_runnable_roles_are_detected() {
+    for lang in ["c", "cpp"] {
+        let parsed = doc(
+            lang,
+            "TASK(Task10ms) {}\nISR(CanRxIsr) {}\nALARMCALLBACK(AlarmCb) {}\nRUNNABLE(RunTenMs) {}\nFUNC(void, CODE) Helper(void) {}\n",
+        );
+        let roles: Vec<_> = parsed
+            .functions
+            .iter()
+            .map(|f| (f.place.name.as_str(), f.role))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("Task10ms", FunctionRole::Task),
+                ("CanRxIsr", FunctionRole::Isr),
+                ("AlarmCb", FunctionRole::Alarm),
+                ("RunTenMs", FunctionRole::Runnable),
+                ("Helper", FunctionRole::Normal),
+            ],
+            "{lang}"
+        );
     }
 }
 
@@ -3164,4 +3198,237 @@ fn auto_preview_lights_the_definition_and_manual_override_survives_switch_off() 
     click(&mut a, "auto-preview");
     assert!(lit_eyes(&a).is_empty() && a.preview.is_none());
     assert!(a.locked && a.graph.center.as_ref().unwrap().name == "Run");
+}
+
+#[test]
+fn bookmarks_reanchor_search_and_transfer_json() {
+    let mut a = App::default();
+    a.opened = true;
+    a.index.set_root(Some(r"D:\work".into()));
+    a.index.authorized = true;
+    let text = "void Run(void){\n    int value = 1;\n    value++;\n}\nvoid Idle(void){}\n";
+    let mut d = Doc::new(r"D:\work\main.c", "c", text.into(), 1);
+    d.parse();
+    a.docs.insert(1, d);
+    a.active = Some((1, 1, 1));
+    a.project.bookmarks.push(crate::app::Bookmark {
+        place: Place {
+            path: r"D:\work\main.c".into(),
+            name: "value".into(),
+            line: 3,
+            column: 7,
+        },
+        note: "loop counter".into(),
+        anchor: "value++;".into(),
+        moved: false,
+    });
+    a.refresh();
+    assert_eq!(a.project.bookmarks[0].place.line, 3);
+    assert!(!a.project.bookmarks[0].moved);
+    let shifted = "void Run(void){\n    int value = 1;\n\n\n    value++;\n}\nvoid Idle(void){}\n";
+    let mut d = Doc::new(r"D:\work\main.c", "c", shifted.into(), 2);
+    d.parse();
+    a.docs.insert(1, d);
+    a.refresh();
+    assert_eq!(a.project.bookmarks[0].place.line, 5);
+    assert_eq!(a.project.bookmarks[0].place.column, 5);
+    assert!(a.project.bookmarks[0].moved);
+    assert_eq!(a.project.bookmarks[0].anchor, "value++;");
+    a.show_bookmarks = true;
+    a.receive(&event(
+        "winc/input",
+        json!({"page":"explore","id":"bookmark-search","value":"missing"}),
+    ));
+    let rendered = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(!rendered.contains("bookmark-open-0"));
+    assert!(rendered.contains("No bookmarks match"));
+    a.receive(&event(
+        "winc/input",
+        json!({"page":"explore","id":"bookmark-search","value":"loop main"}),
+    ));
+    let rendered = serde_json::to_string(&crate::ui::render(&a)).unwrap();
+    assert!(rendered.contains("bookmark-open-0"));
+    assert!(rendered.contains("main.c"));
+    click(&mut a, "bookmark-export");
+    let write = a
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "winc/writeFile")
+        .cloned()
+        .unwrap();
+    assert!(
+        write["params"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".codescope-bookmarks.json")
+    );
+    let exported = write["params"]["text"].as_str().unwrap().to_owned();
+    assert!(exported.contains("loop counter") && exported.contains("value++;"));
+    a.receive(&json!({"id": write["id"], "result": {}}));
+    a.project.bookmarks.clear();
+    click(&mut a, "bookmark-import");
+    let choose = a
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "winc/chooseFile")
+        .cloned()
+        .unwrap();
+    a.receive(&json!({
+        "id": choose["id"],
+        "result": {"paths": [r"D:\work\saved-bookmarks.json"]}
+    }));
+    let read = a
+        .outbox
+        .iter()
+        .rev()
+        .find(|m| m["method"] == "winc/readFile")
+        .cloned()
+        .unwrap();
+    a.receive(&json!({"id": read["id"], "result": {"text": exported}}));
+    assert_eq!(a.project.bookmarks.len(), 1);
+    assert_eq!(a.project.bookmarks[0].note, "loop counter");
+    assert_eq!(a.project.bookmarks[0].anchor, "value++;");
+}
+
+#[test]
+fn graph_filters_generated_files_paths_and_depth_and_exports() {
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 624;
+    a.height = 950;
+    a.docs.insert(
+        1,
+        Doc::new(
+            "D:/work/main.c",
+            "c",
+            "void Run(){ App(); Deep(); Rte_Generated(); }\n".into(),
+            1,
+        ),
+    );
+    a.docs.insert(
+        2,
+        Doc::new(
+            "D:/work/app.c",
+            "c",
+            "void App(){ Helper(); }\nvoid Helper(){}\n".into(),
+            1,
+        ),
+    );
+    a.docs.insert(
+        3,
+        Doc::new(
+            "D:/work/deep.c",
+            "c",
+            "void Deep(){ Deeper(); }\nvoid Deeper(){}\n".into(),
+            1,
+        ),
+    );
+    a.docs.insert(
+        4,
+        Doc::new(
+            "D:/work/Rte_main.c",
+            "c",
+            "void Rte_Generated(){ Gen(); }\nvoid Gen(){}\n".into(),
+            1,
+        ),
+    );
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    let names = |a: &App| -> Vec<String> {
+        a.graph.roots[Direction::Out.slot()]
+            .iter()
+            .map(|&i| a.graph.nodes[i].hit.place.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&a), ["App", "Deep", "Rte_Generated"]);
+    a.options.hide_generated = true;
+    a.rebuild_graph();
+    assert_eq!(names(&a), ["App", "Deep"]);
+    a.options.file_filter = "app.c".into();
+    a.rebuild_graph();
+    assert_eq!(names(&a), ["App"]);
+    a.options.file_filter.clear();
+    a.options.hide_generated = false;
+    a.options.max_depth = 1;
+    a.rebuild_graph();
+    click(&mut a, "expand-all");
+    assert!(
+        !serde_json::to_string(&crate::ui::render(&a))
+            .unwrap()
+            .contains("Deeper")
+    );
+    a.options.max_depth = 0;
+    a.rebuild_graph();
+    click(&mut a, "expand-all");
+    assert!(
+        serde_json::to_string(&crate::ui::render(&a))
+            .unwrap()
+            .contains("Deeper")
+    );
+
+    a.index.set_root(Some(r"D:\work".into()));
+    a.index.authorized = true;
+    a.options.visible = true;
+    for (id, suffix, marker) in [
+        ("graph-export-mermaid", ".mmd", "flowchart LR"),
+        ("graph-export-dot", ".dot", "digraph CallGraph"),
+        ("graph-export-json", ".json", "\"center\""),
+    ] {
+        click(&mut a, id);
+        let write = a
+            .outbox
+            .iter()
+            .rev()
+            .find(|m| m["method"] == "winc/writeFile")
+            .cloned()
+            .unwrap();
+        assert!(write["params"]["path"].as_str().unwrap().ends_with(suffix));
+        assert!(
+            write["params"]["text"].as_str().unwrap().contains(marker),
+            "{id}"
+        );
+        a.receive(&json!({"id": write["id"], "result": {}}));
+    }
+}
+
+#[test]
+fn cache_diagnostics_distinguish_corrupt_and_wrong_workspace() {
+    let base = std::env::temp_dir().join(format!(
+        "codescope-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = base.join("project");
+    let cache = base.join("project.codescope");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut index = crate::index::Index::default();
+    index.set_root(Some(root.clone()));
+    index.lang = crate::locale::Lang::Zh;
+    index.authorized = true;
+    std::fs::write(cache.join("index.json"), b"{").unwrap();
+    index.restore();
+    assert!(index.failed);
+    assert_eq!(index.issue, Some(crate::index::CacheFailure::Corrupt));
+    assert!(index.issue_detail().is_some());
+    assert!(index.status().contains("索引无法读取"));
+    index.failed = false;
+    index.issue = None;
+    std::fs::write(
+        cache.join("index.json"),
+        br#"{"format":4,"root":"another","scope":[],"skipped":0,"files":[]}"#,
+    )
+    .unwrap();
+    index.restore();
+    assert_eq!(
+        index.issue,
+        Some(crate::index::CacheFailure::WrongWorkspace)
+    );
+    assert!(index.issue_detail().unwrap().contains("工作区"));
+    std::fs::remove_dir_all(base).unwrap();
 }

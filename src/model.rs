@@ -125,6 +125,27 @@ pub fn local_item(item: &Value, doc: &Doc) -> Option<Value> {
     Some(copy)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Via {
+    pub macros: Vec<String>,
+    pub expansion: String,
+}
+impl Via {
+    pub fn label(&self) -> String {
+        self.macros
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "macro".to_owned())
+    }
+    pub fn detail(&self) -> String {
+        if self.macros.is_empty() {
+            self.expansion.clone()
+        } else {
+            format!("{}  =>  {}", self.macros.join(" -> "), self.expansion)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub place: Place,
@@ -187,6 +208,8 @@ pub struct Branch {
     pub origin: String,
     pub call_site: bool,
     pub is_macro: bool,
+    pub role: FunctionRole,
+    pub via: Option<Via>,
     pub indexed: bool,
     pub sites: Vec<Place>,
     pub alternatives: Vec<Place>,
@@ -282,6 +305,8 @@ impl Graph {
                 origin: String::new(),
                 call_site: false,
                 is_macro: false,
+                role: FunctionRole::Normal,
+                via: None,
                 indexed: false,
                 sites: vec![],
                 alternatives: vec![],

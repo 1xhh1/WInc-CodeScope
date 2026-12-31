@@ -213,6 +213,7 @@ struct Resolver<'a> {
     files: HashMap<String, String>,
     known: HashMap<String, Option<Definition>>,
     stack: HashSet<String>,
+    chain: Vec<String>,
     budget: usize,
     partial: bool,
 }
@@ -279,6 +280,9 @@ impl Resolver<'_> {
                     } else {
                         let body = substitute(&def, args, |arg| self.expand(arg, depth + 1))?;
                         self.stack.insert(word.clone());
+                        if !self.chain.contains(word) {
+                            self.chain.push(word.clone());
+                        }
                         replacement = Some(self.expand(&body, depth + 1)?);
                         self.stack.remove(word);
                         i = end;
@@ -368,6 +372,7 @@ impl Inspector {
             known: HashMap::new(),
             files: HashMap::new(),
             stack: HashSet::new(),
+            chain: Vec::new(),
             budget: MAX_NODES,
             partial: false,
         };
@@ -396,13 +401,19 @@ impl Inspector {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Expansion {
+    pub text: String,
+    pub macros: Vec<String>,
+}
+
 fn expand_named(
     env: &dyn MacroEnv,
     doc: &Doc,
     name: &str,
     offset: usize,
     line: usize,
-) -> Option<String> {
+) -> Option<Expansion> {
     let sites = env.macro_defs(name, &doc.path);
     if sites.len() != 1 || (same_path(&sites[0].path, &doc.path) && sites[0].line == line) {
         return None;
@@ -413,18 +424,26 @@ fn expand_named(
         known: HashMap::new(),
         files: HashMap::new(),
         stack: HashSet::new(),
+        chain: Vec::new(),
         budget: MAX_NODES,
         partial: false,
     };
     let def = r.read(&sites[0])?;
     let input = invocation_tokens(doc, name, &def, offset)?;
     r.known.insert(name.to_owned(), Some(def));
-    r.expand(&input, 0).map(|t| display(&t))
+    let tokens = r.expand(&input, 0)?;
+    if r.chain.is_empty() {
+        r.chain.push(name.to_owned());
+    }
+    Some(Expansion {
+        text: display(&tokens),
+        macros: r.chain,
+    })
 }
 
 /// Expand a macro call using its recorded source position without requiring
 /// editor-only identifier tables.
-pub(crate) fn expand_call(env: &dyn MacroEnv, doc: &Doc, call: &Place) -> Option<String> {
+pub(crate) fn expand_call(env: &dyn MacroEnv, doc: &Doc, call: &Place) -> Option<Expansion> {
     if doc.lang == "rust" {
         return None;
     }

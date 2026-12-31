@@ -1,9 +1,10 @@
-# CodeScope 1.7.2
+# CodeScope 1.8.0
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.8.0**: Call-graph evidence and analysis. Macro-expanded edges show `via MACRO` with the full expansion chain in the tooltip; filter callers/callees by file or folder, set a maximum depth, hide generated RTE/*_Cfg files, and export the loaded graph as Mermaid, Graphviz DOT or JSON. AUTOSAR Task, ISR, Alarm and Runnable roles are detected, cached and shown on graph nodes. Index cache diagnostics distinguish corrupt, unsupported, wrong-workspace, permission and size failures, persist skipped-file reasons and offer a primary rebuild card. Bookmarks 2.0 adds context re-anchoring after edits, grouping by file, search and JSON export/import. Unified card hierarchy and empty/loading/error states across diagnostics, bookmarks, reports and the graph workspace.
 - **1.7.2**: Call-graph macro expansion at call sites. A statement such as `SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1();` defined as `SuspendAllInterrupts()` now contributes the real function edge and incoming callers across files while keeping the macro node. Resolves object-like and function-like, nested and conditional macros from workspace headers.
 - **1.7.1**: Redesigned bookmarks and notes. Bookmarks now capture the exact cursor file, line and column instead of the call-graph center function, with a dedicated Bookmarks card showing the current cursor target, source line, inline note editing and precise jumps. Toggle a bookmark at the cursor with **Ctrl+Alt+B**; existing function bookmarks and notes are merged automatically. Improved AUTOSAR macro-wrapped function recognition for custom uppercase return-type wrappers, task/function-name wrappers and declarations, so the call graph tracks the real function across files.
 - **1.7.0**: Added Ctrl+Alt+L to toggle the locked call graph. Added workspace notes with editable text, per-function persistence, open, edit and delete actions.

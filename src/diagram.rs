@@ -3,7 +3,7 @@
 use crate::{
     app::{App, Panel},
     model::*,
-    source::Place,
+    source::{FunctionRole, Place},
 };
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -336,6 +336,14 @@ impl Drawing {
         } else if let Some(site) = sites.first() {
             if b.is_some_and(|n| n.is_macro) {
                 format!("#define · L{}", site.line)
+            } else if let Some(via) = b.and_then(|n| n.via.as_ref()) {
+                localized!(
+                    app.lang,
+                    "via {} · L{}",
+                    "经 {} · L{}",
+                    fit(&via.label(), 18),
+                    site.line
+                )
             } else if sites.len() > 1 {
                 localized!(
                     app.lang,
@@ -365,6 +373,14 @@ impl Drawing {
             format!("{}:{}", place.file(), place.line)
         } else {
             format!("{note} · L{}", place.line)
+        };
+        let detail = if let Some(role) = b
+            .map(|n| n.role)
+            .filter(|role| *role != FunctionRole::Normal)
+        {
+            format!("{} · {}", role.label(app.lang), detail)
+        } else {
+            detail
         };
         let pad = if pinned || chosen {
             12
@@ -433,12 +449,18 @@ impl Drawing {
         } else {
             format!("{}:{}", place.line, place.column)
         };
+        let via_detail = b.and_then(|n| n.via.as_ref()).map(|v| v.detail());
         self.spot(
             format!("go-{suffix}"),
             [x, y, w, title_h],
             &format!(
-                "{}  ·  {}:{position}  {note} {origin}",
-                place.name, place.path
+                "{}  ·  {}:{position}  {note} {origin}{}",
+                place.name,
+                place.path,
+                via_detail
+                    .as_deref()
+                    .map(|detail| format!("  via {detail}"))
+                    .unwrap_or_default()
             ),
         );
         let area = [x, bottom, right - x, foot_h];
@@ -458,14 +480,18 @@ impl Drawing {
                 area,
                 &localized!(
                     app.lang,
-                    "{} → {} · {} call site(s) · {}:{}:{}",
-                    "{} → {} · {} 处调用 · {}:{}:{}",
+                    "{} → {} · {} call site(s) · {}:{}:{}{}",
+                    "{} → {} · {} 处调用 · {}:{}:{}{}",
                     from.name,
                     to.name,
                     sites.len(),
                     site.path,
                     site.line,
-                    site.column
+                    site.column,
+                    via_detail
+                        .as_deref()
+                        .map(|detail| format!(" · via {detail}"))
+                        .unwrap_or_default()
                 ),
             );
         } else {

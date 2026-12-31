@@ -27,10 +27,50 @@ impl Place {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FunctionRole {
+    #[default]
+    Normal,
+    Task,
+    Isr,
+    Alarm,
+    Runnable,
+}
+impl FunctionRole {
+    pub fn label(self, lang: crate::locale::Lang) -> &'static str {
+        match self {
+            Self::Normal => lang.text("Function", "函数"),
+            Self::Task => lang.text("Task", "任务"),
+            Self::Isr => lang.text("ISR", "中断服务"),
+            Self::Alarm => lang.text("Alarm", "闹钟回调"),
+            Self::Runnable => lang.text("Runnable", "可运行实体"),
+        }
+    }
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Task => 1,
+            Self::Isr => 2,
+            Self::Alarm => 3,
+            Self::Runnable => 4,
+        }
+    }
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Task,
+            2 => Self::Isr,
+            3 => Self::Alarm,
+            4 => Self::Runnable,
+            _ => Self::Normal,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Function {
     pub place: Place,
     pub file_local: bool,
+    pub role: FunctionRole,
     pub start: usize,
     pub end: usize,
     pub calls: Vec<Place>,
@@ -426,10 +466,20 @@ impl Doc {
                                     node,
                                     masked.as_deref().unwrap_or(self.text.as_bytes()),
                                 );
+                            let role = if self.lang == "rust" {
+                                FunctionRole::Normal
+                            } else {
+                                crate::c_macros::function_role(
+                                    &self.text,
+                                    node.start_byte(),
+                                    name.start_byte(),
+                                )
+                            };
                             stack.push(self.functions.len());
                             self.functions.push(Function {
                                 place: self.place(name, editor),
                                 file_local,
+                                role,
                                 start: node.start_byte(),
                                 end: node.end_byte(),
                                 calls: vec![],

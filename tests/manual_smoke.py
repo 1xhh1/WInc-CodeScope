@@ -162,11 +162,12 @@ def tests(exe, base):
         file.write_bytes(bad)
         with session(exe,base,root) as h:
             panel(h,state,"索引无法读取")
+            assert "index-diagnostics" in h.screen and "index-rebuild" in h.screen
             quiet(h)
             assert file.read_bytes()==bad
     with session(exe,base,root) as h:
         panel(h,state,"索引无法读取")
-        h.rebuild()
+        h.click("index-rebuild")
         h.see({"Changed","App","Leaf"})
         h.scope("lib")
         h.rebuild()
