@@ -120,6 +120,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
         cycle.push_str("}\nvoid RunMeasurementTask(void) { ProcessSensorCycle(); }\n");
         cycle.push_str("#define SAMPLE_RATE 100\n#ifndef PLATFORM_EXTERNAL\n#if ENABLE_DIAG\ntypedef struct { int state; } SamplingConfig;\nstatic SamplingConfig diagSettings;\n#endif\n#endif\nstatic const int Capacity = 32;\n");
         cycle.push_str("static int Power_gIpaMonitor;\nstatic int Power_gIpaMonitorStartRx;\nstatic int Power_gIpaMonitorStartUs;\n");
+        cycle.push_str("void on_sample(void) {}\nvoid configure_callbacks(void) { register_callback(on_sample); handler = on_sample; }\n");
         std::fs::write(dir.join("sampling.c"), &cycle).unwrap();
         std::fs::write(dir.join("channel.c"), defs).unwrap();
     }
@@ -1171,6 +1172,12 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                         reader_frame!("report-tree");
                     }
                 }
+                send(&action("report-close"));
+                reader_frame!("symbol-sort");
+                send(&action("callbacks"));
+                let callbacks = reader_frame!("report-tree");
+                assert!(callbacks.contains("on_sample") && callbacks.contains("callback registration"));
+                save(&app, &format!("callbacks-{locale}"));
                 send(&action("report-close"));
                 reader_frame!("symbol-sort");
             }

@@ -594,6 +594,15 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
                 "查找光标符号的定义、读取和写入位置。",
             ),
         ));
+        tools.push(action(
+            "callbacks",
+            lang.text("Callback candidates", "回调候选"),
+            "icons/function.svg",
+            lang.text(
+                "Inspect function-pointer assignments and callback registrations.",
+                "检查函数指针赋值、回调注册和接口表候选。",
+            ),
+        ));
     }
     let f = &app.options;
     tools.push(tool(
@@ -691,6 +700,15 @@ fn analysis_entries(app: &App, out: &mut Vec<Value>) {
     let l = app.lang;
     let entries = vec![
         reference_button(app, false),
+        action(
+            "callbacks",
+            l.text("Callbacks", "回调候选"),
+            "icons/function.svg",
+            l.text(
+                "Inspect function-pointer and callback candidates.",
+                "检查函数指针和回调候选。",
+            ),
+        ),
         json!({"type":"button","id":"call-sites","text":l.text("Call sites","调用明细"),"icon":"icons/callees.svg","tooltip":l.text("Inspect each direct call in source order.","按源码行列查看中心函数的每一处直接调用。")}),
         json!({"type":"button","id":"call-path","text":l.text("Call path","调用路径"),"icon":"icons/next.svg","tooltip":l.text("Find the shortest static call path to a function.","查找到达目标函数的最短静态调用路径。")}),
         json!({"type":"button","id":"entry-points","text":l.text("Entry points","入口追踪"),"icon":"icons/callers.svg","tooltip":l.text("Trace callers back to candidate entry functions.","反向追踪没有上游调用者的候选入口。")}),
@@ -2346,6 +2364,16 @@ fn report(app: &App) -> Vec<Value> {
             );
         }
         out.push(json!({"type":"text","spans":meta}));
+    } else if r.callbacks {
+        out.push(hint(localized!(
+            l,
+            "{files} files · static callback candidates",
+            "已检查 {files} 个文件 · 静态回调候选"
+        )));
+        out.push(hint(l.text(
+            "Candidates are inferred from assignments, registrations and interface tables. Verify the runtime path.",
+            "候选来自函数指针赋值、回调注册和接口表，请结合运行时路径确认。",
+        )));
     } else if r.path {
         out.push(hint(localized!(
             l,
@@ -2434,7 +2462,18 @@ fn report(app: &App) -> Vec<Value> {
                 Step(n) => n.to_string(),
                 _ => l.text("Entry?", "可能入口").to_owned(),
             };
-            json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":p.detail(),"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
+            let detail = row.site.as_ref().map_or_else(
+                || p.detail(),
+                |site| localized!(
+                    l,
+                    "{}  ·  call L{}:{}",
+                    "{}  ·  调用 L{}:{}",
+                    p.detail(),
+                    site.line,
+                    site.column
+                ),
+            );
+            json!({"id":i.to_string(),"text":format!("{label}  ·  {}",p.name),"detail":detail,"tooltip":format!("{}:{}:{}",p.path,p.line,p.column)})
         }).collect();
         if !items.is_empty() {
             out.push(json!({"type":"tree","id":"report-tree","items":items}));
@@ -2470,31 +2509,51 @@ fn report(app: &App) -> Vec<Value> {
                 items.push(json!({"type":"text","spans":[{"text":file,"bold":true}]}));
                 items.push(json!({"type":"separator"}));
             }
-            let (label, color) = match row.access {
-                Call => (l.text("Call", "调用"), "ansi:cyan"),
-                Macro => (l.text("Macro", "宏"), "ansi:magenta"),
-                Unresolved => (l.text("Check", "待确认"), "ansi:yellow"),
-                Definition => (l.text("Definition", "定义"), "ansi:cyan"),
-                Read => (l.text("Read", "读取"), "ansi:blue"),
-                Write => (l.text("Write", "写入"), "ansi:yellow"),
-                Both => (l.text("Read + write", "读写"), "ansi:magenta"),
-                _ => (l.text("Check", "待确认"), "ansi:red"),
+            let (label, color) = if r.callbacks {
+                (l.text("Candidate", "推测候选"), "ansi:yellow")
+            } else {
+                match row.access {
+                    Call => (l.text("Call", "调用"), "ansi:cyan"),
+                    Macro => (l.text("Macro", "宏"), "ansi:magenta"),
+                    Unresolved => (l.text("Check", "待确认"), "ansi:yellow"),
+                    Definition => (l.text("Definition", "定义"), "ansi:cyan"),
+                    Read => (l.text("Read", "读取"), "ansi:blue"),
+                    Write => (l.text("Write", "写入"), "ansi:yellow"),
+                    Both => (l.text("Read + write", "读写"), "ansi:magenta"),
+                    _ => (l.text("Check", "待确认"), "ansi:red"),
+                }
             };
             let mut meta = vec![json!({"text":label,"fg":color,"bold":true})];
             if r.sites {
                 meta.push(json!({"text":format!("    {}",fit(&p.name,(width/8).saturating_sub(19).max(8))),"bold":true}));
             }
-            if let Some(name) = &row.function {
-                meta.push(json!({"text":format!("    {name}()")}));
+            let function = row.function.as_ref();
+            if let Some(function) = function {
+                meta.push(
+                    json!({"text":format!("    {}()", function.name),"fg":"ansi:cyan","bold":true}),
+                );
+            }
+            if let Some(site) = &row.site {
+                meta.push(json!({"text":format!("    {} · L{}:{}", l.text("call site", "调用点"), site.line, site.column),"dim":true}));
+            }
+            if r.callbacks && !row.evidence.is_empty() {
+                meta.push(json!({"text":format!("    {}", row.evidence),"dim":true}));
             }
             meta.push(json!({"text":format!("    L{}:{}",p.line,p.column),"dim":true}));
             let code = source_line::spans(&row.excerpt, &p.name, None, None);
+            let mut children = vec![
+                json!({"type":"text","spans":meta}),
+                json!({"type":"text","mono":true,"spans":code}),
+            ];
+            if function.is_some() {
+                children.push(json!({"type":"box","direction":"row","gap":4,"children":[
+                    {"type":"button","id":format!("reference-function-{}-{i}", r.stamp),"text":l.text("Function graph", "函数调用图"),"subtle":true},
+                    {"type":"button","id":format!("reference-entry-{}-{i}", r.stamp),"text":l.text("Entry chain", "入口链"),"subtle":true}
+                ]}));
+            }
             items.push(
                 json!({"type":"box","id":format!("reference-{}-{i}", r.stamp),
-                "click":true,"style":"flush","gap":2,"children":[
-                    {"type":"text","spans":meta},
-                    {"type":"text","mono":true,"spans":code}
-                ]}),
+                "click":true,"style":"flush","gap":2,"children":children}),
             );
         }
         groups.push(json!({"type":"box","style":"surface","gap":6,"children":items}));

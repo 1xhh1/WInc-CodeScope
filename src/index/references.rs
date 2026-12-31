@@ -20,7 +20,9 @@ pub enum Access {
 pub struct Row {
     pub place: Place,
     pub access: Access,
-    pub function: Option<String>,
+    pub function: Option<Place>,
+    pub site: Option<Place>,
+    pub evidence: String,
     pub excerpt: String,
 }
 impl Row {
@@ -29,6 +31,8 @@ impl Row {
             place,
             access,
             function: None,
+            site: None,
+            evidence: String::new(),
             excerpt: String::new(),
         }
     }
@@ -41,7 +45,7 @@ pub struct Report {
     pub examined: usize,
 }
 pub struct Job {
-    stop: Arc<AtomicBool>,
+    pub(crate) stop: Arc<AtomicBool>,
     pub rx: Receiver<Report>,
 }
 impl Drop for Job {
@@ -200,7 +204,7 @@ impl Target {
                 .iter()
                 .rev()
                 .find(|f| f.start <= a && a <= f.end)
-                .map(|f| f.place.name.clone());
+                .map(|f| f.place.clone());
             report.rows.push(row);
             if report.rows.len() >= 2048 {
                 report.partial = true;
@@ -317,7 +321,10 @@ mod tests {
         Target::at(&d, 1, 5).unwrap().collect(&d, &mut report);
         assert_eq!(report.rows.len(), 3);
         assert_eq!(report.rows[1].excerpt, short);
-        assert_eq!(report.rows[2].function.as_deref(), Some("run"));
+        assert_eq!(
+            report.rows[2].function.as_ref().map(|p| p.name.as_str()),
+            Some("run")
+        );
         assert!(report.rows[2].excerpt.contains("gPowerSem++"));
         assert!(report.rows[2].excerpt.chars().count() <= 122);
     }
@@ -377,14 +384,14 @@ fn trace(
     // being displayed. Enqueue a location once even with high fan-in.
     let mut seen = HashSet::from([(key(&origin.path), origin.line, origin.column)]);
     let mut result = Report::default();
-    let mut nodes = vec![(origin, None::<usize>, 1usize)];
+    let mut nodes = vec![(origin, None::<usize>, 1usize, None::<Place>)];
     while result.examined < nodes.len() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let i = result.examined;
         result.examined += 1;
-        let (p, _, depth) = &nodes[i];
+        let (p, _, depth, _) = &nodes[i];
         let depth = *depth;
         let found = !incoming && p.name == goal;
         let mut edges = if found {
@@ -399,19 +406,21 @@ fn trace(
             let mut route = Vec::with_capacity(depth);
             let mut at = Some(i);
             while let Some(j) = at {
-                route.push(nodes[j].0.clone());
+                route.push(j);
                 at = nodes[j].1;
             }
             if found {
                 route.reverse();
             }
-            for (step, place) in route.into_iter().enumerate() {
+            for (step, j) in route.into_iter().enumerate() {
                 let access = if incoming && step == 0 {
                     Access::Entry
                 } else {
                     Access::Step(step + 1)
                 };
-                result.rows.push(Row::new(place, access));
+                let mut row = Row::new(nodes[j].0.clone(), access);
+                row.site.clone_from(&nodes[j].3);
+                result.rows.push(row);
             }
             if found {
                 break;
@@ -439,7 +448,7 @@ fn trace(
                 break;
             }
             if seen.insert((key(&next.path), next.line, next.column)) {
-                nodes.push((next, Some(i), depth + 1));
+                nodes.push((next, Some(i), depth + 1, edge.sites.into_iter().next()));
             }
         }
     }

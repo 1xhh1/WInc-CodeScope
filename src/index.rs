@@ -3,6 +3,7 @@
 pub(crate) mod browse;
 pub(crate) mod c_library;
 mod cache;
+pub(crate) mod callbacks;
 mod catalog;
 pub mod conditions;
 pub mod references;

@@ -59,6 +59,22 @@ with tempfile.TemporaryDirectory() as tmp:
         h.jump(at(remote,1,15))
         h.click("report-close")
         h.take("winc/render",lambda _:h.graph)
+
+        h.click("references")
+        req = h.take("winc/getEditor")
+        h.send(id=req["id"], result=snapshot(1, main, "rpm"))
+        h.take("winc/render", lambda _: node(h,"report-tree"))
+        h.click("report-write")
+        h.take("winc/render", lambda _: node(h,"report-tree") and len(matches()) == 1)
+        entry_buttons = [
+            child for child in matches()[0]["children"][-1]["children"]
+            if child.get("id", "").startswith("reference-entry-")
+        ]
+        assert entry_buttons, "variable report row should expose an entry-chain action"
+        h.click(entry_buttons[0]["id"])
+        h.take("winc/render", lambda _: node(h,"report-tree"))
+        h.click("report-close")
+        h.take("winc/render", lambda _: h.graph)
         h.click("graph-options")
         h.take("winc/render",lambda _:node(h,"call-path"))
         h.click("call-path")
@@ -73,6 +89,33 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "可能入口" in h.screen
         print("PASS shortest path and entry points")
         print("PASS scope, cross-file read/write and reference navigation")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        callback_base = Path(tmp)
+        callback_root = callback_base / "callbacks"
+        callback_main = put(
+            callback_root,
+            "callbacks.c",
+            "void on_timer(void) {}\nvoid configure(void) { register_callback(on_timer); handler = on_timer; }\n",
+        )
+        put(
+            callback_root,
+            "interfaces.c",
+            "void on_open(void) {}\nvoid install(void) {\n  register_listener(\n    on_open);\n  const Ops ops = { .open = on_open };\n}\n",
+        )
+        state = snapshot(1, callback_main, "configure")
+        with session(Path(sys.argv[1]).resolve(), callback_base, callback_root) as h:
+            panel(h, state, "建立工程索引")
+            h.rebuild()
+            h.take("winc/render", lambda _: "configure" in h.screen)
+            h.click("callbacks")
+            h.take("winc/render", lambda _: node(h, "report-tree"))
+            assert "on_timer" in h.screen
+            assert "on_open" in h.screen
+            assert "interface table" in h.screen
+            assert "callback registration" in h.screen
+            assert "function pointer assignment" in h.screen
+            print("PASS project-wide callback registration and function-pointer candidates")
 
     code = "void Switch(){\n#if BOARD==1\n Fast();\n#else\n Slow();\n#endif\n}\n"
     main = put(root,"main.c",code)

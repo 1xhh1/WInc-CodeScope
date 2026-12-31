@@ -31,6 +31,7 @@ pub struct Research {
     pub title: String,
     pub path: bool,
     pub sites: bool,
+    pub callbacks: bool,
     pub page: usize,
     pub filter: RefFilter,
     pub due: Option<Instant>,
@@ -201,9 +202,29 @@ impl App {
             );
         }
     }
+    fn callbacks(&mut self) {
+        let Some(center) = self.graph.center.clone() else {
+            self.no_symbol();
+            return;
+        };
+        self.next += 1;
+        self.research = Research {
+            stamp: self.next,
+            title: center.name.clone(),
+            callbacks: true,
+            job: Some(crate::index::callbacks::start(
+                &self.index,
+                &self.docs,
+                center,
+            )),
+            due: Some(Instant::now() + Duration::from_millis(50)),
+            ..Default::default()
+        };
+    }
     pub(super) fn research_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
             "call-sites" => self.call_sites(),
+            "callbacks" => self.callbacks(),
             "call-path" | "entry-points" => {
                 let Some(origin) = self.graph.center.clone() else {
                     self.no_symbol();
@@ -261,6 +282,30 @@ impl App {
                     .and_then(|i: usize| self.research.result.rows.get(i))
                 {
                     self.open_hit(Hit::local(row.place.clone()));
+                }
+                return true;
+            }
+            _ if id.starts_with("reference-function-") || id.starts_with("reference-entry-") => {
+                let (action, rest) = id
+                    .split_once("-function-")
+                    .map(|(_, rest)| ("function", rest))
+                    .or_else(|| id.split_once("-entry-").map(|(_, rest)| ("entry", rest)))
+                    .unwrap_or(("", ""));
+                if let Some((stamp, index)) = rest.split_once('-')
+                    && stamp.parse().ok() == Some(self.research.stamp)
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some(row) = self.research.result.rows.get(index)
+                    && let Some(function) = if self.research.callbacks {
+                        Some(row.place.clone())
+                    } else {
+                        row.function.clone()
+                    }
+                {
+                    if action == "entry" {
+                        self.start_path(function, String::new());
+                    } else {
+                        self.open_hit(Hit::local(function));
+                    }
                 }
                 return true;
             }
