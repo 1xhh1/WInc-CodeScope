@@ -276,6 +276,13 @@ impl App {
         }
         Ok(())
     }
+    pub(super) fn bookmark_has_draft(&self) -> bool {
+        let saved = self
+            .bookmark_target
+            .as_ref()
+            .and_then(|t| self.project.bookmarks.iter().find(|b| b.place.same(t)));
+        self.bookmark_draft != saved.map_or("", |b| b.note.as_str())
+    }
     pub fn bookmark_busy(&self) -> bool {
         self.pending
             .values()
@@ -628,7 +635,7 @@ impl App {
                     self.bookmark_draft.clear();
                     self.changed_project();
                 } else {
-                    let note = if self.show_bookmarks
+                    let note = if self.task == Task::Bookmarks
                         && old_target.as_ref().is_some_and(|t| t.same(&place))
                     {
                         Self::clean_note(&self.bookmark_draft)
@@ -654,7 +661,15 @@ impl App {
             self.render();
             return;
         };
+        let sync = self
+            .bookmark_target
+            .as_ref()
+            .is_some_and(|t| t.same(&bookmark.place))
+            && self.bookmark_draft == bookmark.note;
         bookmark.note = Self::clean_note(&self.bookmark_edit_draft);
+        if sync {
+            self.bookmark_draft.clone_from(&bookmark.note);
+        }
         self.bookmark_edit_draft = bookmark.note.clone();
         self.bookmark_edit = None;
         self.changed_project();
@@ -662,16 +677,6 @@ impl App {
     }
     pub(super) fn bookmark_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
-            "tags" => {
-                self.show_bookmarks = !self.show_bookmarks;
-                if self.show_bookmarks {
-                    self.request_bookmark(BookmarkAction::Refresh);
-                } else {
-                    self.bookmark_edit = None;
-                }
-                self.render();
-                true
-            }
             "bookmark-refresh" => {
                 self.request_bookmark(BookmarkAction::Refresh);
                 true
@@ -681,7 +686,7 @@ impl App {
                 true
             }
             "bookmark" | "bookmark-toggle" => {
-                self.show_bookmarks = true;
+                self.switch_task(Task::Bookmarks);
                 self.request_bookmark(BookmarkAction::Toggle);
                 self.render();
                 true
@@ -771,7 +776,7 @@ impl App {
                     if let Some(saved) = self.project.bookmarks.get(i) {
                         self.bookmark_edit = Some(i);
                         self.bookmark_edit_draft = saved.note.clone();
-                        self.show_bookmarks = true;
+                        self.switch_task(Task::Bookmarks);
                         self.render();
                     }
                     return true;
@@ -782,7 +787,15 @@ impl App {
                     .and_then(|s| s.parse::<usize>().ok())
                 {
                     if i < self.project.bookmarks.len() {
-                        self.project.bookmarks.remove(i);
+                        let removed = self.project.bookmarks.remove(i);
+                        if self
+                            .bookmark_target
+                            .as_ref()
+                            .is_some_and(|t| t.same(&removed.place))
+                            && self.bookmark_draft == removed.note
+                        {
+                            self.bookmark_draft.clear();
+                        }
                         if let Some(edit) = self.bookmark_edit {
                             if edit == i {
                                 self.bookmark_edit = None;

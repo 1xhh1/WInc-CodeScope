@@ -253,13 +253,16 @@ impl App {
             self.send("winc/watchSelection", json!({"enabled":false}));
         }
     }
-    fn leave_reader(&mut self) {
+    pub(super) fn dismiss_reader(&mut self) {
         self.stop_outline();
         self.reader.mode = None;
         self.reader.invalidate();
         if self.reader.auto {
             self.context_preview();
         }
+    }
+    fn leave_reader(&mut self) {
+        self.dismiss_reader();
         self.render();
     }
     pub(super) fn reader_click(&mut self, id: &str, p: &Value) -> bool {

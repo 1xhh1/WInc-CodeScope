@@ -1,8 +1,10 @@
-# CodeScope 1.8.1
+# CodeScope 1.9.0
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
+
+- **1.9.0** Groups the panel into Calls, Analysis, Bookmarks and Project. Choose Trace in Calls to walk one branch at a time and return to any previous step.
 
 - **1.8.1**: Complete function and macro eye previews. Function previews now show the full definition up to its closing brace (bounded to 400 lines) in open editor buffers and unopened workspace files, including CRLF/LF-normalized host reads. Macro previews show only the `#define` definition with continuation lines and recognize `#if`/`#ifdef`/`#elif`/`#else`/`#endif` boundaries, adding an adjacent condition guard only when directly next to the definition and never pulling in unrelated code.
 - **1.8.0**: Call-graph evidence and analysis. Macro-expanded edges show `via MACRO` with the full expansion chain in the tooltip; filter callers/callees by file or folder, set a maximum depth, hide generated RTE/*_Cfg files, and export the loaded graph as Mermaid, Graphviz DOT or JSON. AUTOSAR Task, ISR, Alarm and Runnable roles are detected, cached and shown on graph nodes. Index cache diagnostics distinguish corrupt, unsupported, wrong-workspace, permission and size failures, persist skipped-file reasons and offer a primary rebuild card. Bookmarks 2.0 adds context re-anchoring after edits, grouping by file, search and JSON export/import. Unified card hierarchy and empty/loading/error states across diagnostics, bookmarks, reports and the graph workspace.
@@ -33,7 +35,7 @@ Version 0.3.8 shares indexed names and paths, streams cache writes and limits co
 
 **After upgrading from 0.3.x, rebuild each workspace index once** to include types, variables and constants. Functions in the old index remain searchable. You can use the file outline immediately. Searching, opening the panel and saving a file never trigger a workspace scan.
 
-1. Click **Project symbols** (magnifier). With an empty query it first lists symbols in the current file; type to search the whole project. Choose **Contains** and enter `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the graph. Selecting a function definition updates the graph unless you have locked its center.
+1. Click **Project symbols** (magnifier). With an empty query it first lists symbols in the current file; type to search the whole project. Choose **Contains** and enter `power cycle(` to find both `PowerCycle` and `CyclePower`. Click a result or press ↑ or ↓ in the search field to preview it. Press Enter or click **Open source** to jump. Press Esc in the field to return to the previous section. Selecting a function definition updates the graph unless you have locked its center.
 2. **File outline** follows the active buffer, including unsaved edits. Sort by line, name, function length or kind. Collapse groups in the kind view. `#if ×2` indicates two nested conditions. The outline and project search keep separate filters.
 3. Enable **Auto preview** and rest the caret on a function, variable or type. Local variables take precedence within their scope. Click the underlined type name if the type has a unique match. The eye inside the four corners toggles automatic previews. Choose a path and line in the preview to compare multiple matches without jumping. While project search is open, the selected result takes priority over cursor previews.
 
@@ -47,9 +49,9 @@ Use the four-corner button at the end of either toolbar to maximize the call gra
 
 Maximize the graph to fit more rows as the panel grows. Long names can wrap to two lines. Hover for the full identifier. Use the arrows beside a column heading to change pages. In a layered graph, each page repeats the parents of branches that continue from the previous page. The eye opens a scrollable preview above the graph. Close it to restore the space.
 
-The top row shows **Callers**, **Both**, **Callees**, **List** or **Graph**, **Refresh graph**, **Follow cursor** and **Lock** in that order. A back arrow appears when you can return to a previous function. Selected icons have a highlighted background and a small dot; an **On** line lists active modes for dark themes. Refresh reads the cursor once. Enable following for continuous updates. Click the pin to unlock a fixed graph.
+**Calls** opens the graph. Select **Trace** and choose a caller or callee to preview its definition. Use **Back** or select a name in the path to return. **Graph** or **List** restores your original view. The pin (Ctrl+Alt+L) holds the center while you visit other files. A filled eye marks the selected preview. The checked frame indicates automatic preview.
 
-After indexing, the database, folder, conditional code, history and help actions move below the graph. Hover over shortened names to see the full symbol and location.
+Open **Project** for symbols, outline, indexing, C/C++ macros, history, help and the installed edition. In narrow panels, **Inspect** and **Saved** are short labels for Analysis and Bookmarks.
 
 ## Go to variables, types and members
 
@@ -69,11 +71,11 @@ The file and line above the graph link to the center definition. Locking the gra
 
 **Collapse all** keeps the center and its direct callers and callees. **Expand all** follows every resolvable branch from the center using the current directions and filters. The 1–4 level preset controls the initial view. Expansion stops at recursion, with limits of 8 levels, 80 entries per group and 420 branches overall. Locked graphs keep their expanded paths during cross-file navigation and background condition checks. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
 
-**Call sites** lists direct calls in source order, including repeated calls. Click a snippet to jump to the original line and column. Close the report to return to the graph.
+**Call sites** lists direct calls in source order, including repeated calls. Click a snippet to open the call, or a resolved name to open its definition. A separate line identifies macro expansions. Close the report and choose Calls to return to the graph.
 
-Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. The labeled **Read/write**, **Call path** and **Entry points** buttons sit above the graph. Read/write is also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
+Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. Open **Analysis** for **Read/write**, **Call path**, **Entry points**, **Call sites** and **Callbacks**. Read/write is also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
 
-Open History to revisit functions. Open Bookmarks from the toolbar to bookmark the exact cursor position with an optional note. **Bookmark cursor** reads the current editor cursor and stores its file, line and column. The card shows the target, its source line and every saved bookmark; click a name or the open icon to jump back, use the edit icon for notes and the delete icon to remove one. **Ctrl+Alt+B** toggles a bookmark at the cursor. Each authorized workspace keeps up to 200 bookmarks, 160 visits, graph preferences and three profiles locally. Old function bookmarks and notes migrate automatically.
+Open History to revisit functions. Open the Bookmarks tab to bookmark the exact cursor position with an optional note. **Bookmark cursor** reads the current editor cursor and stores its file, line and column. The card shows the target, its source line and every saved bookmark; click a name or the open icon to jump back, use the edit icon for notes and the delete icon to remove one. **Ctrl+Alt+B** toggles a bookmark at the cursor. Each authorized workspace keeps up to 200 bookmarks, 160 visits, graph preferences and three profiles locally. Old function bookmarks and notes migrate automatically.
 
 ## Check conditional code
 

@@ -1152,7 +1152,11 @@ impl<'a> Search<'a> {
             .map(|expanded| crate::preproc::called_names(&expanded.text))
             .unwrap_or_default()
     }
-    fn function_vias(&self, path: &str, function: &Place) -> HashMap<(usize, usize, String), Via> {
+    pub(crate) fn function_vias(
+        &self,
+        path: &str,
+        function: &Place,
+    ) -> HashMap<(usize, usize, String), Via> {
         let mut out = HashMap::new();
         let disk;
         let doc = match by_path(self.docs, path) {

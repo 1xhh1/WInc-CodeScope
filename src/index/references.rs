@@ -23,6 +23,8 @@ pub struct Row {
     pub access: Access,
     pub function: Option<Place>,
     pub site: Option<Place>,
+    // The resolved definition may differ from the invocation token (a macro).
+    pub call_target: Option<Place>,
     pub evidence: String,
     pub excerpt: String,
 }
@@ -33,6 +35,7 @@ impl Row {
             access,
             function: None,
             site: None,
+            call_target: None,
             evidence: String::new(),
             excerpt: String::new(),
         }

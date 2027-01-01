@@ -388,7 +388,9 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             let (rect, _) = hits.next().unwrap_or_else(|| panic!("missing {id}"));
             assert!(hits.next().is_none());
             assert!(
-                (24.0..=30.).contains(&rect.w) && rect.h >= 24.,
+                (if id.starts_with("tab-") || matches!(id,"tags"|"trace") || id=="lock" && app.layout.plugin_panel.w>=584. {
+                    rect.w>=40.
+                } else { (24.0..=30.).contains(&rect.w) }) && rect.h >= 24.,
                 "Expected a compact icon for {id} {rect:?}"
             );
             assert!(
@@ -425,8 +427,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             settle_icons(&mut app);
             for id in [
                 "refresh",
-                "reindex",
-                "scope",
+                "tab-calls", "tab-analysis", "tags", "tab-project", "trace",
                 "live",
                 "branches",
                 "defines",
@@ -871,7 +872,7 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                     }
                 };
                 app.codescope_message(plugin, &body);
-                draw_ready(&mut app);
+                assert!(!body.contains("relationships"));
                 settle_icons(&mut app);
                 app.on_mouse_move(0., 0.);
                 paint(&mut app);
@@ -915,11 +916,33 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
                     }
                 };
                 app.codescope_message(plugin, &body);
-                draw_ready(&mut app);
+                assert!(!body.contains("relationships"));
                 settle_icons(&mut app);
                 app.on_mouse_move(0., 0.);
                 paint(&mut app);
                 save(&app, &format!("bookmark-saved-{locale}-{width}"));
+                // Keep a saved bookmark in view as the user narrows the dock.
+                for w in [256, width] {
+                    app.drag_plugin_panel(w as f32 + 24.);
+                    paint(&mut app);
+                    send(&notification("winc/pageResized", Json::object([
+                        ("page", text("explore")), ("width", Json::Number(f64::from(w))),
+                        ("height", Json::Number(content_height(&app).into())),
+                    ])));
+                    let body=rx.recv_timeout(limit).unwrap();
+                    assert!(body.contains("bookmarks-panel") && body.contains("bookmark-open-0"));
+                    app.codescope_message(plugin,&body);
+                    settle_icons(&mut app);
+                    paint(&mut app);
+                    for id in ["bookmark-refresh", "bookmark-import", "bookmark-export", "bookmark-save",
+                               "bookmark-remove", "bookmark-edit-0", "bookmark-delete-0"] {
+                        let rect=app.hits.plugin_page.iter().find(|(_,hit)| &*hit.id==id)
+                            .unwrap_or_else(||panic!("missing {id} at {w}")).0;
+                        assert!(rect.x>=app.layout.plugin_panel.x && rect.right()<=app.layout.plugin_panel.right()
+                            && rect.h>0. && rect.w>0., "clipped {id} at {w}");
+                    }
+                    if w==256 {save(&app,&format!("bookmark-saved-{locale}-256"));}
+                }
                 app.code_fake_sent(plugin);
                 let xy = button(&app, "tags");
                 click(&mut app, xy);
@@ -1247,11 +1270,18 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             assert_eq!(frame.contains("ConfigurePeripheralClock"), selection==2);
             save(&app,&format!("after-{label}-{locale}"));
         }
+        send(&press_named(&mut app,"tab-analysis"));
+        reader_frame!("call-sites");
+        save(&app,&format!("analysis-{locale}-624"));
         send(&press_named(&mut app,"call-sites"));
         let sites=reader_frame!("report-tree");
         assert!(sites.contains("StartChannelConversion") && sites.contains("reference-"));
+        assert!(app.hits.plugin_page.iter().any(|(r, h)|h.id.starts_with("reference-target-") && r.w>0. && r.h>0.),
+            "resolved call target should expose a definition link");
         save(&app,&format!("sites-{locale}-624"));
         send(&press_named(&mut app,"report-close"));
+        reader_frame!("call-sites");
+        send(&press_named(&mut app,"tab-calls"));
         reader_frame!("relationships");
         for (view, expected) in [("outline","symbol-sort"), ("symbols","symbol-tree")] {
             let xy=button(&app,view);
@@ -1550,6 +1580,73 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             save(&app,&format!("pin-{label}-{locale}"));
         }
         eprintln!("Pinned {locale}: clicked WriteRegister, verified editor location and both filtered renders, direct=5 full=8");
+        // The center and the open driver are in different editor buffers. Follow
+        // real page link hits and verify that no editor navigation is emitted.
+        send(&press_named(&mut app,"maximize-graph"));
+        reader_frame!("tab-project");
+        for (w,dark) in [(256,true),(336,false),(624,true)] {
+            app.palette=if dark {Arc::clone(&dark_palette)} else {Arc::clone(&light)};
+            send(&panel_size(&mut app,w,1040));
+            reader_frame!("relationships");
+            send(&press_named(&mut app,"tab-project"));
+            let project=reader_frame!("auto-index");
+            assert!(project.contains("sync-index") && project.contains("symbols")
+                && project.contains("history") && project.contains("defines"));
+            assert_eq!(project.contains("\"id\":\"tint\""),zh);
+            save(&app,&format!("project-{locale}-{w}"));
+            send(&press_named(&mut app,"tab-analysis"));
+            let analysis=reader_frame!("call-path");
+            assert!(analysis.contains("call-sites") && analysis.contains("entry-points")
+                && analysis.contains("callbacks") && analysis.contains("references"));
+            save(&app,&format!("analysis-{locale}-{w}"));
+            send(&press_named(&mut app,"tab-calls"));
+            reader_frame!("relationships");
+            send(&press_named(&mut app,"trace"));
+            let root=reader_frame!("trace-next");
+            assert!(!root.contains("relationships") && root.contains("ControlMode") && root.contains("control.c"));
+            let first_hit=|app:&App,prefix:&str| {
+                app.hits.plugin_page.iter().find(|(r,h)|h.id.starts_with(prefix) && r.w>0. && r.h>0.)
+                    .unwrap_or_else(||panic!("missing {prefix} in {locale} at {w}")).1.id.to_string()
+            };
+            let first=first_hit(&app,"step-");
+            send(&press_named(&mut app,&first));
+            let mid=reader_frame!("trace-next");
+            assert!(mid.contains("ApplyPins") && mid.contains("ConfigurePin") && mid.contains("driver.c"));
+            let second=first_hit(&app,"step-");
+            send(&press_named(&mut app,&second));
+            let deep=reader_frame!("trace-next");
+            for key in ["control.c","driver.c","ConfigurePin","WriteRegister","preview-site-","return-"] {
+                assert!(deep.contains(key),"missing {key} at {w}");
+            }
+            save(&app,&format!("trace-{locale}-{w}"));
+            send(&switch_site(&mut app));
+            let site=reader_frame!("trace-next");
+            assert!(site.contains(if zh {"调用点 1/1"} else {"Call site 1/1"}));
+            let back=first_hit(&app,"return-");
+            send(&press_named(&mut app,&back));
+            let previous=reader_frame!("trace-next");
+            // The complete preview may contain a neighbouring function's name.
+            // Inspect the actual preview heading and the path length.
+            assert!(previous.contains(r#""id":"preview-symbol","text":"ApplyPins""#));
+            assert_eq!(previous.matches(r#""id":"hop-"#).count(),2);
+            assert!(previous.contains("ConfigurePin"));
+            let home=first_hit(&app,"hop-");
+            send(&press_named(&mut app,&home));
+            let reset=reader_frame!("trace-next");
+            assert!(!reset.contains("return-") && reset.contains("WakeRadio"));
+            assert_eq!(reset.matches(r#""id":"hop-"#).count(),1);
+            assert!(reset.contains(r#""id":"preview-symbol","text":"ControlMode""#));
+            send(&press_named(&mut app,"close"));
+            let empty=reader_frame!("trace-next");
+            assert!(!empty.contains("preview-symbol"));
+            send(&press_named(&mut app,"trace"));
+            let graph=reader_frame!("relationships");
+            assert!(graph.contains("control.c") && graph.contains("ApplyPins") && graph.contains("ConfigurePin"));
+            // The narrow paginated graph need not show both distant leaves.
+            if w==624 {assert!(graph.contains("WriteRegister") && graph.contains("StartClock"));}
+            assert_eq!(app.editor.active().unwrap().selection.head,pinned_driver.find("WriteRegister(void)").unwrap());
+            eprintln!("Verified navigation and trace {locale} {w}, two hops, site, back, root, pinned graph");
+        }
         // Optional larger fixture for capturing real in-progress frames, isolated
         // from the small graph whose exact positions are asserted above.
         if zh && std::env::var_os("CODESCOPE_CAPTURE_PROGRESS").is_some() {
@@ -2224,6 +2321,16 @@ fn codescope_press(app: &mut App, shortcut: &str) {
             KeyCode::KeyL,
             ModifiersState::CONTROL | ModifiersState::ALT,
         ),
+        "ctrl+alt+b" => (
+            Key::Character("b".into()),
+            KeyCode::KeyB,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        ),
+        "ctrl+alt+d" => (
+            Key::Character("d".into()),
+            KeyCode::KeyD,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+        ),
         _ => panic!("unhandled key"),
     };
     let physical = PhysicalKey::Code(code);
@@ -2311,6 +2418,13 @@ fn codescope_040_shortcuts() {
         .find(|message| message.contains("winc/action") && message.contains("\"lock\""))
         .expect("Ctrl+Alt+L should send the lock action to CodeScope");
     assert!(lock_action.contains("\"action\":\"lock\""));
+    for (shortcut, expected) in [("ctrl+alt+b", "bookmark"), ("ctrl+alt+d", "definition")] {
+        codescope_press(&mut app, shortcut);
+        let actions = app.code_fake_sent("lh.codescope");
+        assert!(actions.iter().any(|m| m.contains("winc/action")
+            && m.contains(&format!(r#""action":"{expected}""#))), "{shortcut}: {actions:?}");
+        eprintln!("Verified {shortcut} -> {expected} in C editor");
+    }
     assert!(
         button.w > 0. && button.w <= 40.,
         "Expected an icon-only button, got {button:?}"
@@ -2339,6 +2453,10 @@ fn codescope_040_shortcuts() {
         let menu = &app.popup().unwrap().levels[0];
         assert!(!menu.rows.iter().any(|row| matches!(row, PopupRow::Item {label,..}
             if matches!(label.title.as_str(), "Collapse all" | "Expand all"))));
+        for title in ["Toggle Bookmark at Cursor", "Go to Definition"] {
+            assert!(menu.rows.iter().any(|row| matches!(row, PopupRow::Item { label, enabled: true, .. }
+                if label.title.contains("CodeScope") && label.title.contains(title))), "missing {title}");
+        }
         let entries: Vec<_> = menu
             .rows
             .iter()

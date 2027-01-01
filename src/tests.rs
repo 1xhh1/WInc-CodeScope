@@ -538,7 +538,7 @@ fn bookmarks_capture_exact_cursor_position_and_keep_notes() {
         "selections":[{"start":{"line":3,"column":7},"end":{"line":3,"column":7}}]
     });
     a.receive(&json!({"id":req,"result":editor}));
-    assert!(a.show_bookmarks);
+    assert_eq!(a.task, crate::app::Task::Bookmarks);
     let target = a.bookmark_target.clone().unwrap();
     assert_eq!(
         (
@@ -557,6 +557,10 @@ fn bookmarks_capture_exact_cursor_position_and_keep_notes() {
         "winc/input",
         json!({"page":"explore","id":"bookmark-note","value":"inspect loop counter"}),
     ));
+    click(&mut a, "tab-analysis");
+    click(&mut a, "tags");
+    assert!(!a.bookmark_busy());
+    assert_eq!(a.bookmark_draft, "inspect loop counter");
     click(&mut a, "bookmark-save");
     let req = query(&a, "winc/getEditor");
     a.receive(&json!({"id":req,"result":editor}));
@@ -574,11 +578,17 @@ fn bookmarks_capture_exact_cursor_position_and_keep_notes() {
         "winc/input",
         json!({"page":"explore","id":"bookmark-edit-text","value":"updated note"}),
     ));
+    click(&mut a, "tab-project");
+    click(&mut a, "tags");
+    assert!(!a.bookmark_busy());
+    assert_eq!(a.bookmark_edit, Some(0));
+    assert_eq!(a.bookmark_edit_draft, "updated note");
     a.receive(&event(
         "winc/submit",
         json!({"page":"explore","id":"bookmark-edit-text","value":"submitted note"}),
     ));
     assert_eq!(a.project.bookmarks[0].note, "submitted note");
+    assert_eq!(a.bookmark_draft, "submitted note");
     click(&mut a, "bookmark-open-0");
     let jump = a
         .outbox
@@ -1102,20 +1112,21 @@ fn panel_actions_have_labels_and_visible_states_in_both_languages() {
                 let id = node["id"].as_str().unwrap();
                 assert!(result.insert(id, node).is_none(), "duplicate {id}");
                 assert!(!node["text"].as_str().unwrap().trim().is_empty());
-                if ![
-                    "references",
-                    "preview-references",
-                    "auto-preview",
-                    "call-sites",
-                    "call-path",
-                    "entry-points",
-                ]
-                .contains(&id)
-                {
-                    assert_eq!(node["compact"], true, "expected an icon for {id}");
+                let tab = id.starts_with("tab-") || id == "tags";
+                if tab {
+                    assert_eq!(node["primary"], id == "tab-calls");
+                } else {
+                    assert_ne!(node["primary"], true, "{id} primary");
                 }
-                assert_ne!(node["primary"], true, "{id} primary");
+                if !tab && !matches!(id, "trace" | "reindex" | "lock" | "auto-preview") {
+                    assert_eq!(node["compact"], true, "expected an icon for {id}");
+                } else if !matches!(id, "lock" | "auto-preview") {
+                    assert_eq!(node["compact"], false, "expected a label for {id}");
+                }
                 assert!(!node["tooltip"].as_str().unwrap().is_empty());
+                if tab && node["icon"].is_null() {
+                    continue;
+                }
                 let glyph = node["icon"].as_str().unwrap();
                 assert!(
                     glyph.starts_with("winc:")
@@ -1152,7 +1163,7 @@ fn panel_actions_have_labels_and_visible_states_in_both_languages() {
                 "help", "history", "tags",
             ] {
                 let b = map[id];
-                assert!(b["icon"].is_string(), "{id}");
+                assert!(b["icon"].is_string() || id == "tags" && width < 420, "{id}");
                 assert!(!b["tooltip"].as_str().unwrap().is_empty(), "{id}");
             }
             for id in ["both", "incoming", "outgoing"] {
@@ -3470,7 +3481,7 @@ fn bookmarks_reanchor_search_and_transfer_json() {
     assert_eq!(a.project.bookmarks[0].place.column, 5);
     assert!(a.project.bookmarks[0].moved);
     assert_eq!(a.project.bookmarks[0].anchor, "value++;");
-    a.show_bookmarks = true;
+    a.task = crate::app::Task::Bookmarks;
     a.receive(&event(
         "winc/input",
         json!({"page":"explore","id":"bookmark-search","value":"missing"}),
@@ -3667,4 +3678,341 @@ fn cache_diagnostics_distinguish_corrupt_and_wrong_workspace() {
     );
     assert!(index.issue_detail().unwrap().contains("工作区"));
     std::fs::remove_dir_all(base).unwrap();
+}
+
+mod workspace_ui {
+    use super::*;
+    use crate::app::{Panel, Task};
+
+    fn screen(a: &App) -> String {
+        serde_json::to_string(&crate::ui::render(a)).unwrap()
+    }
+
+    fn press(a: &mut App, id: &str) {
+        let view = screen(a);
+        assert!(
+            view.contains(&format!("\"id\":\"{id}\"")),
+            "unreachable {id}"
+        );
+        click(a, id);
+    }
+
+    fn step(a: &mut App, i: usize) {
+        press(a, &format!("step-{}-{i}", a.epoch));
+    }
+
+    #[test]
+    fn four_tabs_route_tools_and_restore_selection_in_both_locales() {
+        for locale in ["zh-CN", "en-US"] {
+            for width in [256, 336, 448, 624] {
+                let mut a = preview_fixture();
+                a.lang = crate::locale::Lang::from_tag(locale);
+                a.width = width;
+                a.index.root = Some("D:/work".into());
+                a.index.authorized = true;
+                let branch = a.graph.roots[1][0];
+                eye(&mut a, branch);
+                let diagram = current_diagram(&a);
+                for (tab, task, controls) in [
+                    (
+                        "tab-analysis",
+                        Task::Analysis,
+                        vec![
+                            "references",
+                            "callbacks",
+                            "call-sites",
+                            "call-path",
+                            "entry-points",
+                            "preview-references",
+                        ],
+                    ),
+                    (
+                        "tags",
+                        Task::Bookmarks,
+                        vec![
+                            "bookmark-refresh",
+                            "bookmark-note",
+                            "bookmark-save",
+                            "bookmark-import",
+                            "bookmark-export",
+                            "bookmark-search",
+                        ],
+                    ),
+                    (
+                        "tab-project",
+                        Task::Project,
+                        vec![
+                            "symbols", "outline", "scope", "reindex", "branches", "defines",
+                            "history", "marks", "semantic", "help", "follow",
+                        ],
+                    ),
+                    (
+                        "tab-calls",
+                        Task::Calls,
+                        vec![
+                            "trace",
+                            "graph-options",
+                            "maximize-graph",
+                            "maximize-details",
+                            "layout",
+                            "auto-preview",
+                            "lock",
+                            "preview-symbol",
+                        ],
+                    ),
+                ] {
+                    press(&mut a, tab);
+                    assert_eq!(a.task, task);
+                    let view = screen(&a);
+                    for id in controls {
+                        assert!(
+                            view.contains(&format!("\"id\":\"{id}\"")),
+                            "{tab} missing {id}"
+                        );
+                    }
+                    assert_eq!(
+                        view.matches("\"primary\":true").count(),
+                        if task == Task::Bookmarks { 2 } else { 1 }
+                    );
+                    assert_eq!(
+                        view.contains("\"id\":\"relationships\""),
+                        task == Task::Calls
+                    );
+                    assert!(a.locked && a.previewing(Some(branch)));
+                }
+                assert_eq!(current_diagram(&a), diagram);
+                press(&mut a, "tab-project");
+                press(&mut a, "symbols");
+                assert!(a.reader.visible());
+                press(&mut a, "tab-analysis");
+                assert!(!a.reader.visible());
+                press(&mut a, "call-sites");
+                assert!(screen(&a).contains("report-tree"));
+                press(&mut a, "report-close");
+                assert_eq!(a.task, Task::Analysis);
+                press(&mut a, "tab-calls");
+                assert!(a.graph.nodes[branch].expanded);
+            }
+        }
+    }
+
+    #[test]
+    fn trace_walks_unexpanded_branches_and_returns_without_moving_editor_or_tree() {
+        let mut a = preview_fixture();
+        click(&mut a, "graph-apply"); // new, completely unloaded graph
+        let first = a.graph.roots[1][0];
+        assert!(!a.graph.nodes[first].loaded);
+        let cursor = a.active;
+        let history = a.trail.past.clone();
+        let epoch = a.epoch;
+        press(&mut a, "trace");
+        assert!(a.previewing(None));
+        step(&mut a, first);
+        let shared = a.graph.nodes[first].children[0];
+        assert!(a.previewing(Some(first)));
+        assert!(!a.graph.nodes[first].expanded);
+        step(&mut a, shared);
+        assert_eq!(a.trace_path(), [first, shared]);
+        assert!(a.previewing(Some(shared)));
+        let recursive = a.graph.nodes[shared].children[0];
+        assert!(a.graph.nodes[recursive].looped);
+        assert!(!screen(&a).contains(&format!("step-{epoch}-{recursive}")));
+        click(&mut a, &format!("step-{epoch}-{recursive}"));
+        assert_eq!(a.trace_path(), [first, shared]);
+        for expected in [Some(0), Some(1), None] {
+            let toggle = format!("preview-site-{}", a.preview_id);
+            press(&mut a, &toggle);
+            assert_eq!(a.preview_sites(), Some((shared, expected)));
+        }
+        press(&mut a, "tab-project");
+        press(&mut a, "tab-calls");
+        assert_eq!(a.trace_path(), [first, shared]);
+        press(&mut a, &format!("return-{epoch}-1"));
+        assert!(a.previewing(Some(first)));
+        press(&mut a, &format!("hop-{epoch}-0"));
+        assert!(a.trace_path().is_empty() && a.previewing(None));
+        press(&mut a, "trace");
+        assert!(!a.trace.active && a.locked);
+        assert_eq!(a.active, cursor);
+        assert_eq!(a.trail.past, history);
+        assert_eq!(a.epoch, epoch);
+        assert!(a.graph.nodes.iter().all(|b| !b.expanded));
+        assert!(a.outbox.iter().all(|msg| msg["method"] != "winc/openFile"));
+    }
+
+    #[test]
+    fn trace_rebinds_after_filter_refresh_and_drops_removed_edges_and_stale_clicks() {
+        use std::time::{Duration, Instant};
+        let mut a = App::default();
+        a.opened = true;
+        a.docs.insert(1,Doc::new("D:/work/main.c","c",
+            "void Root(){\n#if 0\n Disabled();\n#endif\n Mid();\n}\nvoid Disabled(){}\nvoid Mid(){ Leaf(); }\nvoid Leaf(){}".into(),1));
+        a.active = Some((1, 1, 6));
+        a.refresh();
+        press(&mut a, "lock");
+        press(&mut a, "trace");
+        let old = a.epoch;
+        let mid = a.graph.roots[1][1];
+        step(&mut a, mid);
+        let leaf = a.graph.nodes[mid].children[0];
+        step(&mut a, leaf);
+        assert!(a.previewing(Some(leaf)));
+        press(&mut a, "branches");
+        press(&mut a, "profile-link");
+        let end = Instant::now() + Duration::from_secs(4);
+        while a.profiles.due.is_some() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+            a.tick();
+        }
+        assert!(a.epoch > old);
+        assert_eq!(a.trace_path().len(), 2);
+        assert_eq!(a.preview.as_ref().unwrap().hit.place.name, "Leaf");
+        assert!(a.previewing(a.trace_path().last().copied()));
+        click(&mut a, &format!("hop-{old}-0"));
+        assert_eq!(a.trace_path().len(), 2);
+        press(&mut a, "graph-options");
+        press(&mut a, "graph-depth");
+        assert_eq!(a.trace_path().len(), 1);
+        // The #if inspector still displays the original source, including Leaf.
+        // Only the call path, next hops and preview obey the depth limit.
+        let nodes = crate::ui::render(&a);
+        for id in ["trace-path", "trace-next"] {
+            let area = nodes.iter().find(|v| v["id"] == id).unwrap();
+            assert!(!area.to_string().contains("Leaf"));
+        }
+        assert!(a.preview.is_none());
+        a.options.exclude = "Mid".into();
+        press(&mut a, "graph-apply");
+        assert!(a.trace_path().is_empty() && a.locked && a.preview.is_none());
+        press(&mut a, "graph-file");
+        assert!(!screen(&a).contains("center-file"));
+        press(&mut a, "trace");
+        assert!(!screen(&a).contains("center-file"));
+    }
+
+    #[test]
+    fn trace_handles_upstream_direction_changes_and_exclusive_layouts() {
+        let mut a = preview_fixture();
+        press(&mut a, "incoming");
+        press(&mut a, "layout");
+        press(&mut a, "trace");
+        let caller = a.graph.roots[0][0];
+        step(&mut a, caller);
+        assert_eq!(a.trace_path(), [caller]);
+        assert!(a.previewing(Some(caller)));
+        press(&mut a, "maximize-details");
+        assert_eq!(a.panel, Panel::Details);
+        assert!(screen(&a).contains("preview-symbol"));
+        press(&mut a, "maximize-details");
+        press(&mut a, "maximize-graph");
+        assert!(screen(&a).contains("trace-path") && a.previewing(Some(caller)));
+        press(&mut a, "outgoing");
+        assert!(a.trace_path().is_empty() && !a.previewing(Some(caller)));
+        press(&mut a, "trace");
+        assert!(screen(&a).contains("\"id\":\"calls\""));
+        press(&mut a, "layout");
+        assert!(screen(&a).contains("relationships"));
+    }
+
+    #[test]
+    fn tab_change_discards_late_reports_and_keeps_host_specific_controls() {
+        let mut a = preview_fixture();
+        press(&mut a, "tab-analysis");
+        press(&mut a, "call-path");
+        let request = query(&a, "winc/showInput");
+        press(&mut a, "tab-project");
+        a.receive(&json!({"id":request,"result":{"value":"Shared"}}));
+        assert_eq!(a.task, Task::Project);
+        assert!(a.research.title.is_empty());
+        assert!(!screen(&a).contains("\"id\":\"tint\""));
+        a.editor_colors = true;
+        a.subscribed = false;
+        let view = screen(&a);
+        assert!(view.contains("\"id\":\"tint\""));
+        assert!(!view.contains("\"id\":\"marks\"") && !view.contains("\"id\":\"semantic\""));
+        press(&mut a, "tab-calls");
+        press(&mut a, "graph-options");
+        let graph = screen(&a);
+        for key in [
+            "graph-levels",
+            "graph-depth",
+            "graph-generated",
+            "graph-resolved",
+            "graph-macros",
+            "graph-file",
+            "graph-clear",
+            "graph-unique",
+            "graph-export-json",
+            "graph-export-dot",
+            "graph-export-mermaid",
+            "collapse-all",
+            "expand-all",
+        ] {
+            assert!(graph.contains(&format!("\"id\":\"{key}\"")));
+        }
+    }
+
+    #[test]
+    fn mixed_wrapper_and_direct_calls_keep_separate_sources_and_targets() {
+        let mut a = App::default();
+        a.opened = true;
+        a.docs.insert(
+            1,
+            Doc::new(
+                "D:/work/wrapper.c",
+                "c",
+                "#define WRAP() End()\nvoid End(){}\nvoid Run(){ WRAP(); End(); }".into(),
+                1,
+            ),
+        );
+        a.active = Some((1, 3, 6));
+        a.refresh();
+        press(&mut a, "tab-analysis");
+        press(&mut a, "call-sites");
+        assert!(!a.research.result.partial);
+        let rows: Vec<_> = a
+            .research
+            .result
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.call_target.as_ref().is_some_and(|t| t.name == "End"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.place.name, "WRAP");
+        assert!(rows[0].1.evidence.contains("WRAP") && rows[0].1.evidence.contains("End"));
+        assert_eq!(rows[1].1.place.name, "End");
+        assert!(rows[1].1.evidence.is_empty());
+        let target = format!("reference-target-{}-{}", a.research.stamp, rows[0].0);
+        assert!(screen(&a).contains(&target));
+        press(&mut a, "tab-calls");
+        click(&mut a, &target);
+        assert!(a.outbox.iter().all(|msg| msg["method"] != "winc/openFile"));
+    }
+
+    #[test]
+    fn index_actions_follow_permissions_and_folder_entry_is_unique() {
+        let mut a = preview_fixture();
+        a.index.root = Some("D:/work".into());
+        a.index.complete = true;
+        for tab in ["tab-project", "tab-calls"] {
+            press(&mut a, tab);
+            a.index.authorized = false;
+            a.index.waiting = true;
+            let view = screen(&a);
+            for key in ["retry", "scope", "reindex", "index-rebuild"] {
+                assert!(!view.contains(&format!("\"id\":\"{key}\"")));
+            }
+            a.index.waiting = false;
+            a.index.denied = true;
+            assert!(screen(&a).contains("\"id\":\"retry\""));
+            a.index.denied = false;
+            a.index.authorized = true;
+            a.index.failed = true;
+            let view = screen(&a);
+            assert_eq!(view.matches("\"id\":\"scope\"").count(), 1);
+            assert!(view.contains("\"id\":\"index-rebuild\""));
+        }
+    }
 }

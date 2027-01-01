@@ -83,6 +83,9 @@ impl App {
         }
         self.restore.clear();
         self.graph.expanding = None;
+        if !open {
+            self.trace.reset_path();
+        }
         self.graph.expansion = if open {
             Expansion::All
         } else {

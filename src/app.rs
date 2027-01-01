@@ -11,8 +11,10 @@ mod navigation;
 mod profiles;
 mod project;
 mod reader;
+mod workspace_ui;
 pub use profiles::Profiles;
 pub use project::{Bookmark, Project};
+pub use workspace_ui::{Task, Trace};
 mod research;
 pub use navigation::GraphOptions;
 pub use reader::{FILTERS, Reader, View};
@@ -151,7 +153,8 @@ pub struct App {
     pub show_help: bool,
     pub show_marks: bool,
     pub show_trail: bool,
-    pub show_bookmarks: bool,
+    pub task: Task,
+    pub trace: Trace,
     pub bookmark_draft: String,
     pub bookmark_target: Option<Place>,
     pub bookmark_edit: Option<usize>,
@@ -242,6 +245,7 @@ impl App {
     }
     pub fn render(&mut self) {
         if self.opened {
+            self.reconcile_trace();
             // A removed/hidden path must not leave an orphaned preview. Wait
             // for the final expansion batch before deciding it disappeared.
             if !self.loading
@@ -291,7 +295,8 @@ impl App {
         self.subscribed = false;
         self.live = false;
         self.once = false;
-        self.show_bookmarks = false;
+        self.task = Task::Calls;
+        self.trace = Trace::default();
         self.bookmark_draft.clear();
         self.bookmark_target = None;
         self.bookmark_edit = None;
@@ -725,7 +730,7 @@ impl App {
             }
             "winc/action" if p["action"] == "lock" => self.toggle_lock(),
             "winc/action" if p["action"] == "bookmark" => {
-                self.show_bookmarks = true;
+                self.switch_task(Task::Bookmarks);
                 self.authorize();
                 self.request_bookmark(BookmarkAction::Toggle);
                 self.render();
@@ -790,6 +795,15 @@ impl App {
         self.index_refresh_pending = false;
         self.epoch += 1;
         self.profiles.unknown = false;
+        if self
+            .graph
+            .center
+            .as_ref()
+            .zip(center.as_ref())
+            .is_none_or(|(a, b)| !a.same(b))
+        {
+            self.trace.reset_path();
+        }
         self.graph = Graph {
             center: center.clone(),
             ..Graph::default()
@@ -1886,6 +1900,11 @@ impl App {
         if self.focus.is_some_and(|focus| focus != *dir) {
             return None;
         }
+        let trace = if self.trace.active {
+            self.trace_path()
+        } else {
+            Vec::new()
+        };
         let mut children: &[usize] = &self.graph.roots[dir.slot()];
         let mut found = None;
         for p in path.iter().rev() {
@@ -1894,7 +1913,7 @@ impl App {
                 .find(|&&i| self.graph.nodes[i].hit.place.same(p))?;
             let node = &self.graph.nodes[i];
             found = Some(i);
-            children = if node.expanded {
+            children = if node.expanded || trace.contains(&i) {
                 &node.children
             } else {
                 &[][..]
@@ -2181,7 +2200,7 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.bookmark_click(id, p) {
+        if self.workspace_click(id) || self.bookmark_click(id, p) {
             return;
         }
         if matches!(
@@ -2337,7 +2356,7 @@ impl App {
                 } else {
                     Panel::Details
                 };
-                self.graph_preview = false;
+                self.graph_preview = self.trace.active && self.preview.is_some();
                 if target == Panel::Details
                     && self.panel != target
                     && self.preview.is_none()

@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 import tempfile
-from index_smoke import put,snapshot,at,names,names
+from index_smoke import put,snapshot,at,names
 from manual_smoke import session,panel
 from reader_smoke import node
 
@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory() as tmp:
         h.see({"Run","Sample","Done"})
         h.click("graph-clear")
         h.see({"Run","Sample"})
+        h.click("tab-analysis")
+        h.take("winc/render",lambda _:node(h,"call-sites"))
         h.click("call-sites")
         h.take("winc/render", lambda _: node(h,"report-tree"))
         sites=node(h,"report-tree")["children"][0]["children"][0]["children"]
@@ -38,6 +40,8 @@ with tempfile.TemporaryDirectory() as tmp:
         h.click(target["id"])
         h.jump(at(main,2,main.read_text().splitlines()[1].index("Sample")+1))
         h.click("report-close")
+        h.take("winc/render",lambda _:node(h,"call-sites"))
+        h.click("tab-calls")
         h.see({"Run","Sample"})
         h.click("references")
         req=h.take("winc/getEditor")
@@ -75,7 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
         h.take("winc/render", lambda _: node(h,"report-tree"))
         h.click("report-close")
         h.take("winc/render", lambda _: h.graph)
-        h.click("graph-options")
+        h.click("tab-analysis")
         h.take("winc/render",lambda _:node(h,"call-path"))
         h.click("call-path")
         req=h.take("winc/showInput")
@@ -83,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
         h.take("winc/render",lambda _:node(h,"report-tree"))
         assert [x["text"].split()[-1] for x in node(h,"report-tree")["items"]]==["Run","Sample","Done"]
         h.click("report-close")
-        h.take("winc/render",lambda _:h.graph)
+        h.take("winc/render",lambda _:node(h,"entry-points"))
         h.click("entry-points")
         h.take("winc/render",lambda _:node(h,"report-tree"))
         assert "可能入口" in h.screen
@@ -108,6 +112,8 @@ with tempfile.TemporaryDirectory() as tmp:
             panel(h, state, "建立工程索引")
             h.rebuild()
             h.take("winc/render", lambda _: "configure" in h.screen)
+            h.click("tab-analysis")
+            h.take("winc/render",lambda _:node(h,"callbacks"))
             h.click("callbacks")
             h.take("winc/render", lambda _: node(h, "report-tree"))
             assert "on_timer" in h.screen
@@ -179,6 +185,10 @@ with tempfile.TemporaryDirectory() as tmp:
         h.send(id=read["id"], result={"text": exported})
         h.take("winc/notify")
         h.take("winc/render", lambda _: node(h,"bookmark-open-0"))
+        h.click("tab-calls")
+        h.take("winc/render", lambda _: h.graph is not None)
+        h.click("graph-options")
+        h.take("winc/render", lambda _: node(h,"graph-file"))
         h.click("graph-file")
         h.take("winc/render",lambda _: not node(h,"center-file"))
     put(root,"main.c","\n\n"+code)
@@ -190,9 +200,17 @@ with tempfile.TemporaryDirectory() as tmp:
         h.send(id=req["id"], result=state)
         h.take("winc/render", lambda _: node(h,"bookmark-open-0") and "check fast branch" in h.screen)
         assert not node(h,"center-file")
+        h.click("tab-calls")
+        h.take("winc/render", lambda _: h.graph is not None)
+        h.click("graph-options")
+        h.take("winc/render", lambda _: node(h,"graph-file"))
         h.click("graph-file")
         h.take("winc/render",lambda _:node(h,"center-file"))
         assert "BOARD=1" in h.screen and "Fast" in h.screen and "Switch" in h.screen
+        h.click("tags")
+        req = h.take("winc/getEditor")
+        h.send(id=req["id"], result=state)
+        h.take("winc/render", lambda _: node(h,"bookmark-open-0"))
         h.click("bookmark-open-0")
         h.jump(at(main,5,2))
         h.click("bookmark-edit-0")
@@ -220,7 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "#define APP_FUNC(ret, code) ret\n"
             "#define RUNNABLE(name) void name(void)\n"
             "APP_FUNC(void, OS_CODE) SuspendAllInterrupts(void)\n{\n    PAL_DisableInterrupts();\n}\n"
-            "RUNNABLE(RunTenMs) { SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1(); }\n"
+            "RUNNABLE(RunTenMs) { SchM_Enter_Can_CAN_EXCLUSIVE_AREA_1();\n    SuspendAllInterrupts(); }\n"
             "void PAL_DisableInterrupts(void) {}\n",
         )
         put(
@@ -243,7 +261,24 @@ with tempfile.TemporaryDirectory() as tmp:
             panel(h, snapshot(1, wrapped, "SuspendAllInterrupts"), "已读取本地索引")
             assert names(h.graph) == {"SuspendAllInterrupts", "RunTenMs", "RunRemote", "PAL_DisableInterrupts"}
             assert "可运行实体" in h.screen
-        print("PASS AUTOSAR macro-wrapped functions, roles, provenance and cross-file call-site wrappers")
+        with session(Path(sys.argv[1]).resolve(), autosar_base, autosar_root) as h:
+            panel(h, snapshot(1, wrapped, "RunTenMs"), "已读取本地索引")
+            h.click("tab-analysis")
+            h.take("winc/render", lambda _: node(h, "call-sites"))
+            h.click("call-sites")
+            h.take("winc/render", lambda _: node(h, "report-tree"))
+            items = node(h, "report-tree")["children"][0]["children"][0]["children"]
+            calls = [row for row in items if row.get("click") and
+                     "SuspendAllInterrupts" in row["children"][0]["spans"][1]["text"]]
+            assert len(calls) == 2, calls
+            macro, direct = [row["children"] for row in calls]
+            assert "SchM_Enter" in macro[2]["tooltip"] and "SuspendAllInterrupts" in macro[2]["tooltip"]
+            assert len(direct) == 2 and "部分位置或源码不可用" not in h.screen
+            h.click(macro[0]["spans"][1]["link"])
+            h.jump(at(wrapped, 3, wrapped.read_text().splitlines()[2].index("SuspendAllInterrupts") + 1))
+            h.click(calls[0]["id"])
+            h.jump(at(wrapped, 7, wrapped.read_text().splitlines()[6].index("SchM_Enter") + 1))
+        print("PASS AUTOSAR mixed direct/macro call-site evidence, invocation and definition navigation")
 
     with tempfile.TemporaryDirectory() as tmp:
         graph_base = Path(tmp)

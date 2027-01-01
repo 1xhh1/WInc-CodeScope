@@ -170,15 +170,39 @@ impl App {
             } else {
                 Access::Call
             };
-            sites.extend(node.sites.iter().map(|p| (p, access)));
+            let target =
+                (!node.call_site && node.alternatives.is_empty()).then_some(&node.hit.place);
+            sites.extend(node.sites.iter().map(|p| (p, access, target)));
         }
-        sites.sort_by_key(|(p, _)| (p.line, p.column));
+        // One target can be invoked both directly and through different
+        // wrappers. A single graph-edge label cannot describe all these rows.
+        let vias = roots
+            .iter()
+            .any(|&i| self.graph.nodes[i].via.is_some())
+            .then(|| {
+                self.index
+                    .search(&self.docs)
+                    .function_vias(&center.path, center)
+            });
+        sites.sort_by_key(|(p, _, _)| (p.line, p.column));
         const MAX_SITES: usize = 1024;
         partial |= sites.len() > MAX_SITES;
         let rows = sites
             .into_iter()
             .take(MAX_SITES)
-            .map(|(p, access)| Row::new(p.clone(), access))
+            .map(|(p, access, target)| {
+                let mut row = Row::new(p.clone(), access);
+                row.call_target = target.cloned();
+                if target.is_some()
+                    && let Some(via) = vias
+                        .as_ref()
+                        .and_then(|m| m.get(&(p.line, p.column, p.name.clone())))
+                {
+                    row.place.name = via.label();
+                    row.evidence = via.detail();
+                }
+                row
+            })
             .collect();
         self.next += 1;
         self.research = Research {
@@ -282,6 +306,22 @@ impl App {
                     .and_then(|i: usize| self.research.result.rows.get(i))
                 {
                     self.open_hit(Hit::local(row.place.clone()));
+                }
+                return true;
+            }
+            _ if id.starts_with("reference-target-") => {
+                if self.research.sites
+                    && let Some((stamp, index)) = id["reference-target-".len()..].split_once('-')
+                    && stamp.parse().ok() == Some(self.research.stamp)
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some(target) = self
+                        .research
+                        .result
+                        .rows
+                        .get(index)
+                        .and_then(|row| row.call_target.clone())
+                {
+                    self.open_hit(Hit::local(target));
                 }
                 return true;
             }
