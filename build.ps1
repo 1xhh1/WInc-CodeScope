@@ -108,8 +108,12 @@ try {
     Assert-CodeScopeSuccess 'incremental indexing'
     python .\tests\locked_graph_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'locked graph navigation and delayed conditional filters'
+    python .\tests\large_graph_smoke.py "$check\editor\codescope.exe"
+    Assert-CodeScopeSuccess 'large call graph and macro sites'
     python .\tests\research_smoke.py "$unpacked\codescope.exe"
     Assert-CodeScopeSuccess 'references and paths'
+    python .\tests\reading_smoke.py "$unpacked\codescope.exe"
+    Assert-CodeScopeSuccess 'data flow, reading sessions and AI context'
     if ($Analyzer) {
         # The standalone Windows component depends on the toolchain's rustc_driver DLL.
         $previousPath = $env:Path

@@ -313,7 +313,14 @@ pub(super) fn panel(app: &App) -> Value {
             shown += 1;
         }
     }
-    let mut children = vec![cursor(app, width)];
+    let n = app.scenes.items.len();
+    let mut children = vec![
+        cursor(app, width),
+        strip(vec![
+            json!({"type":"button","id":"scenes","text":localized!(l,"Sessions · {n}","阅读现场 · {n}"),"icon":"icons/restore.svg","subtle":true}),
+            json!({"type":"button","id":"scene-save","text":l.text("Save","保存现场"),"disabled":app.graph.center.is_none() || app.loading,"tooltip":l.text("Save the call graph and reading position","保存当前调用图和阅读位置")}),
+        ]),
+    ];
     let counter = if filtering {
         format!("{shown} / {count}")
     } else {

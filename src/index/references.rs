@@ -4,6 +4,7 @@ use super::*;
 use crate::symbols::Extra;
 use std::sync::mpsc::TryRecvError;
 use tree_sitter::{Node, Parser, Tree};
+pub mod flow;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Access {
@@ -26,6 +27,7 @@ pub struct Row {
     // The resolved definition may differ from the invocation token (a macro).
     pub call_target: Option<Place>,
     pub evidence: String,
+    pub flow: Option<flow::Edge>,
     pub excerpt: String,
 }
 impl Row {
@@ -37,6 +39,7 @@ impl Row {
             site: None,
             call_target: None,
             evidence: String::new(),
+            flow: None,
             excerpt: String::new(),
         }
     }
@@ -92,6 +95,9 @@ impl Doc {
                 .any(|x| x.file_local && x.place.name == name)
     }
     pub fn member_key(&self, name: &str, offset: usize) -> Option<String> {
+        self.member_key_in(name, offset, None)
+    }
+    fn member_key_in(&self, name: &str, offset: usize, tree: Option<&Tree>) -> Option<String> {
         if !self.is_field(offset) {
             return None;
         }
@@ -101,7 +107,10 @@ impl Doc {
         }) {
             return Some(field.place.name.clone());
         }
-        let (owner, fields) = self.member_chain(offset)?;
+        let (owner, fields) = match tree {
+            Some(t) => self.member_chain_in(offset, t)?,
+            None => self.member_chain(offset)?,
+        };
         let mut owner = owner;
         for field in &fields[..fields.len().saturating_sub(1)] {
             let key = format!("{owner}.{field}");
@@ -117,14 +126,21 @@ impl Doc {
     }
 
     pub(crate) fn member_chain(&self, offset: usize) -> Option<(String, Vec<String>)> {
-        let tree = parse_tree(self)?;
-        let field = find_field_identifier(tree.root_node(), offset)?;
+        self.member_chain_in(offset, &parse_tree(self)?)
+    }
+    fn member_chain_in(&self, offset: usize, tree: &Tree) -> Option<(String, Vec<String>)> {
+        let field = tree
+            .root_node()
+            .named_descendant_for_byte_range(offset, offset + 1)?;
+        if field.kind() != "field_identifier" || field.start_byte() != offset {
+            return None;
+        }
         let expression = field.parent().filter(|n| n.kind() == "field_expression")?;
-        expression_chain(self, &tree, expression)
+        expression_chain(self, tree, expression)
     }
 }
 
-fn parse_tree(doc: &Doc) -> Option<Tree> {
+pub(crate) fn parse_tree(doc: &Doc) -> Option<Tree> {
     let mut parser = Parser::new();
     let language = match doc.lang.as_str() {
         "cpp" => tree_sitter_cpp::LANGUAGE,
@@ -133,21 +149,6 @@ fn parse_tree(doc: &Doc) -> Option<Tree> {
     };
     parser.set_language(&language.into()).ok()?;
     parser.parse(doc.text.as_bytes(), None)
-}
-
-fn find_field_identifier(root: Node, offset: usize) -> Option<Node> {
-    if root.kind() == "field_identifier" && root.start_byte() == offset {
-        return Some(root);
-    }
-    for child in root.named_children(&mut root.walk()) {
-        if child.start_byte() <= offset
-            && offset < child.end_byte()
-            && let Some(found) = find_field_identifier(child, offset)
-        {
-            return Some(found);
-        }
-    }
-    None
 }
 
 fn normalized_type(raw: &str) -> Option<String> {
@@ -281,12 +282,27 @@ impl Target {
                 && (language(Path::new(&self.path)) == Some("rust"))
                     == (language(Path::new(path)) == Some("rust")))
     }
+    #[cfg(test)]
     fn collect(&self, d: &Doc, report: &mut Report) {
+        self.scan(d, report, None);
+    }
+    fn scan(&self, d: &Doc, report: &mut Report, mode: Option<&flow::Options>) {
         if !self.accepts(&d.path)
             || (!same_path(&self.path, &d.path) && !self.field && d.private_name(&self.name))
         {
             return;
         }
+        let tree = (mode.is_some() || self.field)
+            .then(|| parse_tree(d))
+            .flatten();
+        if mode.is_some() && tree.is_none() {
+            report.partial = true;
+            return;
+        }
+        let conditions = mode
+            .and_then(|m| m.flags.as_deref())
+            .filter(|_| d.text.contains('#'))
+            .map(|f| crate::preproc::Branches::analyze(&d.text, f));
         let defs: HashSet<_> = d
             .symbols
             .iter()
@@ -302,7 +318,7 @@ impl Target {
             }
             let mut uncertain = self.ambiguous;
             let local = if self.field {
-                let key = d.member_key(&self.name, a);
+                let key = d.member_key_in(&self.name, a, tree.as_ref());
                 if key.is_some() && self.owner.is_some() && key != self.owner {
                     continue;
                 }
@@ -322,7 +338,20 @@ impl Target {
                 line,
                 column,
             };
-            let kind = if uncertain || d.condition_depth(line) > 0 {
+            let mut guarded = d.condition_depth(line) > 0;
+            if let Some(branches) = &conditions {
+                use crate::preproc::State;
+                if branches.malformed {
+                    guarded = true;
+                } else {
+                    match branches.lines.get(line - 1) {
+                        Some(State::Off) => continue,
+                        Some(State::On) => guarded = false,
+                        _ => guarded = true,
+                    }
+                }
+            }
+            let kind = if uncertain || guarded {
                 Access::Candidate
             } else if local.is_some_and(|s| s.place.same(&p)) || defs.contains(&(line, column)) {
                 Access::Definition
@@ -330,6 +359,22 @@ impl Target {
                 d.writes.get(&a).copied().unwrap_or(Access::Read)
             };
             let mut row = Row::new(p, kind);
+            if mode.is_some()
+                && let Some(tree) = &tree
+            {
+                let Some(node) = tree.root_node().named_descendant_for_byte_range(a, b) else {
+                    continue;
+                };
+                let Some((access, edge)) = flow::describe(d, node) else {
+                    continue;
+                };
+                row.access = if kind == Access::Candidate {
+                    Access::Candidate
+                } else {
+                    access
+                };
+                row.flow = Some(edge);
+            }
             let source = d.line(line);
             let text = source.trim_start();
             let offset = (a - d.lines[line - 1]).saturating_sub(source.len() - text.len());
@@ -350,7 +395,25 @@ impl Target {
 }
 impl Index {
     pub fn references(&self, docs: &Docs, doc: &Doc, at: (usize, usize)) -> Option<(String, Job)> {
+        self.query_refs(docs, doc, at, None)
+    }
+    pub fn query_refs(
+        &self,
+        docs: &Docs,
+        doc: &Doc,
+        at: (usize, usize),
+        mode: Option<flow::Options>,
+    ) -> Option<(String, Job)> {
         let mut target = Target::at(doc, at.0, at.1)?;
+        if mode.is_some()
+            && (doc.lang == "rust"
+                || !target.field
+                    && target.local.is_none()
+                    && (doc.functions.iter().any(|f| f.place.name == target.name)
+                        || doc.macros.iter().any(|m| m.name == target.name)))
+        {
+            return None;
+        }
         if target.local.is_none() && !target.field {
             let search = self.search(docs);
             let p = Place {
@@ -363,8 +426,8 @@ impl Index {
                 || search.extra_named(&doc.path, &target.name, false).len() > 1;
         }
         let name = target.owner.clone().unwrap_or_else(|| target.name.clone());
-        let opened: Vec<_> = docs
-            .values()
+        let opened: Vec<_> = std::iter::once(doc)
+            .chain(docs.values().filter(|d| !same_path(&d.path, &doc.path)))
             .filter(|d| target.accepts(&d.path))
             .map(|d| (d.path.clone(), d.lang.clone(), d.text.clone()))
             .collect();
@@ -389,7 +452,7 @@ impl Index {
                 shadow.insert(key(&path));
                 let mut d = Doc::new(&path, &lang, text, 0);
                 d.parse();
-                target.collect(&d, &mut report);
+                target.scan(&d, &mut report, mode.as_ref());
                 report.examined += 1;
                 if report.partial {
                     break;
@@ -419,7 +482,7 @@ impl Index {
                         if d.dirty {
                             report.partial = true;
                         } else {
-                            target.collect(&d, &mut report);
+                            target.scan(&d, &mut report, mode.as_ref());
                         }
                     }
                 }
@@ -570,10 +633,8 @@ impl Index {
         let cancel = stop.clone();
         let partial = !self.complete || self.partial();
         std::thread::spawn(move || {
-            let search = Search {
-                table: &table,
-                docs: &view,
-            };
+            let callers = EditorCallers::default();
+            let search = Search::new(&table, &view).with_callers(&callers);
             let mut result = trace(&search, origin, &goal, &cancel, conditions.as_deref());
             result.partial |= partial;
             let _ = tx.send(result);

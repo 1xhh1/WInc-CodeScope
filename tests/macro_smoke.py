@@ -126,6 +126,11 @@ def exercise(exe,base,editor):
     state=snapshot(1,src,"STATUS")
     with host(base,root,exe,editor) as h:
         if editor:
+            # On Windows the loader can still be doing cold-start I/O after
+            # Popen returns. Separate initialization from the document event.
+            # Fail on any unsolicited traffic throughout both intervals.
+            quiet(h, 1.5)
+            assert not (base/"workspace.codescope").exists()
             h.send("winc/documentOpened",state)
             idle(h)
         start(h,state,"Build index")

@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub mod context;
 mod navigation;
 mod profiles;
 mod project;
 mod reader;
+pub mod scenes;
 mod workspace_ui;
 pub use profiles::Profiles;
 pub use project::{Bookmark, Project};
@@ -65,6 +67,12 @@ enum Waiting {
     BookmarkImportChoose,
     BookmarkImport,
     References,
+    Flow,
+    FlowNext(u64, Place, crate::index::references::flow::Step),
+    Scene(Box<scenes::Scene>),
+    SceneCursor(Box<scenes::Scene>),
+    SceneCapture(Box<scenes::Scene>),
+    Context(u64, String),
     ReferencesAt(Place),
     Sites(u64),
     Path(Place),
@@ -119,8 +127,10 @@ pub struct App {
     pub deadline: Option<Instant>,
     pub docs: Docs,
     pub index: Index,
+    editor_callers: crate::index::EditorCallers,
     pub focus: Option<Direction>,
     pub chooser: Option<(usize, bool)>,
+    pub choice_offset: usize,
     pub follow_call: bool,
     restore: Vec<(Direction, Vec<Place>)>,
     pending_definition: bool,
@@ -134,6 +144,8 @@ pub struct App {
     semantic_results: [Option<Value>; 2],
     pub trail: Trail,
     pub project: Project,
+    pub context: context::Context,
+    pub scenes: scenes::Scenes,
     pub research: Research,
     pub options: GraphOptions,
     pub graph: Graph,
@@ -203,6 +215,10 @@ impl App {
             | Waiting::GraphExport(_)
             | Waiting::Watch
             | Waiting::Unwatch
+            | Waiting::Context(..)
+            | Waiting::Scene(_)
+            | Waiting::SceneCursor(_)
+            | Waiting::SceneCapture(_)
             | Waiting::Defines
             | Waiting::Definition { .. }
             | Waiting::Pick(_) => true,
@@ -272,6 +288,8 @@ impl App {
     }
     fn workspace(&mut self, p: &Value) {
         self.project = Project::default();
+        self.scenes = scenes::Scenes::default();
+        self.context = context::Context::default();
         self.panel = Panel::Split;
         self.research = Research::default();
         self.reader.reset();
@@ -370,7 +388,11 @@ impl App {
             && due <= now
         {
             self.expand_batch(cursor);
-            self.render();
+            // The start frame already shows progress. Keep serving clicks
+            // between batches without flooding Winc's SVG rasterizer.
+            if self.graph.expanding.is_none() {
+                self.render();
+            }
         }
         if self.project.due.is_some_and(|t| t <= now) {
             self.save_project();
@@ -399,6 +421,7 @@ impl App {
         }
     }
     fn index_updated(&mut self) {
+        self.editor_callers = Default::default();
         self.update_conditions();
         self.reader.invalidate();
         if self.opened
@@ -472,6 +495,7 @@ impl App {
         self.upsert(r);
     }
     fn upsert(&mut self, p: &Value) {
+        self.editor_callers = Default::default();
         if let Some(id) = p["document"].as_u64() {
             if let Some(doc) = Doc::from(p) {
                 if !self.index.includes(&doc.path) {
@@ -506,6 +530,12 @@ impl App {
             }
             return;
         };
+        if matches!(
+            method,
+            "winc/documentOpened" | "winc/documentChanged" | "winc/documentClosed"
+        ) {
+            self.editor_callers = Default::default();
+        }
         match method {
             "winc/initialize" => {
                 self.lang = crate::locale::Lang::from_tag(p["locale"].as_str().unwrap_or_default());
@@ -644,6 +674,8 @@ impl App {
             "winc/pageClosed" if self.opened => {
                 self.save_project();
                 self.opened = false;
+                self.close_context();
+                self.scenes.open = false;
                 self.graph.expanding = None;
                 self.update_conditions();
                 self.research = Research::default();
@@ -670,7 +702,13 @@ impl App {
                     !matches!(
                         w,
                         Waiting::Editor
+                            | Waiting::Context(..)
+                            | Waiting::Scene(_)
+                            | Waiting::SceneCursor(_)
+                            | Waiting::SceneCapture(_)
                             | Waiting::Defines
+                            | Waiting::Flow
+                            | Waiting::FlowNext(..)
                             | Waiting::References
                             | Waiting::ReferencesAt(_)
                     )
@@ -705,6 +743,14 @@ impl App {
                 if method == "winc/submit" {
                     self.rebuild_graph();
                 }
+            }
+            "winc/input" | "winc/submit"
+                if self.opened
+                    && self.context.open
+                    && p["id"] == "context-prompt"
+                    && p["page"] == "explore" =>
+            {
+                self.context_input(p)
             }
             "winc/key"
                 if self.opened
@@ -818,6 +864,7 @@ impl App {
         self.semantic_results = [None, None];
         self.index_refresh_pending = false;
         self.epoch += 1;
+        self.editor_callers = Default::default();
         self.profiles.unknown = false;
         if self
             .graph
@@ -1159,10 +1206,11 @@ impl App {
         );
     }
     fn fallback_one(&mut self, q: &Query, dir: Direction, reason: Fallback) {
-        let mut relations = self
+        let search = self
             .index
             .search(&self.docs)
-            .graph_calls(&q.target, dir == Direction::In);
+            .with_callers(&self.editor_callers);
+        let mut relations = search.graph_calls(&q.target, dir == Direction::In);
         if let Some(map) = &self.profiles.map {
             self.profiles.unknown |= map.filter(&mut relations);
         }
@@ -1224,10 +1272,7 @@ impl App {
                 && !self.index.busy()
                 && !node.call_site
                 && by_path(&self.docs, &node.hit.place.path).is_none()
-                && !self
-                    .index
-                    .search(&self.docs)
-                    .has_calls(&node.hit.place, dir == Direction::In)
+                && !search.has_calls(&node.hit.place, dir == Direction::In)
             {
                 node.loaded = true;
             }
@@ -1324,15 +1369,53 @@ impl App {
                 }
                 return;
             }
-            Waiting::References => {
+            Waiting::Context(stamp, path) => {
+                self.context_reply(stamp, &path, r);
+                return;
+            }
+            Waiting::SceneCapture(scene) => {
+                self.capture_scene(*scene, r);
+                return;
+            }
+            Waiting::SceneCursor(scene) => {
+                self.resume_reply(*scene, r);
+                return;
+            }
+            Waiting::Scene(scene) => {
+                self.name_scene(*scene, r);
+                return;
+            }
+            Waiting::FlowNext(stamp, p, step) => {
+                if self.research.flow && self.research.stamp == stamp {
+                    let Some(text) = r["text"].as_str().filter(|s| s.len() <= MAX_TEXT) else {
+                        self.flow_unavailable();
+                        return;
+                    };
+                    let mut d = Doc::new(
+                        &p.path,
+                        crate::index::language(std::path::Path::new(&p.path)).unwrap_or("c"),
+                        text.trim_start_matches('\u{feff}').into(),
+                        0,
+                    );
+                    d.parse();
+                    self.follow_flow(&d, p, &step);
+                }
+                return;
+            }
+            Waiting::Flow | Waiting::References => {
                 if let Some(id) = r["document"].as_u64()
                     && let Some((l, c)) = coords(&r["selections"][0]["start"])
                     && let Some(mut doc) = Doc::from(r)
                     && self.index.includes(&doc.path)
                 {
                     doc.parse();
+                    self.editor_callers = Default::default();
                     self.docs.insert(id, doc);
-                    self.start_references((id, l, c));
+                    if matches!(w, Waiting::Flow) {
+                        self.flow_from_cursor(id, l, c);
+                    } else {
+                        self.start_references((id, l, c));
+                    }
                 } else {
                     self.no_symbol();
                 }
@@ -1622,7 +1705,6 @@ impl App {
                         .then_some(hit)
                 })
                 .filter(|h| self.accept_call(&h.place, false, false))
-                .take(81)
                 .collect();
             if hits.is_empty() {
                 self.fallback_one(
@@ -2228,7 +2310,11 @@ impl App {
         if id != "semantic" && self.checking() {
             self.stop_semantic();
         }
-        if self.workspace_click(id) || self.bookmark_click(id, p) {
+        if self.workspace_click(id)
+            || self.scene_click(id)
+            || self.context_click(id)
+            || self.bookmark_click(id, p)
+        {
             return;
         }
         if matches!(
@@ -2275,9 +2361,23 @@ impl App {
                 _ => None,
             } {
                 if let Ok(n) = key.parse::<usize>()
-                    && n < MAX_BRANCHES
+                    && n < self.graph.nodes.len()
                 {
                     self.offsets[slot] = n;
+                    self.render();
+                }
+                return;
+            }
+            if action == "choices" {
+                if let Some((i, site)) = self.chooser
+                    && let Ok(n) = key.parse::<usize>()
+                    && n < if site {
+                        self.graph.nodes[i].sites.len()
+                    } else {
+                        self.graph.nodes[i].alternatives.len()
+                    }
+                {
+                    self.choice_offset = n;
                     self.render();
                 }
                 return;
@@ -2328,6 +2428,7 @@ impl App {
                         if let [place] = choices.as_slice() {
                             self.open_hit(Hit::local(place.clone()));
                         } else if !choices.is_empty() {
+                            self.choice_offset = 0;
                             self.chooser = Some((i, action == "site"));
                             self.render();
                         }
@@ -2336,6 +2437,7 @@ impl App {
                 "go" | "loc" => {
                     self.selected = idx;
                     if let Some(i) = idx.filter(|&i| !self.graph.nodes[i].alternatives.is_empty()) {
+                        self.choice_offset = 0;
                         self.chooser = Some((i, false));
                         self.render();
                     } else {

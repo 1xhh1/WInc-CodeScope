@@ -4228,3 +4228,180 @@ mod workspace_ui {
         }
     }
 }
+
+#[test]
+fn wide_graph_visits_all_callers_and_callees_after_filter_and_layout_changes() {
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 594;
+    let mut source = String::from("void Center(void){");
+    for i in 0..123 {
+        source.push_str(&format!("Sink{i}();"));
+    }
+    source.push_str("}\n");
+    for i in 0..521 {
+        source.push_str(&format!("void Client{i:03}(void){{Center(); Center();}}\n"));
+    }
+    a.docs
+        .insert(1, Doc::new("D:/work/large.c", "c", source, 1));
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    assert_eq!(a.graph.roots.each_ref().map(Vec::len), [521, 123]);
+    assert!(!a.graph.clipped);
+    for width in [256, 594] {
+        a.width = width;
+        for (dir, prefix) in [(Direction::In, "left-"), (Direction::Out, "right-")] {
+            a.focus = Some(dir);
+            a.offsets = [0; 2];
+            let mut seen = Vec::new();
+            loop {
+                let g = current_diagram(&a);
+                seen.extend(visible_cards(&g));
+                assert!(seen.len() <= a.graph.roots[dir.slot()].len());
+                let Some(next) = g["hotspots"].as_array().unwrap().iter().find(|v| {
+                    v["id"].as_str().unwrap().starts_with(prefix) && v["tooltip"] == "Next group"
+                }) else {
+                    break;
+                };
+                click(&mut a, next["id"].as_str().unwrap());
+                a.outbox.clear();
+            }
+            assert_eq!(seen, a.graph.roots[dir.slot()]);
+        }
+    }
+    let stale = format!("go-{}-520", a.epoch);
+    a.focus = None;
+    a.options.exclude = "Client0*, Client1*, Client2*, Client3*, Client4*, Sink0".into();
+    a.rebuild_graph();
+    assert_eq!(a.graph.roots.each_ref().map(Vec::len), [21, 122]);
+    assert_eq!(a.graph.nodes[0].hit.place.name, "Client500");
+    assert_eq!(a.graph.nodes[20].sites.len(), 2);
+    assert_eq!(a.graph.nodes.last().unwrap().hit.place.name, "Sink122");
+    a.outbox.clear();
+    click(&mut a, &stale);
+    assert!(a.outbox.is_empty());
+}
+
+#[test]
+fn bulk_expansion_keeps_complete_groups_and_coalesces_intermediate_frames() {
+    let mut a = App::default();
+    a.opened = true;
+    a.width = 590;
+    let mut body = String::from("void Target(void){}\n");
+    for i in 0..300 {
+        body.push_str(&format!(
+            "void Child{i}(){{Target();}}\nvoid Parent{i}(){{Child{i}();}}\n"
+        ));
+    }
+    a.docs.insert(1, Doc::new("D:/work/calls.c", "c", body, 1));
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    a.outbox.clear();
+    click(&mut a, "expand-all");
+    assert!(a.graph.expanding.is_some());
+    for _ in 0..700 {
+        let Some((i, _)) = a.graph.expanding else {
+            break;
+        };
+        a.graph.expanding = Some((i, std::time::Instant::now()));
+        a.tick();
+    }
+    assert!(a.graph.expanding.is_none());
+    assert_eq!(
+        a.outbox
+            .iter()
+            .filter(|m| m["method"] == "winc/render")
+            .count(),
+        2
+    );
+    assert_eq!(a.graph.nodes.len(), 600);
+    assert_eq!(
+        crate::diagram::visible_nodes(&a.graph, Direction::In).len(),
+        600
+    );
+    assert!(!a.graph.clipped);
+    click(&mut a, "collapse-all");
+    assert_eq!(
+        crate::diagram::visible_nodes(&a.graph, Direction::In).len(),
+        300
+    );
+}
+
+#[test]
+fn changing_an_unsaved_wrapper_invalidates_its_reverse_edges() {
+    let mut a = App::default();
+    a.opened = true;
+    a.active = Some((1, 1, 6));
+    a.docs.insert(
+        1,
+        Doc::new(
+            "D:/work/target.c",
+            "c",
+            "void Target(void){}\nvoid Other(void){}".into(),
+            1,
+        ),
+    );
+    a.docs.insert(
+        2,
+        Doc::new(
+            "D:/work/client.c",
+            "c",
+            "#define DO(x) Target()\nvoid Test(void){ DO(1); DO(2); }".into(),
+            1,
+        ),
+    );
+    a.refresh();
+    assert_eq!(a.graph.roots[0].len(), 1);
+    assert_eq!(a.graph.nodes[0].sites.len(), 2);
+    assert_eq!(a.graph.nodes[0].via.as_ref().unwrap().label(), "DO");
+    a.receive(&event("winc/documentChanged",json!({
+        "document":2,"revision":2,"text":"#define DO(x) Other()\nvoid Test(void){ DO(1); DO(2); }"
+    })));
+    a.refresh();
+    assert!(a.graph.roots[0].is_empty());
+    a.active = Some((1, 2, 6));
+    a.refresh();
+    assert_eq!(a.graph.roots[0].len(), 1);
+    assert_eq!(a.graph.nodes[0].sites.len(), 2);
+}
+
+#[test]
+fn automatic_budget_still_allows_manual_expansion_of_a_late_branch() {
+    let mut a = App::default();
+    a.opened = true;
+    a.docs.insert(
+        1,
+        Doc::new(
+            "D:/work/budget.c",
+            "c",
+            "void Center() {Child();}\nvoid Child(){End();}\nvoid End(){}".into(),
+            1,
+        ),
+    );
+    a.active = Some((1, 1, 6));
+    a.refresh();
+    a.graph.populate(
+        None,
+        Direction::In,
+        (0..MAX_BRANCHES)
+            .map(|n| Hit::local(location("Caller", n + 1)))
+            .collect(),
+        "test",
+    );
+    click(&mut a, "expand-all");
+    for _ in 0..32 {
+        let Some((i, _)) = a.graph.expanding else {
+            break;
+        };
+        a.graph.expanding = Some((i, std::time::Instant::now()));
+        a.tick();
+    }
+    assert!(a.graph.clipped);
+    let key = format!("fold-{}-0", a.epoch);
+    click(&mut a, &key);
+    assert_eq!(a.graph.nodes[0].children.len(), 1);
+    assert_eq!(a.graph.nodes.last().unwrap().hit.place.name, "End");
+    click(&mut a, "collapse-all");
+    assert!(!a.graph.clipped);
+    assert_eq!(a.graph.roots[0].len(), MAX_BRANCHES);
+}

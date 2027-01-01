@@ -202,6 +202,14 @@ fn codescope_git_upgrade() {
                     .success()
             );
         }
+        let version: Vec<u32> = expected.split('.').map(|n| n.parse().unwrap()).collect();
+        if version.as_slice() >= [1, 10, 0].as_slice() {
+            let script = PathBuf::from(std::env::var_os("CODESCOPE_SMOKE").unwrap())
+                .with_file_name("reading_smoke.py");
+            let mut check = Command::new(std::env::var_os("CODESCOPE_PY").unwrap());
+            check.arg(script).arg(installed.join("codescope.exe")).arg(channel);
+            assert!(check.status().unwrap().success());
+        }
         eprintln!(
             "{channel}: ZIP {} to Git {}, enabled, settings, approval, HEAD and runtime OK",
             old.version, new.version

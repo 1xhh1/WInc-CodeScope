@@ -123,7 +123,14 @@ pub(super) fn reading_state(app: &App) -> Option<Value> {
 pub(super) fn analysis(app: &App, out: &mut Vec<Value>) {
     let l = app.lang;
     out.push(heading_text(l.text("Cursor or selection", "光标与选区")));
-    out.push(strip(vec![reference_button(app, false)]));
+    let flow = json!({"type":"button","text":l.text("Data flow","数据流"),"id":"flow","icon":"icons/both.svg","tooltip":l.text("Trace sources and destinations of a C/C++ variable","追踪 C/C++ 变量的来源及去向")});
+    let refs = reference_button(app, false);
+    if panel_width(app) < 240 {
+        out.push(refs);
+        out.push(flow);
+    } else {
+        out.push(strip(vec![refs, flow]));
+    }
     out.push(json!({"type":"separator"}));
     if let Some(center) = &app.graph.center {
         let label = if app.locked {
@@ -136,6 +143,7 @@ pub(super) fn analysis(app: &App, out: &mut Vec<Value>) {
         if !app.options.hide_center_file {
             out.push(hint(format!("{}  ·  L{}", center.file(), center.line)));
         }
+        out.push(strip(vec![json!({"type":"button","id":"context","icon":"icons/context.svg","text":l.text("AI context","AI 上下文"),"tooltip":l.text("Choose code and preview before copying locally","选择源码，预览后复制到本机剪贴板")})]));
         for (id, name, glyph, tip) in [
             (
                 "call-sites",
@@ -384,7 +392,8 @@ pub(super) fn trace_content(app: &App, out: &mut Vec<Value>, center: &Place) {
                 note
             }));
         }
-        for &i in nodes {
+        let range = branch_group(app, dir, nodes.len(), &mut items);
+        for &i in &nodes[range] {
             let b = &app.graph.nodes[i];
             let p = &b.hit.place;
             let key = format!("{epoch}-{i}");

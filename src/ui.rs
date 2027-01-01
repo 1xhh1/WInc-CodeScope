@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 mod bookmarks;
+mod reading;
 mod source_line;
 mod workspace;
 use workspace::*;
@@ -128,6 +129,60 @@ fn peek_button(app: &App, idx: Option<usize>, key: &str, p: &crate::source::Plac
     )
 }
 
+// Limit native controls per message, not the number of reachable calls.
+// The list and diagram use the same traversal position for each direction.
+fn group(
+    app: &App,
+    action: &str,
+    offset: usize,
+    len: usize,
+    items: &mut Vec<Value>,
+) -> std::ops::Range<usize> {
+    const PAGE: usize = 48;
+    let first = offset.min(len.saturating_sub(1)) / PAGE * PAGE;
+    let end = (first + PAGE).min(len);
+    if len > PAGE {
+        let mut buttons = vec![];
+        let id = |n| format!("{action}-{}-{n}", app.epoch);
+        if first > 0 {
+            buttons.push(icon(
+                &id(first - PAGE),
+                app.lang.text("Previous group", "上一组"),
+                "icons/back.svg",
+            ));
+        }
+        buttons.push(hint(format!("{}–{} / {}", first + 1, end, len)));
+        if end < len {
+            buttons.push(icon(
+                &id(end),
+                app.lang.text("Next group", "下一组"),
+                "icons/next.svg",
+            ));
+        }
+        items.push(strip(buttons));
+    }
+    first..end
+}
+
+fn branch_group(
+    app: &App,
+    dir: Direction,
+    len: usize,
+    items: &mut Vec<Value>,
+) -> std::ops::Range<usize> {
+    group(
+        app,
+        if dir == Direction::In {
+            "left"
+        } else {
+            "right"
+        },
+        app.offsets[dir.slot()],
+        len,
+        items,
+    )
+}
+
 fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
     for &i in indices {
         let b = &app.graph.nodes[i];
@@ -184,9 +239,6 @@ fn branches(app: &App, indices: &[usize], out: &mut Vec<Value>) {
         out.push(strip(cells));
         if app.width < 460 {
             out.push(hint(note));
-        }
-        if b.expanded {
-            branches(app, &b.children, out);
         }
     }
 }
@@ -736,6 +788,7 @@ fn graph_options(app: &App, out: &mut Vec<Value>) {
     }
     toolbar(app, actions, out);
     if center.is_some() {
+        out.push(strip(vec![json!({"type":"button","id":"context","icon":"icons/context.svg","text":lang.text("AI context","AI 上下文"),"subtle":true})]));
         let mut export = vec![
             json!({"type":"button","id":"graph-export-mermaid","text":"Mermaid","icon":"winc:export","subtle":true,"tooltip":lang.text("Export the loaded graph as Mermaid to .codescope-callgraph.mmd in the workspace root.","将当前已加载的调用图导出为 Mermaid 文件到工作区根目录的 .codescope-callgraph.mmd。")}),
             json!({"type":"button","id":"graph-export-dot","text":"Graphviz","icon":"winc:export","subtle":true,"tooltip":lang.text("Export the loaded graph as Graphviz DOT to .codescope-callgraph.dot.","将当前已加载的调用图导出为 Graphviz DOT 文件到 .codescope-callgraph.dot。")}),
@@ -1638,6 +1691,12 @@ pub fn render(app: &App) -> Vec<Value> {
         && !app.reader.visible()
         && app.research.title.is_empty();
     let mut out = if exclusive { vec![] } else { tabs(app) };
+    if app.context.open {
+        return reading::context(app, out);
+    }
+    if app.scenes.open {
+        return reading::scenes(app, out);
+    }
     if !app.research.title.is_empty() {
         candidates(app, &mut out);
         out.extend(report(app));
@@ -1801,7 +1860,9 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 if roots.is_empty() {
                     items.push(hint(empty(app, dir)));
                 }
-                branches(app, roots, &mut items);
+                let visible = crate::diagram::visible_nodes(&app.graph, dir);
+                let range = branch_group(app, dir, visible.len(), &mut items);
+                branches(app, &visible[range], &mut items);
             }
             let max_height = viewport.map_or(520, |h| (h - 40).max(128));
             out.push(json!({"type":"box","id":"calls","style":"flush","gap":3,"maxHeight":max_height,"children":items}));
@@ -1821,7 +1882,8 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 hint(format!("{title} · {}", b.hit.place.name)),
                 icon("dismiss", app.lang.text("Close", "关闭"), "icons/close.svg"),
             ])];
-            for (n, p) in choices.iter().enumerate().take(80) {
+            for n in group(app, "choices", app.choice_offset, choices.len(), &mut items) {
+                let p = &choices[n];
                 let label = app
                     .index
                     .root
@@ -1830,12 +1892,6 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                     .and_then(|s| s.to_str())
                     .unwrap_or(&p.path);
                 items.push(json!({"type":"link","id":format!("choose-{}-{n}",app.epoch),"text":format!("{}:{}  ·  {label}",p.line,p.column)}));
-            }
-            if choices.len() > 80 {
-                items.push(hint(
-                    app.lang
-                        .text("Showing the first 80 matches", "显示前 80 处"),
-                ));
             }
             out.push(
                 json!({"type":"box","style":"flush","maxHeight":220,"gap":4,"children":items}),
@@ -1897,8 +1953,8 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
         }
         if app.graph.clipped {
             out.push(hint(app.lang.text(
-                "More results available. Open a function to explore it.",
-                "结果已截断。打开目标函数可继续探索。",
+                "Automatic expansion paused. Expand any remaining branch with +.",
+                "自动展开已达上限，点分支旁的 + 可继续展开。",
             )));
         }
     } else if app.preview.is_none()
@@ -2433,6 +2489,9 @@ fn report(app: &App) -> Vec<Value> {
         return out;
     }
     let files = r.result.examined;
+    if r.flow {
+        return reading::flow(app, out);
+    }
     if r.sites {
         let mut meta = vec![
             json!({"text":l.text("Call sites","调用明细"),"bold":true,"fg":"ansi:cyan"}),

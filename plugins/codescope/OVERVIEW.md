@@ -1,9 +1,10 @@
-# CodeScope 1.9.1
+# CodeScope 1.10.0
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.10.0** Large graphs refresh faster. Page through all callers and call sites beyond the first 80, or collapse while expansion is in progress. Rebuild older indexes once if macro calls are missing. Analysis adds C/C++ data flow and AI context. Trace sources and uses, choose related code and preview Markdown before copying it locally. Save and resume up to 12 reading sessions per workspace from Bookmarks. Check unsaved code and notes before sharing.
 - **1.9.1** Separates the current cursor from saved bookmarks. Fold files, search by line and column, and use **With notes** to find annotated locations. Clearing all bookmarks now asks for confirmation.
 - **1.9.0** Groups the panel into Calls, Analysis, Bookmarks and Project. Choose Trace in Calls to walk one branch at a time and return to any previous step.
 
@@ -70,7 +71,7 @@ Place the caret on a C/C++ function, macro, global or local variable, struct/typ
 
 The file and line above the graph link to the center definition. Locking the graph keeps this location stable. Use the funnel button and toggle **Show source file** to change the workspace preference.
 
-**Collapse all** keeps the center and its direct callers and callees. **Expand all** follows every resolvable branch from the center using the current directions and filters. The 1–4 level preset controls the initial view. Expansion stops at recursion, with limits of 8 levels, 80 entries per group and 420 branches overall. Locked graphs keep their expanded paths during cross-file navigation and background condition checks. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
+**Collapse all** keeps the center and its direct callers and callees. **Expand all** follows every resolvable branch from the center using the current directions and filters. The 1–4 level preset controls the initial view. Page through the diagram, list, trace and site chooser to see all matches. Expansion stops at recursion or depth 8. Once automatic expansion reaches 8,192 branches, it finishes the current group. Use + to open further branches manually. Locked graphs keep their expanded paths during cross-file navigation and background condition checks. Use the inward and outward chevrons next to Current or Locked, or the funnel menu above the graph. Stock Winc 0.4.0 only offers Copy Image when right-clicking an image.
 
 **Call sites** lists direct calls in source order, including repeated calls. Click a snippet to open the call, or a resolved name to open its definition. A separate line identifies macro expansions. Close the report and choose Calls to return to the graph.
 

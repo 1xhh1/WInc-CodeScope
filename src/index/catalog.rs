@@ -382,7 +382,13 @@ impl Catalog {
                 role: e.role,
                 start: e.start as usize,
                 end: e.end as usize,
-                calls: self.calls_of(e).iter().copied().map(unpack).collect(),
+                // Same-position targets are derived by expand_catalog_macros
+                // again. Feeding them back would multiply sites on every sync.
+                calls: self
+                    .calls_of(e)
+                    .chunk_by(|a, b| (a.line, a.column) == (b.line, b.column))
+                    .map(|group| unpack(group[0]))
+                    .collect(),
             })
             .collect();
         let macros = self.macros[f.macros.clone()]
@@ -537,6 +543,26 @@ impl<'a> FunctionView<'a> {
             calls: Calls::Editor(&f.calls),
         }
     }
+    /// Indexing appends each resolved target immediately after the original
+    /// invocation, at the same source coordinates. Ordinary direct calls
+    /// have no such companion and need no source I/O at query time.
+    pub(super) fn wrappers(&self, target: Option<&str>) -> Vec<(Place, String)> {
+        let Calls::Index(table, sites) = self.calls else {
+            return vec![];
+        };
+        let mut found = Vec::new();
+        for group in sites.chunk_by(|a, b| (a.line, a.column) == (b.line, b.column)) {
+            let (original, targets) = group.split_first().unwrap();
+            for site in targets {
+                let name = table.names.get(site.name);
+                if original.name != site.name && target.is_none_or(|t| name == t) {
+                    found.push((table.place(*original), name.to_owned()));
+                }
+            }
+        }
+        found
+    }
+
     // Only materialize the call sites required by the visible graph.
     pub fn sites(&self, filter: Option<&str>) -> impl Iterator<Item = Place> {
         let (doc, index) = match self.calls {
@@ -624,10 +650,7 @@ mod tests {
             column: 13,
         };
         let docs = Docs::default();
-        let search = Search {
-            table: &table,
-            docs: &docs,
-        };
+        let search = Search::new(&table, &docs);
         let incoming = search.calls(&p, true);
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].sites.len(), 2);
@@ -636,10 +659,7 @@ mod tests {
         let outgoing = search.calls(&incoming[0].place, false);
         assert_eq!(outgoing[0].sites, incoming[0].sites);
         let edited = Docs::from([(1, Doc::new(path, "c", String::new(), 1))]);
-        let search = Search {
-            table: &table,
-            docs: &edited,
-        };
+        let search = Search::new(&table, &edited);
         assert!(search.find(&p).is_none());
         assert!(search.definitions(&p).is_empty());
     }

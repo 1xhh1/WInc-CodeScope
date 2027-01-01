@@ -14,8 +14,8 @@ pub enum Task {
 pub struct Trace {
     pub active: bool,
     // Store identities, never indices from an earlier graph generation.
-    path: Vec<Place>,
-    direction: Option<Direction>,
+    pub(super) path: Vec<Place>,
+    pub(super) direction: Option<Direction>,
 }
 
 impl Trace {
@@ -30,12 +30,22 @@ impl App {
         if self.reader.visible() {
             self.dismiss_reader();
         }
+        self.close_context();
+        self.scenes.open = false;
+        self.scenes.removing = None;
+        self.scenes.replacing = None;
+        self.scenes.details = None;
         self.research = Research::default();
         // A late response must not open a report over a newly selected page.
         self.pending.retain(|_, w| {
             !matches!(
                 w,
-                Waiting::References
+                Waiting::Flow
+                    | Waiting::FlowNext(..)
+                    | Waiting::Scene(_)
+                    | Waiting::SceneCursor(_)
+                    | Waiting::SceneCapture(_)
+                    | Waiting::References
                     | Waiting::ReferencesAt(_)
                     | Waiting::Path(_)
                     | Waiting::Sites(_)
@@ -117,6 +127,7 @@ impl App {
         let hit = if let Some(i) = idx {
             let node = &self.graph.nodes[i];
             if !node.alternatives.is_empty() {
+                self.choice_offset = 0;
                 self.chooser = Some((i, false));
                 self.render();
                 return;

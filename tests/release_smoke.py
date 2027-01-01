@@ -9,6 +9,7 @@ import tempfile
 import shutil
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import distribute as d
+import release_notes
 
 
 def rejected(op):
@@ -17,6 +18,27 @@ def rejected(op):
     except ValueError:
         return
     raise AssertionError("bad release accepted")
+
+
+def check_notes(version, default):
+    log = (d.ROOT / d.PLUGIN / "CHANGELOG.md").read_text(encoding="utf8")
+    repos = ("example/source", "example/colors", "example/lite")
+    title, notes = release_notes.render(log, version, *repos)
+    heading, _, remaining = log.split("## ", 1)[1].partition("\n")
+    entry, _, older = remaining.partition("\n## ")
+    assert title == "CodeScope " + heading
+    assert notes.startswith(("\n" + entry.strip()).replace("\n### ", "\n## ").strip())
+    assert notes.index("## ") < notes.index("## 📦 安装与更新") < notes.index("example/colors.git") < notes.index("example/lite.git")
+    assert f"/releases/download/v{version}/{default}" in notes
+    assert f"/compare/v{older.split()[0]}...v{version}" in notes
+    assert "## " + older.splitlines()[0] not in notes
+    assert "\r" not in notes
+    rejected(lambda: release_notes.render(log, "0.0.0", *repos))
+    rejected(lambda: release_notes.render(f"## {version} · No changes\n\n## 0.0.1", version, *repos))
+    rejected(lambda: release_notes.render(log, version, repos[0], repos[1], repos[1]))
+    workflow = (d.ROOT / ".github/workflows/release.yml").read_text(encoding="utf8")
+    assert "--notes-file target/release-notes/notes.md" in workflow and "--generate-notes" not in workflow
+    print("Verified current changelog, release title, previous tag and installation channels")
 
 
 def exercise(base, args):
@@ -33,9 +55,7 @@ def exercise(base, args):
         text = (d.ROOT / name).read_text(encoding="utf8")
         assert text.index("https://github.com/1xhh1/CodeScope-colors.git") < text.index("https://github.com/1xhh1/CodeScope-lite.git")
     assert f"/releases/download/v{args.version}/{default}" in (d.ROOT / "README.md").read_text(encoding="utf8")
-    notes = (d.ROOT / ".github/workflows/release.yml").read_text(encoding="utf8").split("$notes = ", 1)[1]
-    assert notes.index("$env:COLORS.git") < notes.index("$env:LITE.git")
-    assert "xhh.codescope-$env:VERSION-editor-colors-windows-x64.zip" in notes
+    check_notes(args.version, default)
     for channel in d.CHANNELS:
         subprocess.run(["git", "init", "-q", "-b", "main", base / channel], check=True)
     if args.old:

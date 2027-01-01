@@ -97,7 +97,7 @@ pub(crate) fn start(index: &Index, docs: &Docs, center: Place) -> Job {
 }
 
 fn scan_doc(table: &catalog::Catalog, docs: &Docs, doc: &Doc, report: &mut Report) {
-    let search = Search { table, docs };
+    let search = Search::new(table, docs);
     let registration = Regex::new(
         r"(?is)\b(?:register|callback|handler|hook|listener|subscribe|attach|bind|install)[A-Za-z0-9_]*\s*\(",
     )

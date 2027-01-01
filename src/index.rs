@@ -4,6 +4,8 @@ pub(crate) mod browse;
 pub(crate) mod c_library;
 mod cache;
 pub(crate) mod callbacks;
+mod calls;
+pub(crate) use calls::EditorCallers;
 mod catalog;
 pub use cache::CacheFailure;
 pub mod conditions;
@@ -166,7 +168,7 @@ fn parse_file(path: &Path, real_root: &Path, meta: &fs::Metadata) -> Option<Doc>
 
 struct CatalogFiles<'a> {
     catalog: &'a Catalog,
-    cache: std::cell::RefCell<HashMap<String, String>>,
+    cache: std::cell::RefCell<HashMap<String, Arc<str>>>,
 }
 impl crate::preproc::MacroEnv for CatalogFiles<'_> {
     fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
@@ -179,7 +181,7 @@ impl crate::preproc::MacroEnv for CatalogFiles<'_> {
             .filter(|p| visible(p))
             .collect()
     }
-    fn read_source(&self, path: &str) -> Option<String> {
+    fn read_source(&self, path: &str) -> Option<Arc<str>> {
         if let Some(text) = self.cache.borrow().get(path) {
             return Some(text.clone());
         }
@@ -192,7 +194,7 @@ impl crate::preproc::MacroEnv for CatalogFiles<'_> {
             .take(MAX_TEXT as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        let text = source_text(bytes, is_header(path))?;
+        let text: Arc<str> = source_text(bytes, is_header(path))?.into();
         self.cache
             .borrow_mut()
             .insert(path.to_owned(), text.clone());
@@ -1031,10 +1033,7 @@ impl Index {
         self.table.skipped
     }
     pub fn search<'a>(&'a self, docs: &'a Docs) -> Search<'a> {
-        Search {
-            table: &self.table,
-            docs,
-        }
+        Search::new(&self.table, docs)
     }
     #[cfg(test)]
     pub(crate) fn set_test_table(&mut self, docs: Vec<Doc>) {
@@ -1090,23 +1089,42 @@ pub struct Relation {
 pub struct Search<'a> {
     table: &'a Catalog,
     docs: &'a Docs,
+    callers: Option<&'a EditorCallers>,
+    macro_files: std::cell::RefCell<HashMap<String, Arc<str>>>,
 }
 impl crate::preproc::MacroEnv for Search<'_> {
     fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
         Search::macro_defs(self, name, origin)
     }
-    fn read_source(&self, path: &str) -> Option<String> {
-        if let Some(doc) = by_path(self.docs, path) {
-            return Some(doc.text.clone());
+    fn read_source(&self, path: &str) -> Option<Arc<str>> {
+        if let Some(text) = self.macro_files.borrow().get(path) {
+            return Some(text.clone());
         }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(MAX_TEXT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        source_text(bytes, is_header(path))
+        let text: Arc<str> = if let Some(doc) = by_path(self.docs, path) {
+            Arc::from(doc.text.as_str())
+        } else {
+            read_macro_file(path)?.into()
+        };
+        // The cache lives for this lookup only. Keep the worst case bounded
+        // even when a project includes many large generated headers.
+        let mut files = self.macro_files.borrow_mut();
+        if files.len() < 32
+            && files.values().map(|s| s.len()).sum::<usize>() + text.len() <= 8 * 1024 * 1024
+        {
+            files.insert(path.to_owned(), text.clone());
+        }
+        Some(text)
     }
+}
+
+fn read_macro_file(path: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TEXT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    source_text(bytes, is_header(path))
 }
 
 fn field_type_name(raw: &str) -> Option<String> {
@@ -1147,32 +1165,19 @@ impl<'a> Search<'a> {
     fn expanded_call(&self, doc: &Doc, call: &Place) -> Option<crate::preproc::Expansion> {
         crate::preproc::expand_call(self, doc, call)
     }
-    fn expanded_call_names(&self, doc: &Doc, call: &Place) -> Vec<String> {
-        self.expanded_call(doc, call)
-            .map(|expanded| crate::preproc::called_names(&expanded.text))
-            .unwrap_or_default()
-    }
     pub(crate) fn function_vias(
         &self,
         path: &str,
         function: &Place,
     ) -> HashMap<(usize, usize, String), Via> {
         let mut out = HashMap::new();
-        let disk;
-        let doc = match by_path(self.docs, path) {
-            Some(doc) => doc,
-            None => {
-                let Some(text) = crate::preproc::MacroEnv::read_source(self, path) else {
-                    return out;
-                };
-                let Some(lang) = language(Path::new(path)) else {
-                    return out;
-                };
-                let mut parsed = Doc::new(path, lang, text, 0);
-                parsed.parse();
-                disk = parsed;
-                &disk
+        let Some(doc) = by_path(self.docs, path) else {
+            if let Some(f) = self.find(function) {
+                self.indexed_vias(&f, None, &mut None, |call, name, via| {
+                    out.insert((call.line, call.column, name), via);
+                });
             }
+            return out;
         };
         let Some(func) = doc.functions.iter().find(|f| f.place.same(function)) else {
             return out;
@@ -1199,30 +1204,22 @@ impl<'a> Search<'a> {
     }
     fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
         let rust = self.is_rust(&p.path);
-        let mut list: Vec<_> = self
-            .docs
-            .values()
-            .filter(|d| (d.lang == "rust") == rust)
-            .flat_map(|doc| {
-                doc.functions
-                    .iter()
-                    .filter(move |f| {
-                        if incoming {
-                            f.calls.iter().any(|c| {
-                                c.name == p.name
-                                    || self.expanded_call_names(doc, c).contains(&p.name)
-                            })
-                        } else {
-                            f.place.name == p.name
-                        }
-                    })
-                    .map(FunctionView::editor)
-            })
-            .chain(self.table.candidates(&p.name, incoming).filter(|f| {
-                by_path(self.docs, &f.place.path).is_none()
-                    && (language(Path::new(&f.place.path)) == Some("rust")) == rust
-            }))
-            .collect();
+        let mut list: Vec<_> = if incoming {
+            let local = EditorCallers::default();
+            self.callers.unwrap_or(&local).matching(self, p, rust)
+        } else {
+            self.docs
+                .values()
+                .filter(|d| (d.lang == "rust") == rust)
+                .flat_map(|d| &d.functions)
+                .filter(|f| f.place.name == p.name)
+                .map(FunctionView::editor)
+                .collect()
+        };
+        list.extend(self.table.candidates(&p.name, incoming).filter(|f| {
+            by_path(self.docs, &f.place.path).is_none()
+                && (language(Path::new(&f.place.path)) == Some("rust")) == rust
+        }));
         list.sort_by(|a, b| (&a.place.path, a.place.line).cmp(&(&b.place.path, b.place.line)));
         list
     }
@@ -1508,7 +1505,12 @@ impl<'a> Search<'a> {
     pub fn graph_calls(&self, center: &Place, incoming: bool) -> Vec<Relation> {
         self.relations(center, incoming, true)
     }
-    fn incoming_sites(&self, caller: &FunctionView<'a>, target: &str) -> (Vec<Place>, Option<Via>) {
+    fn incoming_sites(
+        &self,
+        caller: &FunctionView<'a>,
+        target: &str,
+        disk: &mut Option<Doc>,
+    ) -> (Vec<Place>, Option<Via>) {
         let mut sites: Vec<Place> = caller.sites(Some(target)).collect();
         let mut via = None;
         if let Some(doc) = by_path(self.docs, &caller.place.path)
@@ -1539,13 +1541,9 @@ impl<'a> Search<'a> {
             }
         }
         if via.is_none() && !sites.is_empty() {
-            let vias = self.function_vias(&caller.place.path, &caller.place);
-            for site in &sites {
-                if let Some(found) = vias.get(&(site.line, site.column, target.to_owned())) {
-                    via = Some(found.clone());
-                    break;
-                }
-            }
+            self.indexed_vias(caller, Some(target), disk, |_, _, v| {
+                via = Some(v);
+            });
         }
         (sites, via)
     }
@@ -1554,10 +1552,15 @@ impl<'a> Search<'a> {
             return vec![];
         };
         if incoming {
+            // Candidates are sorted by source path. Keep just the current
+            // file while collecting macro evidence across adjacent callers.
+            let mut disk = None;
             self.incoming(f)
-                .take(81)
+                // Path analysis uses the 81st result to signal its own
+                // bounded search. The interactive graph pages every edge.
+                .take(if graph { usize::MAX } else { 81 })
                 .map(|caller| {
-                    let (sites, via) = self.incoming_sites(&caller, &center.name);
+                    let (sites, via) = self.incoming_sites(&caller, &center.name, &mut disk);
                     Relation {
                         sites,
                         place: caller.place,
@@ -1619,7 +1622,7 @@ impl<'a> Search<'a> {
                                 out[i].via = via;
                             }
                         }
-                    } else if out.len() < 81 {
+                    } else if graph || out.len() < 81 {
                         let mut defs = self.definitions(&c);
                         let mut is_macro = false;
                         if defs.is_empty() && !rust {

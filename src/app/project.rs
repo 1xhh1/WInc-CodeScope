@@ -16,7 +16,7 @@ pub struct Project {
     pub noted_only: bool,
     pub confirm_clear: bool,
     pub due: Option<Instant>,
-    loaded: bool,
+    pub(super) loaded: bool,
     pub failed: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -63,6 +63,8 @@ struct Stored {
     format: u32,
     root: PathBuf,
     history: Vec<Place>,
+    #[serde(default)]
+    scenes: Vec<scenes::Scene>,
     bookmarks: Vec<Place>,
     #[serde(default)]
     tags: Vec<Tag>,
@@ -130,6 +132,12 @@ impl App {
             return;
         }
         self.project.failed = false;
+        self.scenes.items = state
+            .scenes
+            .into_iter()
+            .filter(|s| s.valid(&self.index))
+            .take(scenes::LIMIT)
+            .collect();
         let pending = std::mem::take(&mut self.project.bookmarks);
         let mut bookmarks: Vec<Bookmark> = state
             .bookmarks
@@ -210,7 +218,7 @@ impl App {
             self.project.failed = true;
         }
     }
-    fn write_project(&self) -> std::io::Result<()> {
+    pub(super) fn write_project(&self) -> std::io::Result<()> {
         let Some(path) = self.index.settings_path() else {
             return Ok(());
         };
@@ -219,6 +227,7 @@ impl App {
         };
         let state = Stored {
             format: 1,
+            scenes: self.scenes.items.clone(),
             root,
             history: self
                 .trail

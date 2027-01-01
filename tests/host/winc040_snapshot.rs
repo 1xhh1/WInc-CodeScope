@@ -514,6 +514,134 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
                 }
             }};
         }
+        // Exercise the real panel hit regions against an isolated workspace. The
+        // clipboard transfer itself is tested on a private Windows station.
+        let flow_text="int speed;\nint raw;\nvoid update(void) {\n    speed = raw;\n    int demand = speed + 4;\n    publish(speed);\n    reset(&speed);\n}\n";
+        let flow_file=dir.join("motor.c");
+        std::fs::write(&flow_file,flow_text).unwrap();
+        let flow_at=Json::object([("line",Json::Number(1.)),("column",Json::Number(5.))]);
+        let flow_doc=Json::object([("path",text(&flow_file.to_string_lossy())),("language",text("c")),
+            ("document",Json::Number(198.)),("revision",Json::Number(1.)),("text",text(flow_text)),
+            ("selections",Json::Array(vec![Json::object([("start",flow_at.clone()),("end",flow_at)])]))]);
+        macro_rules! reading_frame {
+            ($key:expr,$editor:expr)=>{{
+                let mut reply=false;
+                loop{
+                    let body=rx.recv_timeout(limit).unwrap_or_else(|_|panic!("timeout waiting for {}",$key));
+                    let msg=Json::parse(&body).unwrap();
+                    match msg.get("method").and_then(Json::as_str).unwrap(){
+                        "winc/getEditor"|"winc/showInput"|"winc/readFile"=>{
+                            let value=match msg.get("method").and_then(Json::as_str).unwrap() {
+                                "winc/getEditor"=>$editor.clone(),
+                                "winc/showInput"=>Json::object([("value",text(if zh{"温度采样排查"}else{"Temperature sampling"}))]),
+                                _=>{
+                                    let path=msg.get("params").unwrap().get("path").unwrap().as_str().unwrap();
+                                    assert!(std::path::Path::new(path).canonicalize().unwrap().starts_with(dir.canonicalize().unwrap()));
+                                    Json::object([("text",text(&std::fs::read_to_string(path).unwrap()))])
+                                }
+                            };
+                            send(&Json::object([("jsonrpc",text("2.0")),("id",msg.get("id").unwrap().clone()),("result",value)]).compact());
+                            reply=true;
+                        }
+                        "winc/watchSelection"=>(),
+                        "winc/setInput"=>app.codescope_message(plugin,&body),
+                        "winc/render"=>{
+                            if body.contains($key) && (!body.contains("bookmarks-panel") || reply || !body.contains("Reading…") && !body.contains("读取中…")) {
+                                app.codescope_message(plugin,&body);
+                                settle_icons(&mut app);
+                                break body;
+                            }
+                        }
+                        _=>panic!("unexpected request while waiting for {}: {body}",$key),
+                    }
+                }
+            }};
+        }
+        settle_icons(&mut app);
+        send(&tap(&mut app,"tags"));
+        receive_bookmarks!(doc,true);
+        send(&tap(&mut app,"scene-save"));
+        reading_frame!("scene-resume-0",doc);
+        let first_light=Arc::clone(&app.appearance.themes.list(false)[0].palette);
+        for (w,theme) in [(256u32,"dark"),(448u32,"light")] {
+            app.palette=if theme=="dark"{Arc::clone(&dark_palette)}else{Arc::clone(&first_light)};
+            app.frame.renderer=Some(offscreen(&app,(1500.,1040.),1.));
+            app.drag_plugin_panel(w as f32+24.);
+            paint(&mut app);
+            send(&notification("winc/pageResized",Json::object([("page",text("explore")),("width",Json::Number(f64::from(w))),("height",Json::Number(content_height(&app).into()))])));
+            reading_frame!("scene-resume-0",doc);
+            save(&app,&format!("sessions-{locale}-{theme}-{w}"));
+            send(&tap(&mut app,"scene-remove-0"));
+            reading_frame!("scene-delete-0",doc);
+            send(&tap(&mut app,"scene-cancel"));
+            reading_frame!("scene-resume-0",doc);
+            send(&tap(&mut app,"tab-analysis"));
+            reading_frame!("context",doc);
+            send(&tap(&mut app,"context"));
+            reading_frame!("context-build",doc);
+            let prompt=if zh {"解释温度采样 🔎"} else {"Explain sensor readings"};
+            send(&enter_text(&mut app,"context-prompt",prompt));
+            reading_frame!("context-build",doc);
+            send(&tap(&mut app,"context-option-4"));
+            reading_frame!("context-build",doc);
+            send(&tap(&mut app,"context-build"));
+            let body=reading_frame!("context-copy-",doc);
+            assert!(body.matches(prompt).count() >= 2, "question missing in Markdown");
+            assert!(body.contains("sample_input") && body.contains("read_channel") && body.contains("on_change"),"{body}");
+            let (r,_)=app.hits.plugin_page.iter().find(|(_,h)|h.id.starts_with("context-copy-")).expect("no copy button");
+            assert!(r.x>=app.layout.plugin_panel.x && r.right()<=app.layout.plugin_panel.right() && r.w>0.);
+            save(&app,&format!("context-{locale}-{theme}-{w}"));
+            send(&tap(&mut app,"context-close"));
+            reading_frame!("flow",doc);
+            send(&tap(&mut app,"flow"));
+            let report=reading_frame!("flow-results",flow_doc);
+            assert!(report.contains("raw") && report.contains("demand") && report.contains("publish"),"{report}");
+            save(&app,&format!("flow-{locale}-{theme}-{w}"));
+            send(&tap(&mut app,"report-write"));
+            let filtered=reading_frame!("flow-results",doc);
+            assert!(!filtered.contains("publish") && filtered.contains("raw"));
+            let next=app.hits.plugin_page.iter().find(|(_,h)|h.id.starts_with("flow-next-")).unwrap().1.id.to_string();
+            send(&tap(&mut app,&next));
+            let deeper=reading_frame!("flow-back",doc);
+            assert!(deeper.contains("raw") && deeper.contains("speed"));
+            assert!(deeper.contains("speed → raw"),"{deeper}");
+            save(&app,&format!("flow-step-{locale}-{theme}-{w}"));
+            send(&tap(&mut app,"flow-back"));
+            reading_frame!("flow-results",doc);
+            let link=app.hits.plugin_page.iter().find(|(_,h)|h.id.starts_with("reference-")).unwrap().1.id.to_string();
+            send(&tap(&mut app,&link));
+            let (item,ack)=received.recv_timeout(limit).expect("flow source jump");
+            assert_eq!(item.targets[0].path,flow_file);
+            app.open_files(&item.targets);
+            ack.send(true).unwrap();
+            let until=Instant::now()+limit;
+            while app.editor.active().is_none_or(|d| d.is_pending() || d.path.as_ref()!=Some(&flow_file)) {
+                assert!(Instant::now()<until);
+                app.poll_loads();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(app.editor.active().unwrap().selection.head,flow_text.find("speed = raw;").unwrap());
+            reading_frame!("flow-results",doc);
+            send(&tap(&mut app,"report-close"));
+            reading_frame!("call-sites",doc);
+            send(&tap(&mut app,"tags"));
+            receive_bookmarks!(doc,true);
+            send(&tap(&mut app,"scenes"));
+            reading_frame!("scene-resume-0",doc);
+        }
+        send(&tap(&mut app,"scene-resume-0"));
+        let (item,ack)=received.recv_timeout(limit).expect("resume should open source");
+        assert_eq!(item.targets[0].path,input);
+        app.open_files(&item.targets);
+        ack.send(true).unwrap();
+        assert_eq!(app.editor.active().unwrap().selection.head,4);
+        reading_frame!("relationships",doc);
+        app.palette=Arc::clone(&dark_palette);
+        app.frame.renderer=Some(offscreen(&app,(1500.,1040.),1.));
+        app.drag_plugin_panel(width as f32+24.);
+        paint(&mut app);
+        send(&notification("winc/pageResized",Json::object([("page",text("explore")),("width",Json::Number(f64::from(width))),("height",Json::Number(content_height(&app).into()))])));
+        reading_frame!("relationships",doc);
         let caret = editor(false, 159, 1);
         send(&tap(&mut app, "tags"));
         let empty = receive_bookmarks!(caret, true);

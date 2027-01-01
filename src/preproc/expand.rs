@@ -1,6 +1,7 @@
 use super::*;
 use crate::source::{MAX_TEXT, is_header, source_text};
 use std::io::Read;
+use std::sync::Arc;
 const MAX_CHARS: usize = 8192;
 const MAX_NODES: usize = 4096;
 
@@ -181,7 +182,7 @@ fn substitute(
 
 pub(crate) trait MacroEnv {
     fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place>;
-    fn read_source(&self, path: &str) -> Option<String>;
+    fn read_source(&self, path: &str) -> Option<Arc<str>>;
 }
 
 pub(crate) struct IndexEnv<'a> {
@@ -192,9 +193,9 @@ impl MacroEnv for IndexEnv<'_> {
     fn macro_defs(&self, name: &str, origin: &str) -> Vec<Place> {
         self.index.search(self.docs).macro_defs(name, origin)
     }
-    fn read_source(&self, path: &str) -> Option<String> {
+    fn read_source(&self, path: &str) -> Option<Arc<str>> {
         if let Some(doc) = by_path(self.docs, path) {
-            return Some(doc.text.clone());
+            return Some(Arc::from(doc.text.as_str()));
         }
         let file = self.index.jump_path(path)?;
         let mut bytes = Vec::new();
@@ -203,14 +204,14 @@ impl MacroEnv for IndexEnv<'_> {
             .take(MAX_TEXT as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        source_text(bytes, is_header(path))
+        source_text(bytes, is_header(path)).map(Arc::from)
     }
 }
 
 struct Resolver<'a> {
     env: &'a dyn MacroEnv,
     origin: &'a str,
-    files: HashMap<String, String>,
+    files: HashMap<String, Arc<str>>,
     known: HashMap<String, Option<Definition>>,
     stack: HashSet<String>,
     chain: Vec<String>,

@@ -82,6 +82,7 @@ impl App {
             return;
         }
         self.restore.clear();
+        self.graph.clipped = false;
         self.graph.expanding = None;
         if !open {
             self.trace.reset_path();
@@ -122,9 +123,10 @@ impl App {
         };
         let start = Instant::now();
         let mut reads = 0;
-        while i < self.graph.nodes.len() && i < MAX_BRANCHES {
-            if reads >= 12 || start.elapsed() >= Duration::from_millis(8) {
-                self.graph.expanding = Some((i, Instant::now() + Duration::from_millis(12)));
+        let batch_size = if self.graph.nodes.len() > 128 { 64 } else { 12 };
+        while i < self.graph.nodes.len() {
+            if reads >= batch_size || start.elapsed() >= Duration::from_millis(8) {
+                self.graph.expanding = Some((i, Instant::now() + Duration::from_millis(1)));
                 break;
             }
             let n = &self.graph.nodes[i];
@@ -141,6 +143,8 @@ impl App {
             {
                 if n.loaded {
                     self.graph.nodes[i].expanded = true;
+                } else if self.graph.nodes.len() >= MAX_BRANCHES {
+                    self.graph.clipped = true;
                 } else {
                     let dir = n.dir;
                     let q = Query {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::references::flow::{self, Step};
 use crate::index::references::{Access, Job, Report};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,9 @@ pub struct Research {
     pub path: bool,
     pub sites: bool,
     pub callbacks: bool,
+    pub flow: bool,
+    pub previous: Option<Box<Research>>,
+    pub depth: usize,
     pub page: usize,
     pub filter: RefFilter,
     pub due: Option<Instant>,
@@ -58,7 +62,11 @@ impl Research {
         }
     }
     pub fn shows(&self, access: Access) -> bool {
-        self.path || self.filter.accepts(access)
+        self.path
+            || self.filter.accepts(access)
+            || self.flow
+                && access == Access::Both
+                && matches!(self.filter, RefFilter::Read | RefFilter::Write)
     }
     pub fn count(&self, filter: RefFilter) -> usize {
         self.result
@@ -142,6 +150,21 @@ impl App {
         if let Some(report) = self.research.job.as_ref().and_then(Job::poll) {
             self.research.job = None;
             self.research.due = None;
+            let mut report = report;
+            if self.research.flow {
+                let search = self.index.search(&self.docs);
+                for row in &mut report.rows {
+                    if let Some(edge) = &mut row.flow
+                        && let Some((p, step)) = &edge.next
+                        && (row.access == Access::Candidate
+                            || (*step != Step::Symbol
+                                && (search.definitions(p).len() != 1
+                                    || !search.macro_defs(&p.name, &p.path).is_empty())))
+                    {
+                        edge.next = None;
+                    }
+                }
+            }
             self.research.result = report;
             self.render();
         } else {
@@ -245,8 +268,121 @@ impl App {
             ..Default::default()
         };
     }
+    pub(super) fn flow_unavailable(&mut self) {
+        self.send("winc/notify",json!({"message":self.lang.text("Cannot identify one C/C++ variable. Check the definition or the index.","无法确定唯一的 C/C++ 变量，请核对定义和索引。")}));
+    }
+    fn flow_query(&self, doc: &Doc, at: (usize, usize)) -> Option<(String, Job)> {
+        let mode = flow::Options {
+            flags: self.profiles.linked.then(|| self.defines.clone()),
+        };
+        self.index.query_refs(&self.docs, doc, at, Some(mode))
+    }
+    fn begin_flow(&mut self, query: Option<(String, Job)>, follow: bool) {
+        let Some((title, job)) = query else {
+            self.flow_unavailable();
+            return;
+        };
+        self.next += 1;
+        let previous = follow.then(|| Box::new(std::mem::take(&mut self.research)));
+        self.research = Research {
+            flow: true,
+            depth: previous.as_ref().map_or(0, |r| r.depth + 1),
+            previous,
+            title,
+            stamp: self.next,
+            job: Some(job),
+            due: Some(Instant::now() + Duration::from_millis(40)),
+            ..Default::default()
+        };
+        self.render();
+    }
+    pub(super) fn flow_from_cursor(&mut self, id: u64, line: usize, col: usize) {
+        let query = self
+            .docs
+            .get(&id)
+            .and_then(|d| self.flow_query(d, (line, col)));
+        self.begin_flow(query, false);
+    }
+    pub(super) fn follow_flow(&mut self, d: &Doc, place: Place, step: &Step) {
+        let query = self.follow_query(d, &place, step);
+        self.begin_flow(query, true);
+    }
+    fn follow_query(&self, d: &Doc, place: &Place, step: &Step) -> Option<(String, Job)> {
+        let dest = flow::follow(d, place, step).filter(|p| {
+            d.word_offset(p.line, p.column)
+                .is_some_and(|(word, _)| word == p.name)
+        })?;
+        self.flow_query(d, (dest.line, dest.column))
+    }
+    fn next_flow(&mut self, key: &str) {
+        let Some((stamp, n)) = key.split_once('-') else {
+            return;
+        };
+        let r = &self.research;
+        if !r.flow || r.depth >= 8 || stamp.parse().ok() != Some(r.stamp) {
+            return;
+        }
+        let Some((mut p, step)) = n
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| r.result.rows.get(i))
+            .filter(|row| r.shows(row.access) && row.access != Access::Candidate)
+            .and_then(|row| row.flow.as_ref()?.next.clone())
+        else {
+            return;
+        };
+        if step != Step::Symbol {
+            let search = self.index.search(&self.docs);
+            let defs = search.definitions(&p);
+            if defs.len() != 1 || !search.macro_defs(&p.name, &p.path).is_empty() {
+                self.flow_unavailable();
+                return;
+            }
+            p = defs[0].clone();
+        }
+        if !self.index.includes(&p.path) {
+            self.flow_unavailable();
+            return;
+        }
+        self.pending
+            .retain(|_, w| !matches!(w, Waiting::FlowNext(..)));
+        if let Some(doc) = by_path(&self.docs, &p.path) {
+            let query = self.follow_query(doc, &p, &step);
+            self.begin_flow(query, true);
+        } else if self.index.authorized {
+            self.ask(
+                "winc/readFile",
+                json!({"path":p.path,"unsaved":true}),
+                Waiting::FlowNext(self.research.stamp, p, step),
+            );
+        } else {
+            self.flow_unavailable();
+        }
+    }
     pub(super) fn research_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
+            "flow" => {
+                self.pending.retain(|_, w| {
+                    !matches!(
+                        w,
+                        Waiting::References
+                            | Waiting::ReferencesAt(_)
+                            | Waiting::Flow
+                            | Waiting::FlowNext(..)
+                    )
+                });
+                self.ask("winc/getEditor", json!({"text":true}), Waiting::Flow);
+                return true;
+            }
+            "flow-back" if self.research.flow => {
+                if let Some(r) = self.research.previous.take() {
+                    self.research = *r;
+                }
+            }
+            _ if id.starts_with("flow-next-") => {
+                self.next_flow(&id[10..]);
+                return true;
+            }
             "call-sites" => self.call_sites(),
             "callbacks" => self.callbacks(),
             "call-path" | "entry-points" => {
@@ -273,8 +409,12 @@ impl App {
                     self.start_references_place(place);
                     return true;
                 }
-                self.pending
-                    .retain(|_, w| !matches!(w, Waiting::References));
+                self.pending.retain(|_, w| {
+                    !matches!(
+                        w,
+                        Waiting::References | Waiting::Flow | Waiting::FlowNext(..)
+                    )
+                });
                 self.ask("winc/getEditor", json!({"text":true}), Waiting::References);
                 return true;
             }

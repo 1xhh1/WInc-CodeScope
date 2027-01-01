@@ -64,7 +64,7 @@ impl Trail {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Direction {
     In,
     Out,
@@ -247,7 +247,9 @@ impl Branch {
     }
 }
 pub const MAX_DEPTH: usize = 8;
-pub const MAX_BRANCHES: usize = 420;
+// Bound automatic traversal, never the set of results for one function.
+// Stop between complete sibling groups. Manual exploration remains available.
+pub const MAX_BRANCHES: usize = 8192;
 
 // The preset is the initial view for a new center. Manual edits and
 // whole-tree commands belong to this graph, never to the saved preset.
@@ -275,15 +277,15 @@ impl Graph {
     pub fn populate(&mut self, parent: Option<usize>, dir: Direction, hits: Vec<Hit>, label: &str) {
         let mut children: Vec<usize> = vec![];
         let depth = parent.map_or(1, |i| self.nodes[i].depth + 1);
+        let mut seen = std::collections::HashSet::new();
         for hit in hits {
-            if self.nodes.len() >= MAX_BRANCHES || children.len() >= 80 {
-                self.clipped = true;
-                break;
-            }
-            if children
-                .iter()
-                .any(|&i| self.nodes[i].hit.place.same(&hit.place))
-            {
+            let p = &hit.place;
+            if !seen.insert((
+                p.path.replace('/', "\\").to_ascii_lowercase(),
+                p.line,
+                p.column,
+                p.name.clone(),
+            )) {
                 continue;
             }
             let mut cursor = parent;

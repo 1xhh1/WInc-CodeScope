@@ -2,6 +2,7 @@
 mod locale;
 mod app;
 mod c_macros;
+mod clipboard;
 mod diagram;
 mod index;
 mod model;
