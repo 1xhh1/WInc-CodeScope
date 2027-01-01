@@ -41,6 +41,7 @@ impl App {
                     | Waiting::Sites(_)
             )
         });
+        self.project.confirm_clear = false;
         self.task = task;
     }
 

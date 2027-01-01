@@ -1,9 +1,10 @@
-# CodeScope 1.9.0
+# CodeScope 1.9.1
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.9.1** Separates the current cursor from saved bookmarks. Fold files, search by line and column, and use **With notes** to find annotated locations. Clearing all bookmarks now asks for confirmation.
 - **1.9.0** Groups the panel into Calls, Analysis, Bookmarks and Project. Choose Trace in Calls to walk one branch at a time and return to any previous step.
 
 - **1.8.1**: Complete function and macro eye previews. Function previews now show the full definition up to its closing brace (bounded to 400 lines) in open editor buffers and unopened workspace files, including CRLF/LF-normalized host reads. Macro previews show only the `#define` definition with continuation lines and recognize `#if`/`#ifdef`/`#elif`/`#else`/`#endif` boundaries, adding an adjacent condition guard only when directly next to the definition and never pulling in unrelated code.
@@ -75,7 +76,11 @@ The file and line above the graph link to the center definition. Locking the gra
 
 Use Back and Forward to revisit functions. The filter menu lets you exclude names and prefixes, hide macros, avoid duplicate expansion and choose 1–4 levels. Open **Analysis** for **Read/write**, **Call path**, **Entry points**, **Call sites** and **Callbacks**. Read/write is also available from the preview and Project symbols pages. Place the cursor on a variable or select a symbol, then use **Read/write** to inspect definitions, reads and writes. The report counts and filters each category; click a result to jump. Indirect calls, aliases, overloads and macros can make static analysis incomplete.
 
-Open History to revisit functions. Open the Bookmarks tab to bookmark the exact cursor position with an optional note. **Bookmark cursor** reads the current editor cursor and stores its file, line and column. The card shows the target, its source line and every saved bookmark; click a name or the open icon to jump back, use the edit icon for notes and the delete icon to remove one. **Ctrl+Alt+B** toggles a bookmark at the cursor. Each authorized workspace keeps up to 200 bookmarks, 160 visits, graph preferences and three profiles locally. Old function bookmarks and notes migrate automatically.
+Open History to revisit functions. In **Bookmarks**, check the file and position at the top, type an optional note, then press Enter or click **Add bookmark**. **Ctrl+Alt+B** toggles the bookmark at the editor cursor. If you move the cursor, click refresh to load the new position and its note.
+
+Under **Saved**, click a file heading to fold it or click a bookmark row to jump to its line and column. Use the pencil to edit a note, Enter to save, or Esc to cancel. Search by symbol, file, location or note. Combine terms such as `AppCtrl L173:79` with **With notes**. Esc in the search box restores the previous file folds. **Clear all** asks before deleting every bookmark in the workspace, including filtered ones. Import and export use JSON.
+
+Each authorized workspace keeps up to 200 bookmarks, 160 visits, graph preferences and three profiles locally. Old function bookmarks and notes migrate automatically.
 
 ## Check conditional code
 

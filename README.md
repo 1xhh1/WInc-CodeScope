@@ -6,11 +6,17 @@ CodeScope 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C
 
 `https://github.com/1xhh1/CodeScope-colors.git`
 
-[下载已发布的 1.8.1 编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.8.1/xhh.codescope-1.8.1-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
+[下载 1.9.1 编辑器着色版 ZIP · Windows x64](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.9.1/xhh.codescope-1.9.1-editor-colors-windows-x64.zip) · [安装与更新说明](docs/updates.md)。离线 ZIP 不登记 Git 更新源。着色版订阅 C/C++ 文档，在面板点「灰显代码」即可标出明确无效的条件分支。已有轻量版订阅继续走原渠道。
 
 **把光标放在标识符上，点标签栏的 CodeScope 图标，或按 Ctrl+Alt+G / Ctrl+F9。** 在编辑器内右键也可选 **CodeScope · Toggle Panel**（中文为「CodeScope · 切换面板」），有无选区均可。窗口过窄时 Winc 可能隐藏右侧面板，可尝试拉宽窗口。
 
-## 1.9.0 工作区改版（开发版）
+## 1.9.1 书签面板
+
+上方显示光标所在的文件、行列和符号。输入备注后按 Enter 保存，或在编辑器按 **Ctrl+Alt+B** 快速添加或移除。下方书签按文件分组，按行列排序。点击文件标题折叠或展开，点击书签行跳转，点铅笔编辑备注。编辑时按 Esc 取消。
+
+可组合搜索文件、符号、行列和备注，例如 `AppCtrl L173:79`。选择「有备注」只看写过备注的位置。在搜索框按 Esc 清除筛选并恢复原来的折叠状态。清空操作会先显示整个工作区将删除的书签总数。
+
+## 1.9.0 工作区改版
 
 「调用」默认显示关系图。点「逐层追踪」可沿上游或下游逐层查看定义，点「返回上层」退一步，点路径中的函数名回到该层。路径内切换预览和调用点会保留编辑器光标与图中心。点「返回图谱」或「返回列表」继续看原图。
 
@@ -18,7 +24,7 @@ CodeScope 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C
 
 在「调用」工具栏上切换方向、列表、锁定和自动预览。点函数名跳定义，点行号看调用位置，点眼睛仅预览，加减号控制单支展开。图钉或 Ctrl+Alt+L 固定中心函数。亮起的眼睛标记正在预览的节点，四角框的勾号表示自动预览。窄面板保留分区文字，悬停图标可以查看操作说明。
 
-[查看 28 组功能的入口与验证范围](docs/panel-map.zh.md)。本地构建请使用下方 1.9.0 安装包。正式发布后，[1.9.0 着色版附件](https://github.com/1xhh1/WInc-CodeScope/releases/download/v1.9.0/xhh.codescope-1.9.0-editor-colors-windows-x64.zip) 才会可用。
+[查看 28 组功能的入口与验证范围](docs/panel-map.zh.md) · [1.9.1 正式版与校验文件](https://github.com/1xhh1/WInc-CodeScope/releases/tag/v1.9.1)
 
 **1.8.1** 完善调用图小眼睛预览：函数预览按定义范围完整显示到闭合大括号（最多 400 行），覆盖已打开的编辑器缓冲和未打开的工作区文件，并兼容宿主读取时的 CRLF/LF 换行归一化。宏预览只显示对应 `#define` 定义及续行，识别 `#if/#ifdef/#elif/#else/#endif` 边界，仅在紧邻定义时附带守卫或分支指令，避免显示无关内容。
 
@@ -80,8 +86,8 @@ CodeScope 是 Windows x64 上的 Winc 代码阅读插件，面向嵌入式 C、C
 
 | dist 下的安装包 | 选择方式 |
 | --- | --- |
-| `xhh.codescope-1.9.0-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
-| `xhh.codescope-1.9.0-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
+| `xhh.codescope-1.9.1-editor-colors-windows-x64.zip` | 推荐。可在源码编辑区灰显无效分支。Winc 会订阅 C/C++ 文档，打开相关文件时可能启动插件进程。 |
+| `xhh.codescope-1.9.1-lite-windows-x64.zip` | 轻量版只在面板显示条件分支，不订阅文档。其余功能相同。 |
 
 可选轻量版更新源为 https://github.com/1xhh1/CodeScope-lite.git 。1.4.1 及以前无版本类型后缀的 ZIP 是轻量版。从 1.5.1 起两个安装包均明确标注版本类型。
 

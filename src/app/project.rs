@@ -11,6 +11,10 @@ const NOTE_LIMIT: usize = 2048;
 #[derive(Default)]
 pub struct Project {
     pub bookmarks: Vec<Bookmark>,
+    // UI state belongs to this workspace only. Never serialize it with the bookmarks.
+    pub collapsed_files: std::collections::BTreeSet<String>,
+    pub noted_only: bool,
+    pub confirm_clear: bool,
     pub due: Option<Instant>,
     loaded: bool,
     pub failed: bool,
@@ -105,10 +109,9 @@ impl App {
                 .profiles
                 .iter()
                 .any(|f| crate::preproc::flags(f).is_none())
-            || state
-                .tags
-                .iter()
-                .any(|tag| tag.text.len() > NOTE_LIMIT || tag.text.contains(['\0', '\n', '\r']))
+            || state.tags.iter().any(|tag| {
+                tag.text.chars().count() > NOTE_LIMIT || tag.text.contains(['\0', '\n', '\r'])
+            })
             || state
                 .history
                 .iter()
@@ -151,7 +154,7 @@ impl App {
             }
         }
         for anchor in state.bookmark_anchors {
-            if anchor.anchor.len() > ANCHOR_LIMIT
+            if anchor.anchor.chars().count() > ANCHOR_LIMIT
                 || anchor.anchor.chars().any(|c| c.is_control())
                 || !self.index.includes(&anchor.path)
             {
@@ -194,6 +197,7 @@ impl App {
         }
     }
     pub(super) fn changed_project(&mut self) {
+        self.project.confirm_clear = false;
         if self.project.loaded && !self.project.failed {
             self.project.due = Some(Instant::now() + Duration::from_millis(240));
         }
@@ -276,7 +280,7 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn bookmark_has_draft(&self) -> bool {
+    pub(crate) fn bookmark_has_draft(&self) -> bool {
         let saved = self
             .bookmark_target
             .as_ref()
@@ -464,6 +468,7 @@ impl App {
                 .lang
                 .text("Unsupported bookmarks file.", "不支持的书签文件版本。"));
         }
+        let update_cursor = !self.bookmark_has_draft();
         let mut imported = 0;
         for mut bookmark in file.bookmarks {
             let place = &mut bookmark.place;
@@ -501,6 +506,12 @@ impl App {
             }
         }
         if imported > 0 {
+            if update_cursor
+                && let Some(target) = &self.bookmark_target
+                && let Some(b) = self.project.bookmarks.iter().find(|b| b.place.same(target))
+            {
+                self.set_cursor_note(b.note.clone());
+            }
             self.changed_project();
         }
         Ok(imported)
@@ -595,13 +606,28 @@ impl App {
             .bookmarks
             .iter()
             .position(|b| b.place.same(&place));
+        // A click in the editor between capture and save must not copy the previous
+        // note to a different file, or overwrite the note already stored there.
+        if action == BookmarkAction::Save && old_target.as_ref().is_some_and(|p| !p.same(&place)) {
+            self.bookmark_notice(self.lang.text(
+                "Cursor moved. Return to the displayed location to save, or refresh to load the new position.",
+                "光标已移动。请回到面板所示位置保存，或点刷新载入新位置。",
+            ));
+            self.render();
+            return;
+        }
         self.bookmark_target = Some(place.clone());
+        if !matches!(action, BookmarkAction::Refresh) {
+            self.project
+                .collapsed_files
+                .remove(&crate::index::key(&place.path));
+        }
         match action {
             BookmarkAction::Refresh => {
-                self.bookmark_draft = existing
+                let note = existing
                     .map(|i| self.project.bookmarks[i].note.clone())
                     .unwrap_or_default();
-                self.bookmark_edit = None;
+                self.set_cursor_note(note);
                 self.render();
             }
             BookmarkAction::Save => {
@@ -613,8 +639,7 @@ impl App {
                 self.save_bookmark_note(place.clone(), note.clone(), anchor.clone());
                 if existing.is_some() || self.project.bookmarks.iter().any(|b| b.place.same(&place))
                 {
-                    self.bookmark_draft = note;
-                    self.bookmark_edit = None;
+                    self.set_cursor_note(note);
                 }
                 self.render();
             }
@@ -624,16 +649,8 @@ impl App {
                     return;
                 }
                 if let Some(i) = existing {
-                    self.project.bookmarks.remove(i);
-                    if let Some(edit) = self.bookmark_edit {
-                        if edit == i {
-                            self.bookmark_edit = None;
-                        } else if edit > i {
-                            self.bookmark_edit = Some(edit - 1);
-                        }
-                    }
-                    self.bookmark_draft.clear();
-                    self.changed_project();
+                    self.remove_bookmark(i);
+                    self.set_cursor_note(String::new());
                 } else {
                     let note = if self.task == Task::Bookmarks
                         && old_target.as_ref().is_some_and(|t| t.same(&place))
@@ -645,7 +662,7 @@ impl App {
                     let before = self.project.bookmarks.len();
                     self.save_bookmark_note(place.clone(), note.clone(), anchor.clone());
                     if self.project.bookmarks.len() > before {
-                        self.bookmark_draft = note;
+                        self.set_cursor_note(note);
                     }
                 }
                 self.render();
@@ -668,15 +685,82 @@ impl App {
             && self.bookmark_draft == bookmark.note;
         bookmark.note = Self::clean_note(&self.bookmark_edit_draft);
         if sync {
-            self.bookmark_draft.clone_from(&bookmark.note);
+            let note = bookmark.note.clone();
+            self.set_cursor_note(note);
         }
-        self.bookmark_edit_draft = bookmark.note.clone();
+        self.bookmark_edit_draft.clear();
         self.bookmark_edit = None;
         self.changed_project();
         self.render();
     }
+    // Winc retains the text of existing fields across renders. Only replace
+    // it on explicit changes, never on a redraw while the user is typing.
+    fn set_cursor_note(&mut self, note: String) {
+        if self.bookmark_draft != note {
+            self.sync_bookmark_input("bookmark-note", &note);
+            self.bookmark_draft = note;
+        }
+    }
+    fn sync_bookmark_input(&mut self, id: &str, value: &str) {
+        if self.opened && self.task == Task::Bookmarks {
+            self.send(
+                "winc/setInput",
+                json!({"page":"explore","id":id,"value":value}),
+            );
+        }
+    }
+    fn reset_bookmark_filters(&mut self) {
+        self.project.noted_only = false;
+        if !self.bookmark_query.is_empty() {
+            self.bookmark_query.clear();
+            self.sync_bookmark_input("bookmark-search", "");
+        }
+    }
+    fn remove_bookmark(&mut self, i: usize) {
+        let removed = self.project.bookmarks.remove(i);
+        if self
+            .bookmark_target
+            .as_ref()
+            .is_some_and(|t| t.same(&removed.place))
+            && self.bookmark_draft == removed.note
+        {
+            self.set_cursor_note(String::new());
+        }
+        if let Some(edit) = self.bookmark_edit {
+            if edit == i {
+                self.bookmark_edit = None;
+                self.bookmark_edit_draft.clear();
+            } else if edit > i {
+                self.bookmark_edit = Some(edit - 1);
+            }
+        }
+        if self.project.bookmarks.is_empty() {
+            self.project.collapsed_files.clear();
+            self.reset_bookmark_filters();
+        }
+        self.changed_project();
+    }
+    pub(super) fn arrived_at_bookmark(&mut self, p: &Place) {
+        if self.task == Task::Bookmarks
+            && !self.bookmark_has_draft()
+            && let Some(saved) = self.project.bookmarks.iter().find(|b| b.place.same(p))
+        {
+            self.bookmark_target = Some(saved.place.clone());
+            self.set_cursor_note(saved.note.clone());
+        }
+    }
     pub(super) fn bookmark_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
+            "bookmark-noted" => {
+                self.project.noted_only = !self.project.noted_only;
+                self.render();
+                true
+            }
+            "bookmark-filter-clear" | "bookmark-show-all" => {
+                self.reset_bookmark_filters();
+                self.render();
+                true
+            }
             "bookmark-refresh" => {
                 self.request_bookmark(BookmarkAction::Refresh);
                 true
@@ -699,25 +783,31 @@ impl App {
                         .iter()
                         .position(|b| b.place.same(&target))
                 {
-                    self.project.bookmarks.remove(i);
-                    if let Some(edit) = self.bookmark_edit {
-                        if edit == i {
-                            self.bookmark_edit = None;
-                        } else if edit > i {
-                            self.bookmark_edit = Some(edit - 1);
-                        }
-                    }
-                    self.bookmark_draft.clear();
-                    self.changed_project();
+                    self.remove_bookmark(i);
+                    self.set_cursor_note(String::new());
                 }
                 self.render();
                 true
             }
             "clear-bookmarks" | "clear-tags" => {
+                self.project.confirm_clear = !self.project.bookmarks.is_empty();
+                self.render();
+                true
+            }
+            "bookmark-clear-cancel" => {
+                self.project.confirm_clear = false;
+                self.render();
+                true
+            }
+            "bookmark-clear-confirm"
+                if self.project.confirm_clear && self.task == Task::Bookmarks =>
+            {
                 self.project.bookmarks.clear();
+                self.project.collapsed_files.clear();
+                self.reset_bookmark_filters();
                 self.bookmark_edit = None;
                 self.bookmark_edit_draft.clear();
-                self.bookmark_draft.clear();
+                self.set_cursor_note(String::new());
                 self.changed_project();
                 self.render();
                 true
@@ -758,6 +848,19 @@ impl App {
                 true
             }
             _ => {
+                if let Some(file) = id
+                    .strip_prefix("bookmark-group-")
+                    .or_else(|| id.strip_prefix("bookmark-fold-"))
+                    .and_then(|key| key.parse::<usize>().ok())
+                    .and_then(|i| self.project.bookmarks.get(i))
+                    .map(|b| crate::index::key(&b.place.path))
+                {
+                    if !self.project.collapsed_files.remove(&file) {
+                        self.project.collapsed_files.insert(file);
+                    }
+                    self.render();
+                    return true;
+                }
                 if let Some(i) = id
                     .strip_prefix("bookmark-open-")
                     .or_else(|| id.strip_prefix("tag-open-"))
@@ -770,12 +873,32 @@ impl App {
                 }
                 if let Some(i) = id
                     .strip_prefix("bookmark-edit-")
+                    .or_else(|| id.strip_prefix("bookmark-annotate-"))
                     .or_else(|| id.strip_prefix("tag-edit-"))
                     .and_then(|s| s.parse::<usize>().ok())
                 {
                     if let Some(saved) = self.project.bookmarks.get(i) {
+                        if self.bookmark_edit == Some(i) {
+                            return true;
+                        }
+                        let note = saved.note.clone();
+                        if let Some(other) = self.bookmark_edit {
+                            if self
+                                .project
+                                .bookmarks
+                                .get(other)
+                                .is_some_and(|b| self.bookmark_edit_draft != b.note)
+                            {
+                                self.bookmark_notice(self.lang.text(
+                                    "Save or cancel the open note before editing another.",
+                                    "请先保存或取消正在编辑的备注。",
+                                ));
+                                return true;
+                            }
+                            self.sync_bookmark_input("bookmark-edit-text", &note);
+                        }
                         self.bookmark_edit = Some(i);
-                        self.bookmark_edit_draft = saved.note.clone();
+                        self.bookmark_edit_draft = note;
                         self.switch_task(Task::Bookmarks);
                         self.render();
                     }
@@ -787,24 +910,7 @@ impl App {
                     .and_then(|s| s.parse::<usize>().ok())
                 {
                     if i < self.project.bookmarks.len() {
-                        let removed = self.project.bookmarks.remove(i);
-                        if self
-                            .bookmark_target
-                            .as_ref()
-                            .is_some_and(|t| t.same(&removed.place))
-                            && self.bookmark_draft == removed.note
-                        {
-                            self.bookmark_draft.clear();
-                        }
-                        if let Some(edit) = self.bookmark_edit {
-                            if edit == i {
-                                self.bookmark_edit = None;
-                                self.bookmark_edit_draft.clear();
-                            } else if edit > i {
-                                self.bookmark_edit = Some(edit - 1);
-                            }
-                        }
-                        self.changed_project();
+                        self.remove_bookmark(i);
                         self.render();
                     }
                     return true;

@@ -18,18 +18,26 @@ fn codescope_hover(app: &mut App, point: (f32, f32), expected: &[&str]) {
 #[cfg(windows)]
 #[test]
 fn codescope_040_click_and_paint() {
-    codescope_graph("en-US", 400, false);
+    codescope_graph("en-US", 400, false, false);
 }
 
 #[cfg(windows)]
 #[test]
 fn codescope_040_toolbar() {
-    codescope_graph("en-US", 594, true);
-    codescope_graph("zh-CN", 594, true);
+    codescope_graph("en-US", 594, true, false);
+    codescope_graph("zh-CN", 594, true, false);
 }
 
 #[cfg(windows)]
-fn codescope_graph(locale: &str, width: u32, controls: bool) {
+#[test]
+fn codescope_040_bookmarks() {
+    for locale in ["en-US", "zh-CN"] {
+        codescope_graph(locale, 594, true, true);
+    }
+}
+
+#[cfg(windows)]
+fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: bool) {
     let zh = locale == "zh-CN";
     winc_i18n::set_locale(if zh {
         winc_i18n::Locale::ZhCn
@@ -42,6 +50,10 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
     use std::time::{Duration, Instant};
     let dir = sample_folder(if !controls {
         "codescope-panel"
+    } else if bookmarks_only && zh {
+        "codescope-bookmarks-zh"
+    } else if bookmarks_only {
+        "codescope-bookmarks-en"
     } else if zh {
         "codescope-zh"
     } else {
@@ -376,6 +388,386 @@ fn codescope_graph(locale: &str, width: u32, controls: bool) {
             write_png(&PathBuf::from(out).join(format!("{name}.png")), image).unwrap();
         }
     };
+    if bookmarks_only {
+        // Deliberately repeat a function across three lines and use a long header name.
+        // Provide real getEditor snapshots, including files outside the graph's document cache.
+        let saved_path = dir.join("Proj_Code/00_ASW/Core0/AppCtrl/AppCtrl.c");
+        let header = dir.join("Proj_Code/01_BSW/Src/Dem/Dem_InitState_Implementation.h");
+        let saved = format!(
+            "{}void Dem_Serve(void)\n  {{\n{}    Rte_Call_DiagnosticMonitor_0xC02_SetStatus(DEM_EVENT_STATUS_FAILED);         \n{}\n}}\n",
+            "\n".repeat(161),
+            "\n".repeat(9),
+            "\n".repeat(6)
+        );
+        let current = format!(
+            "{}Dem_InitState_TestMasterInState(\n    void);\n",
+            "\n".repeat(158)
+        );
+        for (path, contents) in [(&saved_path, &saved), (&header, &current)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let editor = |saved_file: bool, line: u32, col: u32| {
+            let pt = Json::object([
+                ("line", Json::Number(line.into())),
+                ("column", Json::Number(col.into())),
+            ]);
+            Json::object([
+                (
+                    "path",
+                    text(&(if saved_file { &saved_path } else { &header }).to_string_lossy()),
+                ),
+                ("text", text(if saved_file { &saved } else { &current })),
+                ("document", Json::Number(if saved_file { 87. } else { 88. })),
+                ("revision", Json::Number(1.)),
+                ("language", text("c")),
+                (
+                    "selections",
+                    Json::Array(vec![Json::object([("start", pt.clone()), ("end", pt)])]),
+                ),
+            ])
+        };
+        let tap = |app: &mut App, id: &str| {
+            let r = app
+                .hits
+                .plugin_page
+                .iter()
+                .find(|(_, h)| &*h.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .0;
+            assert!(
+                r.x >= app.layout.plugin_panel.x
+                    && r.right() <= app.layout.plugin_panel.right()
+                    && r.w > 0.
+                    && r.h > 0.,
+                "clipped {id}: {r:?}"
+            );
+            app.code_fake_sent(plugin);
+            // Hit the visible line number, not the note link in the middle of a row.
+            let point = if id.starts_with("bookmark-open-") {
+                (r.x + 24., r.y + 15.)
+            } else {
+                (r.x + r.w / 2., r.y + r.h / 2.)
+            };
+            click(app, point);
+            app.on_mouse_move(0., 0.);
+            app.code_fake_sent(plugin)
+                .into_iter()
+                .find(|m| m.contains("winc/click") && m.contains(&format!("\"{id}\"")))
+                .unwrap_or_else(|| panic!("wrong hit for {id}"))
+        };
+        let enter_text = |app: &mut App, id: &str, value: &str| {
+            let page = app.shown_panel_page().unwrap();
+            app.focus_page_field(page, id.into());
+            app.focused_page_field().unwrap().field.select_all();
+            app.code_fake_sent(plugin);
+            app.insert_field_text(value);
+            app.flush_page_inputs();
+            app.code_fake_sent(plugin)
+                .into_iter()
+                .find(|s| s.contains("winc/input") && s.contains(id))
+                .unwrap_or_else(|| panic!("no input for {id}"))
+        };
+        let press_field = |app: &mut App, key, id: &str, event: &str| {
+            app.code_fake_sent(plugin);
+            assert!(app.page_field_key(&winit::keyboard::Key::Named(key), false));
+            let messages = app.code_fake_sent(plugin);
+            messages
+                .iter()
+                .find(|m| m.contains(event) && m.contains(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {event} for {id}: {messages:?}"))
+        };
+        use winit::keyboard::NamedKey;
+        macro_rules! receive_bookmarks {
+            ($editor:expr, $wait:expr) => {{
+                let mut replied = !$wait;
+                loop {
+                    let raw = rx.recv_timeout(limit).unwrap();
+                    let msg = Json::parse(&raw).unwrap();
+                    match msg.get("method").and_then(Json::as_str).unwrap() {
+                        "winc/getEditor" => {
+                            send(
+                                &Json::object([
+                                    ("jsonrpc", text("2.0")),
+                                    ("id", msg.get("id").unwrap().clone()),
+                                    ("result", $editor.clone()),
+                                ])
+                                .compact(),
+                            );
+                            replied = true;
+                        }
+                        "winc/setInput" => app.codescope_message(plugin, &raw),
+                        "winc/render"
+                            if replied
+                                && raw.contains("bookmarks-panel")
+                                && !raw.contains("Reading…")
+                                && !raw.contains("读取中…") =>
+                        {
+                            app.codescope_message(plugin, &raw);
+                            settle_icons(&mut app);
+                            break raw;
+                        }
+                        "winc/render" | "winc/watchSelection" | "winc/notify" => (),
+                        _ => panic!("{raw}"),
+                    }
+                }
+            }};
+        }
+        let caret = editor(false, 159, 1);
+        send(&tap(&mut app, "tags"));
+        let empty = receive_bookmarks!(caret, true);
+        assert!(empty.contains("bookmark-save"));
+        save(&app, &format!("saved-empty-{locale}"));
+        for (line, col) in [(181, 2), (173, 79), (163, 3)] {
+            send(&notification(
+                "winc/action",
+                Json::object([("action", text("bookmark"))]),
+            ));
+            let frame = receive_bookmarks!(editor(true, line, col), true);
+            assert!(
+                frame.contains("bookmark-open-0"),
+                "missing saved row {frame}"
+            );
+        }
+        save(&app, &format!("saved-current-{locale}"));
+        send(&tap(&mut app, "bookmark-refresh"));
+        let filled = receive_bookmarks!(caret, true);
+        assert!(filled.contains("bookmark-open-2") && filled.contains("Dem_Serve"));
+        let light = Arc::clone(&app.appearance.themes.list(false)[0].palette);
+        for (w, dark) in [
+            (594, true),
+            (256, true),
+            (336, false),
+            (448, false),
+            (624, false),
+            (624, true),
+        ] {
+            app.palette = if dark {
+                Arc::clone(&dark_palette)
+            } else {
+                Arc::clone(&light)
+            };
+            app.frame.renderer = Some(offscreen(&app, (1500., 1040.), 1.));
+            app.drag_plugin_panel(w as f32 + 24.);
+            paint(&mut app);
+            send(&notification(
+                "winc/pageResized",
+                Json::object([
+                    ("page", text("explore")),
+                    ("width", Json::Number(f64::from(w))),
+                    ("height", Json::Number(content_height(&app).into())),
+                ]),
+            ));
+            let frame = receive_bookmarks!(caret, false);
+            assert!(frame.contains("L159:1") && frame.contains("L173:79"));
+            for id in [
+                "bookmark-refresh",
+                "bookmark-save",
+                "bookmark-import",
+                "bookmark-export",
+                "bookmark-edit-0",
+                "bookmark-delete-0",
+                "bookmark-edit-1",
+                "bookmark-edit-2",
+            ] {
+                let r = app
+                    .hits
+                    .plugin_page
+                    .iter()
+                    .find(|(_, h)| &*h.id == id)
+                    .unwrap_or_else(|| panic!("missing {id} at {w}"))
+                    .0;
+                assert!(
+                    r.x >= app.layout.plugin_panel.x
+                        && r.right() <= app.layout.plugin_panel.right()
+                        && r.h > 0.
+                        && r.w > 0.,
+                    "clipped {id} at {w}"
+                );
+            }
+            let button = |id: &str| {
+                app.hits
+                    .plugin_page
+                    .iter()
+                    .find(|(_, h)| &*h.id == id)
+                    .unwrap()
+                    .0
+            };
+            for i in 0..3 {
+                let pen = button(&format!("bookmark-edit-{i}"));
+                let delete = button(&format!("bookmark-delete-{i}"));
+                assert!(
+                    (pen.y - delete.y).abs() < 1. && pen.right() <= delete.x,
+                    "action wrap at {w}: {pen:?} {delete:?}"
+                );
+            }
+            let theme = if dark { "dark" } else { "light" };
+            save(&app, &format!("saved-group-{locale}-{theme}-{w}"));
+            if w == 256 || w == 336 {
+                send(&tap(&mut app, "bookmark-edit-1"));
+                assert!(receive_bookmarks!(caret, false).contains("bookmark-edit-text"));
+                send(&enter_text(
+                    &mut app,
+                    "bookmark-edit-text",
+                    if zh {
+                        "检查故障状态上报条件"
+                    } else {
+                        "Check diagnostic status"
+                    },
+                ));
+                paint(&mut app);
+                save(&app, &format!("saved-inline-{locale}-{theme}-{w}"));
+                send(&tap(&mut app, "bookmark-edit-cancel"));
+                assert!(!receive_bookmarks!(caret, false).contains("bookmark-edit-text"));
+                send(&tap(&mut app, "bookmark-fold-0"));
+                assert!(!receive_bookmarks!(caret, false).contains("bookmark-open-2"));
+                send(&tap(&mut app, "bookmark-fold-0"));
+                assert!(receive_bookmarks!(caret, false).contains("bookmark-open-2"));
+            }
+        }
+        let note = if zh {
+            "检查故障状态上报条件"
+        } else {
+            "Check when the diagnostic event is reported"
+        };
+        send(&tap(&mut app, "bookmark-edit-1"));
+        assert!(receive_bookmarks!(caret, false).contains("bookmark-edit-text"));
+        send(&enter_text(&mut app, "bookmark-edit-text", note));
+        paint(&mut app);
+        save(&app, &format!("saved-edit-{locale}"));
+        if zh {
+            send(&tap(&mut app, "bookmark-edit-save"));
+        } else {
+            send(&press_field(
+                &mut app,
+                NamedKey::Enter,
+                "bookmark-edit-text",
+                "winc/submit",
+            ));
+        }
+        let edited = receive_bookmarks!(caret, false);
+        assert!(edited.contains(note) && !edited.contains("bookmark-edit-text"));
+        save(&app, &format!("saved-noted-{locale}"));
+        {
+            send(&enter_text(&mut app, "bookmark-search", "AppCtrl L173:79"));
+            let found = receive_bookmarks!(caret, false);
+            assert!(found.contains("bookmark-open-1") && !found.contains("bookmark-open-0"));
+            send(&press_field(
+                &mut app,
+                NamedKey::Escape,
+                "bookmark-search",
+                "winc/key",
+            ));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-open-0"));
+            assert_eq!(app.focused_page_field().unwrap().field.text(), "");
+            send(&tap(&mut app, "bookmark-noted"));
+            let filtered = receive_bookmarks!(caret, false);
+            assert!(filtered.contains("bookmark-open-1") && !filtered.contains("bookmark-open-2"));
+            save(&app, &format!("saved-filtered-{locale}"));
+            send(&tap(&mut app, "bookmark-noted"));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-open-2"));
+            send(&tap(&mut app, "bookmark-group-0"));
+            let closed = receive_bookmarks!(caret, false);
+            assert!(!closed.contains("bookmark-open-1"));
+            save(&app, &format!("saved-collapsed-{locale}"));
+            send(&tap(&mut app, "bookmark-group-0"));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-open-1"));
+            send(&tap(&mut app, "clear-bookmarks"));
+            let confirm = receive_bookmarks!(caret, false);
+            assert!(
+                confirm.contains("bookmark-clear-confirm") && confirm.contains("bookmark-open-2")
+            );
+            save(&app, &format!("saved-confirm-{locale}"));
+            send(&tap(&mut app, "bookmark-clear-cancel"));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-open-2"));
+            send(&tap(&mut app, "bookmark-annotate-1"));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-edit-text"));
+            send(&enter_text(&mut app, "bookmark-edit-text", "discard draft"));
+            send(&press_field(
+                &mut app,
+                NamedKey::Escape,
+                "bookmark-edit-text",
+                "winc/key",
+            ));
+            let cancelled = receive_bookmarks!(caret, false);
+            assert!(
+                cancelled.contains(note)
+                    && !cancelled.contains("bookmark-edit-text")
+                    && !cancelled.contains("discard draft")
+            );
+            let cursor_note = if zh {
+                "确认初始化顺序"
+            } else {
+                "Verify initialization order"
+            };
+            send(&enter_text(&mut app, "bookmark-note", cursor_note));
+            send(&press_field(
+                &mut app,
+                NamedKey::Enter,
+                "bookmark-note",
+                "winc/submit",
+            ));
+            let added = receive_bookmarks!(caret, true);
+            assert!(added.contains(cursor_note) && added.contains("bookmark-open-3"));
+            save(&app, &format!("saved-multiple-{locale}"));
+            send(&tap(&mut app, "bookmark-delete-2"));
+            let deleted = receive_bookmarks!(caret, false);
+            assert!(
+                deleted.contains("bookmark-open-1")
+                    && !deleted.contains("bookmark-open-3")
+                    && !deleted.contains("L163:3")
+            );
+            send(&tap(&mut app, "bookmark-open-1"));
+            let (item, ack) = received.recv_timeout(limit).expect("bookmark jump");
+            assert_eq!(item.targets.len(), 1);
+            assert_eq!(item.targets[0].path, saved_path);
+            app.open_files(&item.targets);
+            ack.send(true).unwrap();
+            let deadline = Instant::now() + limit;
+            while app
+                .editor
+                .active()
+                .is_none_or(|d| d.is_pending() || d.path.as_ref() != Some(&saved_path))
+            {
+                assert!(Instant::now() < deadline, "bookmark file did not open");
+                app.poll_loads();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                app.editor.active().unwrap().selection.head,
+                saved.find("    Rte_Call").unwrap() + 78
+            );
+            let mut after = receive_bookmarks!(caret, false);
+            if !after.contains(&format!("\"value\":\"{note}\"")) {
+                after = receive_bookmarks!(caret, false);
+            }
+            assert!(
+                after.contains("L173:79") && after.contains(&format!("\"value\":\"{note}\"")),
+                "jump did not update cursor {after}"
+            );
+            save(&app, &format!("saved-jump-{locale}"));
+            let page = app.shown_panel_page().unwrap();
+            app.focus_page_field(page, "bookmark-note".into());
+            assert_eq!(app.focused_page_field().unwrap().field.text(), note);
+            app.focus_page_field(page, "bookmark-search".into());
+            assert_eq!(app.focused_page_field().unwrap().field.text(), "");
+            send(&tap(&mut app, "clear-bookmarks"));
+            assert!(receive_bookmarks!(caret, false).contains("bookmark-clear-confirm"));
+            send(&tap(&mut app, "bookmark-clear-confirm"));
+            let cleared = receive_bookmarks!(caret, false);
+            assert!(
+                !cleared.contains("bookmark-open-") && !cleared.contains("bookmark-clear-confirm")
+            );
+            app.focus_page_field(page, "bookmark-note".into());
+            assert_eq!(app.focused_page_field().unwrap().field.text(), "");
+        }
+        send(&notification("winc/exit", Json::Null));
+        assert!(child.wait().unwrap().success());
+        delete_for_test(&dir).unwrap();
+        winc_i18n::set_locale(winc_i18n::Locale::EnUs);
+        return;
+    }
     if controls {
         draw_ready(&mut app);
         save(&app, &format!("panel-{locale}"));

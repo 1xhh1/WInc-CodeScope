@@ -14,6 +14,7 @@ parser.add_argument("--editor-exe", type=Path)
 parser.add_argument("--zip", type=Path, help="Test Winc's installer in a disposable directory")
 parser.add_argument("--editor-zip", type=Path)
 parser.add_argument("--updates", type=Path, help="Fixture made by release_smoke.py --old PREVIOUS --fixture")
+parser.add_argument("--bookmarks-only", action="store_true", help="Run just the native bookmark interaction fixture")
 parser.add_argument("--image-menu", action="store_true", help="Apply the optional image menu patch to the test host")
 args = parser.parse_args()
 DIR.mkdir(exist_ok=True, parents=True)
@@ -165,12 +166,12 @@ try:
         subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index",
                         "--directory=" + DIR.relative_to(ROOT).as_posix(), patch], cwd=ROOT, check=True)
     result = subprocess.run(["cargo", "test", "--locked", "--offline", "-p", "winc-app",
-                         "--lib", "codescope_040_", "--", "--nocapture","--test-threads=1", *skip],
+                         "--lib", "codescope_040_bookmarks" if args.bookmarks_only else "codescope_040_", "--", "--nocapture","--test-threads=1", *skip],
                         env=env, cwd=DIR, stdout=subprocess.PIPE)
 finally:
     for path, data in originals.items():
         path.write_bytes(data)
 print(result.stdout.decode("utf-8"))
 result.check_returncode()
-assert (b"6 passed" if args.zip else b"5 passed") in result.stdout
+assert (b"1 passed" if args.bookmarks_only else b"7 passed" if args.zip else b"6 passed") in result.stdout
 print("Offscreen frames:", out)

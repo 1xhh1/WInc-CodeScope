@@ -11,7 +11,8 @@ def add_icons(folder, archive):
     if icons.is_symlink() or icons.resolve().parent != folder.resolve():
         raise ValueError("Invalid plugin icon directory")
     files = sorted(icons.glob("*.svg"))
-    source = (Path(__file__).resolve().parents[1] / "src/ui.rs").read_text(encoding="utf8")
+    src = Path(__file__).resolve().parents[1] / "src"
+    source = "\n".join(p.read_text(encoding="utf8") for p in [src / "ui.rs", *(src / "ui").rglob("*.rs")])
     required = set(re.findall(r'"(icons/[^"]+\.svg)"', source))
     manifest = json.loads((folder / "plugin.json").read_text(encoding="utf8"))
     for group in ("buttons", "pages", "fileIcons"):
@@ -20,7 +21,7 @@ def add_icons(folder, archive):
             if isinstance(icon, str) and not icon.startswith("winc:"):
                 required.add(icon)
     if not required or required != {f"icons/{p.name}" for p in files}:
-        raise ValueError("Icon set differs from src/ui.rs and plugin.json")
+        raise ValueError("Icon set differs from UI sources and plugin.json")
     with ZipFile(archive, "a") as package:
         existing = {name.lower() for name in package.namelist()}
         for path in files:

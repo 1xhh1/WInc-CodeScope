@@ -350,9 +350,13 @@ impl App {
             && jump.due <= now
             && let Some(accepted) = jump.poll(now)
             && let Some(jump) = self.handoff.take()
-            && !accepted
         {
-            self.jump_failed(jump.target, crate::winc040::unavailable(self.lang));
+            if !accepted {
+                self.jump_failed(jump.target, crate::winc040::unavailable(self.lang));
+            } else if self.task == Task::Bookmarks {
+                self.arrived_at_bookmark(&jump.target);
+                self.render();
+            }
         }
         if self.semantic_deadline.is_some_and(|due| due <= now) {
             self.stop_semantic();
@@ -702,6 +706,25 @@ impl App {
                     self.rebuild_graph();
                 }
             }
+            "winc/key"
+                if self.opened
+                    && self.task == Task::Bookmarks
+                    && p["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("bookmark-"))
+                    && p["page"] == "explore"
+                    && p["key"] == "escape" =>
+            {
+                match p["id"].as_str() {
+                    Some("bookmark-search") => {
+                        self.bookmark_click("bookmark-filter-clear", p);
+                    }
+                    Some("bookmark-edit-text") => {
+                        self.bookmark_click("bookmark-edit-cancel", p);
+                    }
+                    _ => (),
+                }
+            }
             "winc/input" | "winc/key" | "winc/submit" | "winc/change"
                 if self.opened
                     && p["page"] == "explore"
@@ -752,6 +775,7 @@ impl App {
             "winc/input" | "winc/submit"
                 if self.opened && p["page"] == "explore" && p["id"] == "bookmark-search" =>
             {
+                self.project.confirm_clear = false;
                 self.bookmark_query = p["value"]
                     .as_str()
                     .unwrap_or_default()
@@ -2099,6 +2123,7 @@ impl App {
             );
             return;
         }
+        self.arrived_at_bookmark(&p);
         self.send(
             "winc/openFile",
             json!({"path":p.path,"line":p.line,"column":p.column,"view":"text"}),
@@ -2148,6 +2173,9 @@ impl App {
     }
     fn click(&mut self, p: &Value) {
         let raw_id = p["id"].as_str().unwrap_or_default();
+        if raw_id != "bookmark-clear-confirm" {
+            self.project.confirm_clear = false;
+        }
         if raw_id == "candidate-close" {
             self.candidates = None;
             self.render();

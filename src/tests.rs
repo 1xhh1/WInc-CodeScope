@@ -3701,6 +3701,218 @@ mod workspace_ui {
         press(a, &format!("step-{}-{i}", a.epoch));
     }
 
+    fn bookmarks_fixture() -> App {
+        let mut a = App::default();
+        a.opened = true;
+        a.task = Task::Bookmarks;
+        a.index.set_root(Some(r"D:\work".into()));
+        a.index.authorized = true;
+        a.width = 624;
+        for (path, line, column, note, anchor) in [
+            (r"D:\work\src\AppCtrl.c", 181, 2, "", "}"),
+            (
+                "d:/work/src/APPCTRL.C",
+                173,
+                79,
+                "检查上报条件",
+                "Report();",
+            ),
+            (r"D:\work\src\AppCtrl.c", 163, 3, "", "{"),
+            (r"D:\work\src\AppCtrl.c", 173, 1, "", "Report();"),
+            (r"D:\work\test\AppCtrl.c", 173, 79, "mock", "Fake();"),
+        ] {
+            a.project.bookmarks.push(crate::app::Bookmark {
+                place: Place {
+                    path: path.into(),
+                    name: "Dem_Serve".into(),
+                    line,
+                    column,
+                },
+                note: note.into(),
+                anchor: anchor.into(),
+                moved: false,
+            });
+        }
+        a
+    }
+
+    #[test]
+    fn bookmark_groups_keep_real_indices_and_jump_to_saved_column() {
+        let mut a = bookmarks_fixture();
+        let contents = screen(&a);
+        assert_eq!(contents.matches("\"id\":\"bookmark-group-").count(), 2);
+        let order = [2, 3, 1, 0, 4].map(|i| contents.find(&format!("bookmark-open-{i}")).unwrap());
+        assert!(order.windows(2).all(|w| w[0] < w[1]));
+        assert!(contents.contains("Start of block") && contents.contains("End of block"));
+        press(&mut a, "bookmark-open-1");
+        assert_eq!(a.bookmark_draft, "检查上报条件");
+        let jump = a
+            .outbox
+            .iter()
+            .find(|m| m["method"] == "winc/openFile")
+            .unwrap();
+        assert_eq!(jump["params"]["path"], "d:/work/src/APPCTRL.C");
+        assert_eq!(jump["params"]["column"], 79);
+        assert_eq!(jump["params"]["line"], 173);
+        assert!(screen(&a).contains("Current"));
+        press(&mut a, "bookmark-edit-1");
+        a.receive(&event(
+            "winc/input",
+            json!({"id":"bookmark-edit-text","page":"explore","value":"新备注"}),
+        ));
+        press(&mut a, "bookmark-edit-4");
+        assert_eq!(a.bookmark_edit, Some(1));
+        press(&mut a, "bookmark-delete-0");
+        assert_eq!(a.bookmark_edit, Some(0));
+        press(&mut a, "bookmark-edit-save");
+        assert_eq!(a.project.bookmarks[0].note, "新备注");
+        assert_eq!(a.bookmark_draft, "新备注");
+        assert_eq!(a.project.bookmarks[3].note, "mock");
+        assert!(
+            a.outbox
+                .iter()
+                .any(|m| m["method"] == "winc/setInput" && m["params"]["value"] == "新备注")
+        );
+    }
+
+    #[test]
+    fn bookmark_filters_reveal_matches_and_restore_folds_on_escape() {
+        let mut a = bookmarks_fixture();
+        press(&mut a, "bookmark-group-0");
+        let collapsed = screen(&a);
+        assert!(!collapsed.contains("bookmark-open-1") && collapsed.contains("bookmark-open-4"));
+        press(&mut a, "bookmark-noted");
+        let filtered = screen(&a);
+        assert!(filtered.contains("2 / 5") && filtered.contains("bookmark-open-1"));
+        assert!(!filtered.contains("bookmark-open-0"));
+        a.receive(&event(
+            "winc/input",
+            json!({"id":"bookmark-search","page":"explore","value":"AppCtrl L173:79 检查"}),
+        ));
+        let matches = screen(&a);
+        assert!(matches.contains("1 / 5") && !matches.contains("bookmark-open-4"));
+        a.receive(&event(
+            "winc/key",
+            json!({"page":"explore","id":"bookmark-search","key":"escape"}),
+        ));
+        assert_eq!(screen(&a), collapsed);
+        assert!(a.outbox.iter().any(|m| m["method"] == "winc/setInput"
+            && m["params"]["id"] == "bookmark-search"
+            && m["params"]["value"] == ""));
+        press(&mut a, "bookmark-fold-0");
+        assert!(screen(&a).contains("bookmark-open-1"));
+        a.receive(&event(
+            "winc/input",
+            json!({"id":"bookmark-search","page":"explore","value":"unmatched"}),
+        ));
+        press(&mut a, "bookmark-show-all");
+        assert_eq!(a.bookmark_query, "");
+        assert!(screen(&a).contains("bookmark-open-2"));
+    }
+
+    #[test]
+    fn bookmark_cancel_and_clear_are_scoped_to_the_visible_workspace() {
+        let mut a = bookmarks_fixture();
+        press(&mut a, "bookmark-edit-1");
+        a.receive(&event(
+            "winc/input",
+            json!({"page":"explore","id":"bookmark-edit-text","value":"discard"}),
+        ));
+        a.receive(&event(
+            "winc/key",
+            json!({"page":"explore","id":"bookmark-edit-text","key":"escape"}),
+        ));
+        assert!(a.bookmark_edit.is_none());
+        assert_eq!(a.project.bookmarks[1].note, "检查上报条件");
+        press(&mut a, "clear-bookmarks");
+        press(&mut a, "bookmark-clear-cancel");
+        click(&mut a, "bookmark-clear-confirm");
+        assert_eq!(a.project.bookmarks.len(), 5);
+        press(&mut a, "clear-bookmarks");
+        press(&mut a, "tab-project");
+        click(&mut a, "bookmark-clear-confirm");
+        assert_eq!(a.project.bookmarks.len(), 5);
+        a.task = Task::Bookmarks;
+        press(&mut a, "bookmark-fold-0");
+        press(&mut a, "bookmark-noted");
+        press(&mut a, "clear-bookmarks");
+        assert!(screen(&a).contains("Delete all 5"));
+        press(&mut a, "bookmark-clear-confirm");
+        assert!(a.project.bookmarks.is_empty());
+        assert!(!a.project.noted_only && a.project.collapsed_files.is_empty());
+        assert!(screen(&a).contains("No bookmarks yet"));
+        let mut a = bookmarks_fixture();
+        press(&mut a, "bookmark-fold-0");
+        press(&mut a, "bookmark-noted");
+        press(&mut a, "clear-bookmarks");
+        a.receive(&event("winc/workspaceChanged", json!({"path":r"D:\next"})));
+        assert!(a.project.collapsed_files.is_empty());
+        assert!(!a.project.noted_only && !a.project.confirm_clear);
+    }
+
+    #[test]
+    fn bookmark_save_does_not_copy_a_draft_across_files() {
+        let mut a = bookmarks_fixture();
+        press(&mut a, "bookmark-open-1");
+        a.receive(&event(
+            "winc/input",
+            json!({"id":"bookmark-note","page":"explore","value":"in progress"}),
+        ));
+        press(&mut a, "bookmark-open-4");
+        assert_eq!(a.bookmark_draft, "in progress");
+        assert!(screen(&a).contains("Draft"));
+        press(&mut a, "bookmark-save");
+        let id = query(&a, "winc/getEditor");
+        a.receive(
+            &json!({"id":id,"result":{"path":r"D:\work\test\AppCtrl.c","document":78,"revision":1,
+            "text":"void Dem_Serve(void){}","selections":[{"end":{"line":1,"column":6}}]}}),
+        );
+        assert_eq!(a.project.bookmarks.len(), 5);
+        assert_eq!(a.project.bookmarks[1].note, "检查上报条件");
+        assert_eq!(a.project.bookmarks[4].note, "mock");
+        assert_eq!(a.bookmark_draft, "in progress");
+        assert!(a.outbox.iter().any(|m| {
+            m["method"] == "winc/notify"
+                && m["params"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Cursor moved")
+        }));
+    }
+
+    #[test]
+    fn bookmark_capacity_with_long_names_and_notes_fits_host_page_limits() {
+        fn visit(node: &Value, depth: usize) -> usize {
+            assert!(depth <= 8, "too deeply nested: {depth}");
+            1 + node["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| visit(c, depth + 1))
+                .sum::<usize>()
+        }
+        let mut a = bookmarks_fixture();
+        let mut b = a.project.bookmarks[1].clone();
+        b.note = "备".repeat(2048);
+        b.place.name = "VeryLongName".repeat(64);
+        a.project.bookmarks = (0..200)
+            .map(|i| {
+                b.place.path = format!(
+                    r"D:\work\{}\include\{i:03}\{}.c",
+                    "group".repeat(8),
+                    "name".repeat(15)
+                );
+                b.clone()
+            })
+            .collect();
+        for width in [256, 624] {
+            a.width = width;
+            let panel = crate::ui::render(&a);
+            assert!(panel.iter().map(|n| visit(n, 0)).sum::<usize>() <= 4096);
+            assert_eq!(screen(&a).matches("\"id\":\"bookmark-open-").count(), 200);
+        }
+    }
+
     #[test]
     fn four_tabs_route_tools_and_restore_selection_in_both_locales() {
         for locale in ["zh-CN", "en-US"] {

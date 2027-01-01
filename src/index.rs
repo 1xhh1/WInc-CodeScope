@@ -56,7 +56,7 @@ fn ignored(name: &std::ffi::OsStr) -> bool {
     ) || name.starts_with("cmake-build-")
         || name.starts_with("_backup_")
 }
-fn key(path: &str) -> String {
+pub(crate) fn key(path: &str) -> String {
     path.strip_prefix(r"\\?\")
         .unwrap_or(path)
         .replace('/', "\\")
