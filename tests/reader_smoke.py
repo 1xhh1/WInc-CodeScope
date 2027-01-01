@@ -119,7 +119,9 @@ def exercise(exe, base, locale):
         h.take("winc/render", lambda _: node(h, "preview-symbol")["text"] == "Motor" and "typedef" in h.screen)
         assert preview_lines() != initial
         h.send("winc/input", dict(page="explore", id="symbol-query", value="?["))
-        h.take("winc/render", lambda _: "512" in h.screen and not node(h, "symbol-tree"))
+        # The 256-wide graph also contains width="512" while the search is pending.
+        error = "表达式无效或过于复杂，查询限 512 字节。" if zh else "Invalid or too complex pattern. Limit queries to 512 bytes."
+        h.take("winc/render", lambda _: error in h.screen and not node(h, "symbol-tree"))
         h.send("winc/click", dict(page="explore", id="symbol-tree", item=old))
         quiet(h, .1)
         assert query(h, "?^cycle.*ower$", power) == ["CyclePower"]
