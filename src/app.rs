@@ -97,6 +97,7 @@ pub enum Panel {
 pub struct Candidates {
     pub title: String,
     pub targets: Vec<Place>,
+    pub preview_stamp: Option<u64>,
 }
 
 #[derive(Default)]
@@ -180,18 +181,6 @@ pub struct App {
     force: bool,
 }
 
-fn parsed_end_line(text: &str, place: &Place) -> Option<usize> {
-    let lang = crate::index::language(std::path::Path::new(&place.path)).unwrap_or("c");
-    let mut doc = Doc::new(&place.path, lang, text.to_owned(), 0);
-    doc.parse_index();
-    let f = doc
-        .functions
-        .iter()
-        .filter(|f| f.place.name == place.name && f.place.line == place.line)
-        .min_by_key(|f| f.place.column.abs_diff(place.column))?;
-    Some(doc.line_number(f.end.saturating_sub(1)))
-}
-
 impl App {
     fn send(&mut self, method: &str, params: Value) {
         self.outbox.push(event(method, params));
@@ -273,6 +262,14 @@ impl App {
                 && self.preview_branch().is_none()
             {
                 self.close_preview();
+            }
+            if self
+                .candidates
+                .as_ref()
+                .and_then(|c| c.preview_stamp)
+                .is_some_and(|stamp| !self.preview_is_current(stamp))
+            {
+                self.candidates = None;
             }
             self.send(
                 "winc/render",
@@ -489,6 +486,23 @@ impl App {
                 .center
                 .as_ref()
                 .filter(|p| self.locked && !same_path(&p.path, path));
+            // With the graph pinned to A, a preview of B can jump to C. Move
+            // B into the preview before evicting it from the editor overlay.
+            // This keeps its links and scroll position without another read.
+            if let Some(view) = &mut self.preview
+                && let Some(PreviewSource::Buffer { id, revision }) = view.source
+                && !same_path(&view.hit.place.path, path)
+                && pinned.is_none_or(|p| !same_path(&p.path, &view.hit.place.path))
+                && self.docs.get(&id).is_some_and(|d| {
+                    !d.dirty && d.revision == revision && same_path(&d.path, &view.hit.place.path)
+                })
+                && let Some(doc) = self.docs.remove(&id)
+            {
+                view.source = Some(PreviewSource::File {
+                    doc: Box::new(doc),
+                    editor: Some(id),
+                });
+            }
             self.docs
                 .retain(|_, d| pinned.is_some_and(|p| same_path(&p.path, &d.path)));
         }
@@ -535,6 +549,16 @@ impl App {
             "winc/documentOpened" | "winc/documentChanged" | "winc/documentClosed"
         ) {
             self.editor_callers = Default::default();
+            if let Some(view) = &mut self.preview
+                && let Some(PreviewSource::File {
+                    doc,
+                    editor: Some(old),
+                }) = &view.source
+                && id == Some(*old)
+                && (method == "winc/documentClosed" || p["revision"] != doc.revision)
+            {
+                view.source = None;
+            }
         }
         match method {
             "winc/initialize" => {
@@ -1576,19 +1600,39 @@ impl App {
             }
             Waiting::Read => {
                 let text = r["text"].as_str().map(|s| s.trim_start_matches('\u{feff}'));
-                let end = text.and_then(|text| {
-                    let place = &self.preview.as_ref()?.hit.place;
-                    let f = self.index.search(&self.docs).find(place)?;
-                    if f.place.name != place.name || f.place.line != place.line {
-                        return None;
-                    }
-                    indexed_end_line(text, f.end, f.source_len)
-                        .or_else(|| parsed_end_line(text, place))
-                });
                 let mut resolved = None;
                 if let Some(preview) = self.preview.as_mut() {
                     if let Some(text) = text {
+                        let place = &preview.hit.place;
+                        let lang = crate::index::language(std::path::Path::new(&place.path));
+                        let indexed = self
+                            .index
+                            .search(&self.docs)
+                            .find(place)
+                            .filter(|f| f.place.name == place.name && f.place.line == place.line)
+                            .and_then(|f| indexed_end_line(text, f.end, f.source_len));
+                        // Parse once for the whole excerpt, including scopes that
+                        // start above its first line. Reuse this document on click.
+                        let file = lang
+                            .filter(|&l| {
+                                text.len() <= MAX_TEXT && (l != "rust" || indexed.is_none())
+                            })
+                            .map(|lang| {
+                                let mut doc = Doc::new(&place.path, lang, text.into(), 0);
+                                doc.parse();
+                                doc
+                            });
+                        let end = file
+                            .as_ref()
+                            .and_then(|d| preview.function_end(d))
+                            .or(indexed);
                         preview.fill(text, self.lang.text("Workspace file", "工作区文件"), end);
+                        preview.source =
+                            file.filter(|d| d.lang != "rust")
+                                .map(|d| PreviewSource::File {
+                                    doc: Box::new(d),
+                                    editor: None,
+                                });
                         resolved = Some(preview.hit.place.clone());
                     } else {
                         preview.info = self
@@ -1876,30 +1920,47 @@ impl App {
                     self.jump(same.into_iter().next().unwrap());
                     return;
                 }
-                let title = if to_declaration {
-                    self.lang.text("Choose a declaration", "选择函数声明")
-                } else {
-                    self.lang.text("Choose a definition", "选择定义")
-                };
-                targets.truncate(1000);
-                if self.opened {
-                    self.folders = None;
-                    self.candidates = Some(Candidates {
-                        title: title.to_owned(),
-                        targets,
-                    });
-                    self.render();
-                    return;
-                }
-                let items: Vec<_> = targets.iter().map(|p| {
-                    let detail = self.index.root.as_ref()
-                        .and_then(|r| std::path::Path::new(&p.path).strip_prefix(r).ok())
-                        .and_then(|p| p.to_str()).unwrap_or(&p.path);
-                    json!({"label":format!("{}  ·  {}:{}:{}",p.name,p.file(),p.line,p.column),"detail":detail})
-                }).collect();
-                self.ask("winc/showPick",json!({"title":title,"items":items,"placeholder":self.lang.text("Filter by folder or file name", "输入目录或文件名筛选")}), Waiting::Pick(targets));
+                self.show_candidates(to_declaration, targets, None);
             }
         }
+    }
+    fn show_candidates(
+        &mut self,
+        to_declaration: bool,
+        mut targets: Vec<Place>,
+        preview_stamp: Option<u64>,
+    ) {
+        let title = if to_declaration {
+            self.lang.text("Choose a declaration", "选择函数声明")
+        } else {
+            self.lang.text("Choose a definition", "选择定义")
+        };
+        targets.truncate(1000);
+        if self.opened {
+            self.folders = None;
+            self.candidates = Some(Candidates {
+                title: title.to_owned(),
+                targets,
+                preview_stamp,
+            });
+            self.render();
+            return;
+        }
+        let items: Vec<_> = targets.iter().map(|p| {
+            let detail = self.index.root.as_ref()
+                .and_then(|r| std::path::Path::new(&p.path).strip_prefix(r).ok())
+                .and_then(|p| p.to_str()).unwrap_or(&p.path);
+            json!({"label":format!("{}  ·  {}:{}:{}",p.name,p.file(),p.line,p.column),"detail":detail})
+        }).collect();
+        self.ask("winc/showPick",json!({"title":title,"items":items,"placeholder":self.lang.text("Filter by folder or file name", "输入目录或文件名筛选")}), Waiting::Pick(targets));
+    }
+    fn preview_is_current(&self, stamp: u64) -> bool {
+        stamp == self.preview_id
+            && self
+                .preview
+                .as_ref()
+                .and_then(|v| v.document(&self.docs))
+                .is_some()
     }
     fn editor_word(&self, r: &Value) -> Option<Place> {
         let s = &r["selections"][0];
@@ -2144,16 +2205,12 @@ impl App {
         self.cancel(Cancel::Preview);
         let mut view = Preview::new(hit, self.lang);
         let path = view.hit.place.path.clone();
-        if let Some(d) = by_path(&self.docs, &path) {
-            view.lang = d.lang.clone();
-            let end = d
-                .functions
-                .iter()
-                .filter(|f| {
-                    f.place.name == view.hit.place.name && f.place.line == view.hit.place.line
-                })
-                .min_by_key(|f| f.place.column.abs_diff(view.hit.place.column))
-                .map(|f| d.line_number(f.end.saturating_sub(1)));
+        if let Some((&id, d)) = self.docs.iter().find(|(_, d)| same_path(&d.path, &path)) {
+            view.source = Some(PreviewSource::Buffer {
+                id,
+                revision: d.revision,
+            });
+            let end = view.function_end(d);
             view.fill(
                 &d.text,
                 self.lang.text("Editor buffer", "编辑器缓冲区"),
@@ -2258,18 +2315,49 @@ impl App {
         if raw_id != "bookmark-clear-confirm" {
             self.project.confirm_clear = false;
         }
+        if let Some(key) = raw_id.strip_prefix("src-") {
+            self.open_preview_symbol(key);
+            return;
+        }
         if raw_id == "candidate-close" {
             self.candidates = None;
             self.render();
             return;
         }
         if raw_id == "candidate-tree" {
-            let chosen = p["item"].as_str().and_then(|s| s.parse::<usize>().ok());
-            if let Some(c) = self.candidates.as_ref()
-                && let Some(place) = chosen.and_then(|i| c.targets.get(i)).cloned()
+            let Some(c) = self.candidates.as_ref() else {
+                return;
+            };
+            let Some(item) = p["item"].as_str() else {
+                return;
+            };
+            let item = if let Some(stamp) = c.preview_stamp {
+                let Some(item) = item.strip_prefix(&format!("{stamp}-")) else {
+                    return;
+                };
+                if !self.preview_is_current(stamp) {
+                    self.candidates = None;
+                    self.render();
+                    return;
+                }
+                item
+            } else {
+                item
+            };
+            if let Some(place) = item
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| c.targets.get(i))
+                .cloned()
             {
+                let from_preview = c.preview_stamp.is_some();
                 self.candidates = None;
-                self.open_hit(Hit::local(place));
+                self.cancel_navigation();
+                if from_preview {
+                    self.jump(place);
+                } else {
+                    self.open_hit(Hit::local(place));
+                }
             }
             return;
         }

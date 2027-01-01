@@ -38,16 +38,32 @@ fn color(word: &str, tail: &str, ty: Option<&str>) -> Option<&'static str> {
 }
 
 pub(super) fn spans(line: &str, name: &str, ty: Option<&str>, target: Option<usize>) -> Vec<Value> {
+    linked_spans(line, name, ty, target, |_, _| None)
+}
+
+pub(super) fn linked_spans(
+    line: &str,
+    name: &str,
+    ty: Option<&str>,
+    target: Option<usize>,
+    link: impl Fn(usize, usize) -> Option<String>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     let name = name.rsplit('.').next().unwrap_or(name);
     for m in TOKEN.find_iter(line) {
         let word = m.as_str();
-        let span = if word.starts_with("//") || word.starts_with("/*") {
+        let id = word
+            .starts_with(|c: char| c.is_alphabetic() || c == '_')
+            .then(|| link(m.start(), m.end()))
+            .flatten();
+        let mut span = if word.starts_with("//") || word.starts_with("/*") {
             json!({"text":word,"dim":true,"italic":true})
         } else if word == name {
             json!({"text":word,"fg":"ansi:blue","bold":true,"underline":target.is_some_and(|at| m.range().contains(&at))})
         } else if let Some(fg) = color(word, &line[m.end()..], ty) {
             json!({"text":word,"fg":fg})
+        } else if id.is_some() {
+            json!({"text":word})
         } else {
             if let Some(Value::String(previous)) = out.last_mut() {
                 previous.push_str(word);
@@ -55,6 +71,9 @@ pub(super) fn spans(line: &str, name: &str, ty: Option<&str>, target: Option<usi
             }
             json!(word)
         };
+        if let Some(id) = id {
+            span["link"] = json!(id);
+        }
         out.push(span);
     }
     out

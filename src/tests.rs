@@ -3233,6 +3233,190 @@ fn preview_candidates_switch_in_place_and_reject_stale_rows() {
     assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
 }
 
+fn preview_links(a: &App) -> Vec<(String, String)> {
+    fn collect(v: &Value, links: &mut Vec<(String, String)>) {
+        if let Some(id) = v
+            .get("link")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("src-"))
+        {
+            links.push((v["text"].as_str().unwrap().into(), id.into()));
+        }
+        match v {
+            Value::Array(v) => v.iter().for_each(|x| collect(x, links)),
+            Value::Object(v) => v.values().for_each(|x| collect(x, links)),
+            _ => (),
+        }
+    }
+    let mut links = vec![];
+    collect(&Value::Array(crate::ui::render(a)), &mut links);
+    links
+}
+
+fn preview_app(text: &str) -> App {
+    let mut app = App::default();
+    app.opened = true;
+    app.subscribed = true;
+    app.docs
+        .insert(1, Doc::new("D:/work/main.c", "c", text.into(), 1));
+    let at = text.find("Run(").unwrap();
+    let line = app.docs[&1].line_number(at);
+    app.active = Some((
+        1,
+        line,
+        text[app.docs[&1].lines[line - 1]..at].chars().count() + 1,
+    ));
+    app.refresh();
+    click(&mut app, "lock");
+    eye(&mut app, "root");
+    app.outbox.clear();
+    app
+}
+
+#[test]
+fn preview_links_bind_each_occurrence_without_linking_comments_literals_or_keywords() {
+    let text = concat!(
+        "void Run(int v) {\r\n",
+        "\t/*测🚀*/int n = v;\r\n",
+        "\t{ int n = 0; n += v; }\r\n",
+        "\tmemset((void *)&n, 0, sizeof(n)); // n\r\n",
+        "\tconst char *s = \"n memset v\"; /* n\r\n",
+        "\tmemset(n); */\r\n",
+        "}\r\n"
+    );
+    let mut a = preview_app(text);
+    let links = preview_links(&a);
+    let words: Vec<_> = links.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(
+        words,
+        ["Run", "v", "n", "v", "n", "n", "v", "memset", "n", "n", "s"]
+    );
+    assert_ne!(links[8].1, links[9].1);
+    assert!(preview_rendered_lines(&a)[3].ends_with("    memset((void *)&n, 0, sizeof(n)); // n"));
+    let center = a.graph.center.clone();
+    for (i, line, column) in [
+        (0, 1, 6),
+        (3, 1, 14),
+        (5, 3, 8),
+        (6, 1, 14),
+        (7, 4, 2),
+        (8, 2, 12),
+        (9, 2, 12),
+    ] {
+        a.outbox.clear();
+        click(&mut a, &links[i].1);
+        let open: Vec<_> = a
+            .outbox
+            .iter()
+            .filter(|m| m["method"] == "winc/openFile")
+            .collect();
+        assert_eq!(open.len(), 1, "{}", links[i].0);
+        assert_eq!(
+            open[0]["params"],
+            json!({"path":"D:/work/main.c","view":"text","line":line,"column":column}),
+            "{}",
+            links[i].0
+        );
+        assert_eq!(
+            a.outbox.iter().any(|m| m["method"] == "winc/notify"),
+            i == 7
+        );
+        assert_eq!(a.graph.center, center);
+        assert!(a.locked && a.previewing(None));
+    }
+}
+
+#[test]
+fn preview_links_only_accept_live_visible_syntax_ranges() {
+    let text = format!(
+        "int hidden;\n\n\n/*{}*/ void Run() {{\tint n; n++; }}\n",
+        "测".repeat(150)
+    );
+    let mut a = preview_app(&text);
+    let links = preview_links(&a);
+    assert_eq!(
+        links.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+        ["Run", "n", "n"]
+    );
+    let stamp = a.preview_id;
+    assert!(a.preview.as_ref().unwrap().snippet.contains('…'));
+    for bad in [
+        text.find("hidden").unwrap(),
+        text.find("测").unwrap(),
+        text.find("n++").unwrap() + 1,
+        usize::MAX,
+    ] {
+        click(&mut a, &format!("src-{stamp}-{bad}"));
+    }
+    assert!(a.outbox.is_empty());
+    click(&mut a, &links[2].1);
+    let opened = a
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "winc/openFile")
+        .unwrap();
+    let col = text
+        .lines()
+        .nth(3)
+        .unwrap()
+        .split("n;")
+        .next()
+        .unwrap()
+        .chars()
+        .count()
+        + 1;
+    assert_eq!(opened["params"]["column"], col);
+    eye(&mut a, "root");
+    eye(&mut a, "root");
+    a.outbox.clear();
+    click(&mut a, &links[2].1);
+    assert!(a.outbox.is_empty());
+    let new_link = preview_links(&a).pop().unwrap().1;
+    a.docs
+        .get_mut(&1)
+        .unwrap()
+        .change(&json!({"revision":2,"text":"void Run(){ int stale; }"}))
+        .unwrap();
+    click(&mut a, &new_link);
+    assert!(preview_links(&a).is_empty());
+    assert!(a.outbox.iter().all(|m| m["method"] != "winc/openFile"));
+}
+
+#[test]
+fn preview_unknown_member_does_not_use_unrelated_global_or_field() {
+    let mut a = preview_app(
+        "struct Wrong { int number; };\nint number;\nvoid Run(Unknown *p) {\n p->number = 0;\n}",
+    );
+    let link = preview_links(&a).pop().unwrap();
+    assert_eq!(link.0, "number");
+    click(&mut a, &link.1);
+    let msg = a
+        .outbox
+        .iter()
+        .find(|m| m["method"] == "winc/openFile")
+        .unwrap();
+    assert_eq!(msg["params"]["line"], 4);
+    assert_eq!(msg["params"]["column"], 5);
+}
+
+#[test]
+fn preview_links_fit_winc_message_budget_with_four_hundred_dense_lines() {
+    let text = format!(
+        "void Run(int x) {{\n{}}}",
+        format!("{}x;\n", "x+".repeat(59)).repeat(400)
+    );
+    let mut app = preview_app(&text);
+    app.width = 256;
+    assert_eq!(preview_links(&app).len(), 2 + 399 * 60);
+    app.render();
+    assert!(
+        serde_json::to_vec(app.outbox.last().unwrap())
+            .unwrap()
+            .len()
+            < 4 << 20
+    );
+}
+
 fn preview_fixture() -> App {
     let mut a = App::default();
     a.opened = true;

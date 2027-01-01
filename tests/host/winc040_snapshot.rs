@@ -89,7 +89,14 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
         std::fs::write(&target, "int read_sensor(void) { return 35; }\nint read_channel(void) { return read_sensor(); }\n").unwrap();
     }
     // Two callers, two direct callees, two deeper branches in a second file.
-    let pinned_main = "void ControlMode(void) { ApplyPins(); WakeRadio(); }\nvoid TimerTick(void) { ControlMode(); }\nvoid UserSwitch(void) { ControlMode(); }\n";
+    let pinned_main = concat!(
+        "void ControlMode(void) {\n  int mode = 1;\n  mode++;\n  ApplyPins();\n  WakeRadio();\n",
+        "  if (mode > 0) {\n    mode += 2;\n  }\n\n",
+        "  if (mode > 4) {\n    mode = 4;\n  }\n\n",
+        "  if (mode == 1) {\n    mode++;\n  }\n\n",
+        "  /* Reset the value */\n  (void)memset((void *)&mode, 0, sizeof(mode));\n}\n",
+        "void TimerTick(void) { ControlMode(); }\nvoid UserSwitch(void) { ControlMode(); }\n"
+    );
     let pinned_driver = "void ApplyPins(void) { ConfigurePin(); }\nvoid ConfigurePin(void) { WriteRegister(); }\nvoid WriteRegister(void) {}\nvoid WakeRadio(void) { StartClock(); }\nvoid StartClock(void) {}\n";
     if controls {
         std::fs::write(dir.join("control.c"), pinned_main).unwrap();
@@ -1868,12 +1875,32 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
         app.flush_page_inputs();
         let input=app.code_fake_sent(plugin).into_iter().find(|b|b.contains("winc/input")).unwrap();
         send(&input);
+        // The preview can contain adjacent symbols as separate clickable
+        // spans. Check only the actual result rows for exact/prefix matching.
+        fn result_names(body: &str) -> Vec<String> {
+            fn find(nodes: &Json) -> Option<&Json> {
+                nodes.as_array()?.iter().find_map(|node| {
+                    if node.get("id").and_then(Json::as_str) == Some("symbol-tree") {
+                        node.get("items")
+                    } else {
+                        find(node.get("children")?)
+                    }
+                })
+            }
+            let msg = Json::parse(body).unwrap();
+            let nodes = msg.get("params").unwrap().get("nodes").unwrap();
+            find(nodes).unwrap().as_array().unwrap().iter()
+                .map(|item| item.get("text").unwrap().as_str().unwrap().to_string())
+                .collect()
+        }
         let exact=reader_frame!("preview-symbol");
-        assert!(exact.contains("Power_gIpaMonitor") && !exact.contains("\"text\":\"Power_gIpaMonitorStartRx\""));
+        assert_eq!(result_names(&exact), ["Power_gIpaMonitor"]);
         save(&app,&format!("exact-{locale}-624"));
         send(&press_named(&mut app,"symbol-prefix"));
         let prefix=reader_frame!("preview-symbol");
-        assert!(prefix.contains("Power_gIpaMonitorStartRx") && prefix.contains("Power_gIpaMonitorStartUs"));
+        let mut hits = result_names(&prefix);
+        hits.sort();
+        assert_eq!(hits, ["Power_gIpaMonitor","Power_gIpaMonitorStartRx","Power_gIpaMonitorStartUs"]);
         save(&app,&format!("prefix-{locale}-624"));
         send(&press_named(&mut app,"symbol-exact"));
         reader_frame!("preview-symbol");
@@ -2166,6 +2193,69 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
             if w==624 {assert!(graph.contains("WriteRegister") && graph.contains("StartClock"));}
             assert_eq!(app.editor.active().unwrap().selection.head,pinned_driver.find("WriteRegister(void)").unwrap());
             eprintln!("Verified navigation and trace {locale} {w}, two hops, site, back, root, pinned graph");
+        }
+        // Real native rich-text hits from a pinned eye. Check the resulting
+        // editor insertion point, including a second click in the same preview.
+        send(&press_named(&mut app,"maximize-graph"));
+        reader_frame!("relationships");
+        for (w,dark) in [(624,true),(336,false),(256,true)] {
+            app.palette=if dark {Arc::clone(&dark_palette)} else {Arc::clone(&light)};
+            send(&panel_size(&mut app,w,1040));
+            reader_frame!("relationships");
+            send(&graph_click(&mut app,"peek-","ControlMode"));
+            reader_frame!("preview-lines-");
+            for (label,needle,file,contents,expected) in [
+                ("var","mode++","control.c",pinned_main,"mode ="),
+                ("call","ApplyPins();","driver.c",pinned_driver,"ApplyPins(void)"),
+                ("address","mode, 0","control.c",pinned_main,"mode ="),
+                ("size","mode))","control.c",pinned_main,"mode ="),
+            ] {
+                let key = format!("-{}",pinned_main.find(needle).unwrap());
+                if label == "address" {
+                    // Move the nested source scroller, not the whole dock.
+                    assert!(!app.hits.plugin_page.iter().any(|(_,h)|h.id.starts_with("src-") && h.id.ends_with(&key)));
+                    let doc = app.shown_panel_page().unwrap();
+                    for _ in 0..10 {
+                        let rect=app.hits.plugin_page.iter()
+                            .find(|(r,h)| h.id.starts_with("src-") && r.h > 6.).unwrap().0;
+                        app.scroll_page_boxes(doc, (rect.x+rect.w/2.,rect.y+rect.h/2.), -72.);
+                        paint(&mut app);
+                        let last=format!("-{}",pinned_main.find("mode))").unwrap());
+                        if app.hits.plugin_page.iter().any(|(r,h)|h.id.starts_with("src-") && h.id.ends_with(&last) && r.h>10.) {
+                            break;
+                        }
+                    }
+                }
+                let (rect,id) = app.hits.plugin_page.iter()
+                    .find(|(r,h)| h.id.starts_with("src-") && h.id.ends_with(&key) && r.w>0. && r.h>0.)
+                    .map(|(r,h)| (*r,h.id.to_string()))
+                    .unwrap_or_else(|| panic!("missing preview hit for {needle} at {w}, locale {locale}"));
+                app.on_mouse_move(rect.x+rect.w/2.,rect.y+rect.h/2.);
+                paint(&mut app);
+                save(&app,&format!("source-{label}-{locale}-{w}-hover"));
+                send(&press_named(&mut app,&id));
+                let (request,ack)=received.recv_timeout(limit).expect("missing editor handoff from preview");
+                assert_eq!(request.targets.len(),1);
+                assert_eq!(request.targets[0].path,dir.join(file));
+                ack.send(true).unwrap();
+                app.open_files_for_caller(&request.targets,None);
+                let start=Instant::now();
+                while app.editor.active().unwrap().is_pending() {
+                    app.poll_loads();
+                    assert!(start.elapsed()<limit);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let tab=app.editor.active().unwrap();
+                assert_eq!(tab.path.as_ref(),Some(&dir.join(file)));
+                assert_eq!(tab.selection.head,contents.find(expected).unwrap());
+                let after=reader_frame!("preview-lines-");
+                assert!(after.contains("ControlMode") && after.contains("control.c"));
+                eye_status(&app,Some("ControlMode"));
+                save(&app,&format!("source-{label}-{locale}-{w}-opened"));
+            }
+            send(&press_named(&mut app,"close"));
+            reader_frame!("relationships");
+            eprintln!("Verified preview symbol clicks {locale} {w}: local declaration, cross-file function and two scrolled occurrences in editor");
         }
         // Optional larger fixture for capturing real in-progress frames, isolated
         // from the small graph whose exact positions are asserted above.

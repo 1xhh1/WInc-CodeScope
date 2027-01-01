@@ -56,6 +56,7 @@ impl<'a> Search<'a> {
         Self {
             table,
             docs,
+            preview: None,
             callers: None,
             macro_files: Default::default(),
         }

@@ -372,15 +372,14 @@ impl Search<'_> {
     pub fn extra_named(&self, path: &str, name: &str, types: bool) -> Vec<Extra> {
         let rust = language(Path::new(path)) == Some("rust");
         let mut symbols: Vec<_> = self
-            .docs
-            .values()
+            .documents()
             .flat_map(|d| &d.symbols)
             .filter(|s| s.place.name == name)
             .cloned()
             .chain(
                 self.table
                     .extras(name)
-                    .filter(|s| by_path(self.docs, &s.place.path).is_none()),
+                    .filter(|s| !self.has_document(&s.place.path)),
             )
             .filter(|s| {
                 let same = same_path(path, &s.place.path);

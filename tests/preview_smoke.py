@@ -5,7 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from index_smoke import press, put, snapshot
+from index_smoke import at, press, put, snapshot
+from manual_smoke import panel, session
 from macro_smoke import host, start
 
 
@@ -133,9 +134,94 @@ def exercise(exe, base):
     print("PASS: full function and macro previews in editor and workspace files")
 
 
+def source_links(screen, word):
+    return [
+        span["link"]
+        for node in all_nodes(json.loads(screen)) if node.get("mono")
+        for span in node.get("spans", []) if isinstance(span, dict)
+        and span.get("text") == word and span.get("link", "").startswith("src-")
+    ]
+
+
+def exercise_links(exe, base):
+    root = base / "links"
+    # The current editor and the readFile snapshot have independent edits.
+    # Both must win over disk even if they contain the same local name.
+    main = put(root, "app.c", "void Start(void) { Inspect(); }\nvoid Commit(void) {}\n")
+    main_text = "void Start(void) { int cfg = 0; Inspect(); }\n\nvoid Commit(void) {}\n"
+    types = put(root, "types.h",
+                "typedef struct { int level; } Settings;\n"
+                "typedef struct { int level; } Other;\n"
+                "void Send(int value);\n#define DEFAULT_MODE 7\n")
+    file = put(root, "采集.cpp", "void Inspect(void) { Commit(); }\nvoid Local(void) {}\n")
+    first = put(root, "one.c", "void Duplicate(void) {}\n")
+    second = put(root, "two.c", "\nvoid Duplicate(void) {}\n")
+    source = (
+        "void Inspect(Settings *p) {\r\n"
+        "\tSettings cfg;\r\n"
+        "\t/*测🚀*/memset((void *)&cfg, 0, sizeof(cfg));\r\n"
+        "\tcfg.level = p->level + DEFAULT_MODE;\r\n"
+        "\tCommit(); Local(); Send(0); Duplicate();\r\n"
+        "\tconst char *s = \"cfg\"; // cfg\r\n"
+        "}\r\n"
+        "void Local(void) {}\r\n"
+    )
+    with session(exe, base, root) as h:
+        panel(h, snapshot(1, main, "Start", text=main_text), "")
+        h.rebuild()
+        h.take("winc/render", lambda _: h.graph and "工程索引完成" in h.screen)
+        h.click("lock")
+        h.take("winc/render", lambda _: "已锁定" in h.screen)
+        press(h.plugin, h.graph, "Inspect", "peek")
+        req = h.take("winc/readFile")
+        assert req["params"] == {"path": str(file), "unsaved": True}
+        h.send(id=req["id"], result={"text": "\ufeff" + source})
+        wait_preview(h, "Inspect", "工作区文件")
+        def links(word):
+            return source_links(h.screen, word)
+
+        assert len(set(links("cfg"))) == 4
+        assert not any(links(w) for w in ["void", "sizeof", "0", "->", "const"])
+        for word, i, location in [
+            ("cfg", 1, at(file, 2, 11)), ("cfg", 2, at(file, 2, 11)),
+            ("p", 1, at(file, 1, 24)),
+            ("level", 0, at(types, 1, 22)), ("level", 1, at(types, 1, 22)),
+            ("Commit", 0, at(main, 3, 6)), ("Local", 0, at(file, 8, 6)),
+            ("Send", 0, at(types, 3, 6)), ("DEFAULT_MODE", 0, at(types, 4, 9)),
+            ("memset", 0, at(file, 3, 8)),
+        ]:
+            h.click(links(word)[i])
+            if word == "memset":
+                assert "memset" in h.take("winc/notify")["params"]["message"]
+            h.jump(location)
+            wait_preview(h, "Inspect")
+            assert "已锁定" in h.screen
+        old = links("cfg")[1]
+        h.click(links("Duplicate")[0])
+        h.take("winc/render", lambda _: "candidate-tree" in h.screen)
+        rows = find_id(json.loads(h.screen), "candidate-tree")["items"]
+        assert {x["detail"] for x in rows} == {first.name, second.name}
+        pick = next(x for x in rows if x["detail"] == second.name)
+        h.send("winc/click", dict(page="explore", id="candidate-tree", item=pick["id"]))
+        h.jump(at(second, 2, 6))
+        h.take("winc/render", lambda _: "candidate-tree" not in h.screen)
+        assert find_id(json.loads(h.screen), "preview-symbol")["text"] == "Inspect"
+        h.click(links("Duplicate")[0])
+        h.take("winc/render", lambda _: "candidate-tree" in h.screen)
+        press(h.plugin, h.graph, "Start", "peek")
+        wait_preview(h, "Start")
+        assert not find_id(json.loads(h.screen), "candidate-tree")
+        h.send("winc/click", dict(page="explore", id="candidate-tree", item=pick["id"]))
+        h.click(old)
+        h.click(links("Inspect")[0])
+        h.jump(at(file, 1, 6))
+    print("PASS: preview links use unsaved C/C++ snapshots, scope, fields, macros, candidates, fallback and locked graph")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.exe.resolve(), Path(tmp).resolve())
+        exercise_links(args.exe.resolve(), Path(tmp).resolve())

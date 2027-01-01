@@ -265,6 +265,51 @@ impl App {
         self.dismiss_reader();
         self.render();
     }
+    pub(super) fn open_preview_symbol(&mut self, key: &str) {
+        let Some((stamp, offset)) = key.split_once('-') else {
+            return;
+        };
+        if stamp.parse::<u64>().ok() != Some(self.preview_id) {
+            return;
+        }
+        let (Some(view), Ok(offset)) = (&self.preview, offset.parse::<usize>()) else {
+            return;
+        };
+        let Some(doc) = view.document(&self.docs) else {
+            self.send(
+                "winc/notify",
+                json!({"message":self.lang.text(
+                "Source changed. Open the preview again.", "源码已变更，请重新打开预览。")}),
+            );
+            return;
+        };
+        let Some(at) = view.symbol(doc, offset) else {
+            return;
+        };
+        let (declaration, mut targets) = self.index.search(&self.docs).preview_navigation(&at, doc);
+        if let Some(map) = &self.profiles.map {
+            targets.retain(|p| map.state(p) != crate::preproc::State::Off);
+        }
+        self.cancel_navigation();
+        self.candidates = None;
+        match targets.len() {
+            0 => {
+                self.send(
+                    "winc/notify",
+                    json!({"message":localized!(self.lang,
+                    "No definition or declaration found for {}. Opening the occurrence in Winc.",
+                    "未找到 {} 的定义或声明，将打开源码中的使用位置。", at.name)}),
+                );
+                self.jump(at);
+            }
+            1 => self.jump(targets.pop().unwrap()),
+            _ => {
+                // Keep the preview visible while the user chooses a location.
+                self.show_candidates(declaration, targets, Some(self.preview_id));
+            }
+        }
+    }
+
     pub(super) fn reader_click(&mut self, id: &str, p: &Value) -> bool {
         match id {
             "symbols" | "outline" => {

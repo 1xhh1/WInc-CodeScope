@@ -1641,7 +1641,7 @@ fn candidates(app: &App, out: &mut Vec<Value>) {
                 .and_then(|path| path.to_str())
                 .unwrap_or(&p.path);
             json!({
-                "id": i.to_string(),
+                "id": pick.preview_stamp.map_or_else(|| i.to_string(), |stamp| format!("{stamp}-{i}")),
                 "text": format!("{}  ·  L{}:{}", p.name, p.line, p.column),
                 "detail": relative,
                 "tooltip": format!("{}:{}:{}", p.path, p.line, p.column)
@@ -2248,6 +2248,7 @@ fn preview(app: &App, out: &mut Vec<Value>) {
     if !wide {
         items.push(strip(controls));
     }
+    let doc = view.document(&app.docs);
     if !view.snippet.is_empty() {
         items.push(json!({"type":"separator"}));
         let digits = (view.start + view.snippet.lines().count().saturating_sub(1))
@@ -2265,16 +2266,31 @@ fn preview(app: &App, out: &mut Vec<Value>) {
                 let mut spans = vec![
                     json!({"text":format!("{number:>digits$}  "),"dim":!target,"bold":target}),
                 ];
-                let at = view.target_byte.filter(|_| target).and_then(|offset| {
-                    let prefix = line.get(..offset)?;
-                    Some(offset + 3 * prefix.matches('\t').count())
-                });
-                spans.extend(source_line::spans(
-                    &line.replace('\t', "    "),
+                let origin = doc.and_then(|d| view.line_origin(d, number));
+                let mut code = source_line::linked_spans(
+                    line,
                     &p.name,
                     ty,
-                    at,
-                ));
+                    view.target_byte.filter(|_| target),
+                    |start, end| {
+                        let base = origin?;
+                        doc?.names.binary_search(&(base + start, base + end)).ok()?;
+                        Some(format!("src-{}-{}", app.preview_id, base + start))
+                    },
+                );
+                // Expand tabs only for display, after matching the original bytes.
+                if line.contains('\t') {
+                    for span in &mut code {
+                        let text = match span {
+                            Value::String(_) => span,
+                            _ => &mut span["text"],
+                        };
+                        if let Some(raw) = text.as_str().filter(|s| s.contains('\t')) {
+                            *text = json!(raw.replace('\t', "    "));
+                        }
+                    }
+                }
+                spans.extend(code);
                 let row = json!({"type":"text","mono":true,"spans":spans});
                 // Identical insets keep the gutter aligned even on the highlighted line.
                 json!({"type":"box","style":"flush","selected":target,"children":[row]})
@@ -2291,7 +2307,11 @@ fn preview(app: &App, out: &mut Vec<Value>) {
         }
         items.push(source);
     }
-    items.push(hint(&view.info));
+    let mut info = view.info.clone();
+    if doc.is_some_and(|d| !d.names.is_empty()) && !view.snippet.is_empty() {
+        info.push_str(l.text("  ·  Click a name to open in Winc", "  ·  点击符号跳转"));
+    }
+    items.push(hint(info));
     let id = if app.panel == Panel::Graph || app.reader.visible() {
         "graph-peek"
     } else {

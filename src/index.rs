@@ -1089,6 +1089,7 @@ pub struct Relation {
 pub struct Search<'a> {
     table: &'a Catalog,
     docs: &'a Docs,
+    preview: Option<&'a Doc>,
     callers: Option<&'a EditorCallers>,
     macro_files: std::cell::RefCell<HashMap<String, Arc<str>>>,
 }
@@ -1202,14 +1203,21 @@ impl<'a> Search<'a> {
         }
         out
     }
+    // Include one unopened file for this lookup only. Its readFile snapshot
+    // may contain unsaved edits and must shadow the on-disk catalog.
+    fn documents(&self) -> impl Iterator<Item = &'a Doc> {
+        self.docs.values().chain(self.preview)
+    }
+    fn has_document(&self, path: &str) -> bool {
+        self.preview.is_some_and(|d| same_path(&d.path, path)) || by_path(self.docs, path).is_some()
+    }
     fn candidates(&self, p: &Place, incoming: bool) -> Vec<FunctionView<'a>> {
         let rust = self.is_rust(&p.path);
         let mut list: Vec<_> = if incoming {
             let local = EditorCallers::default();
             self.callers.unwrap_or(&local).matching(self, p, rust)
         } else {
-            self.docs
-                .values()
+            self.documents()
                 .filter(|d| (d.lang == "rust") == rust)
                 .flat_map(|d| &d.functions)
                 .filter(|f| f.place.name == p.name)
@@ -1217,7 +1225,7 @@ impl<'a> Search<'a> {
                 .collect()
         };
         list.extend(self.table.candidates(&p.name, incoming).filter(|f| {
-            by_path(self.docs, &f.place.path).is_none()
+            !self.has_document(&f.place.path)
                 && (language(Path::new(&f.place.path)) == Some("rust")) == rust
         }));
         list.sort_by(|a, b| (&a.place.path, a.place.line).cmp(&(&b.place.path, b.place.line)));
@@ -1229,8 +1237,7 @@ impl<'a> Search<'a> {
         }
         let visible = |p: &Place| same_path(path, &p.path) || is_header(&p.path);
         let mut found: Vec<_> = self
-            .docs
-            .values()
+            .documents()
             .filter(|d| d.lang != "rust")
             .flat_map(|d| &d.macros)
             .filter(|p| p.name == name && visible(p))
@@ -1238,7 +1245,7 @@ impl<'a> Search<'a> {
             .chain(
                 self.table
                     .macro_defs(name)
-                    .filter(|p| visible(p) && by_path(self.docs, &p.path).is_none()),
+                    .filter(|p| visible(p) && !self.has_document(&p.path)),
             )
             .collect();
         found.sort_by(|a, b| {
@@ -1255,15 +1262,14 @@ impl<'a> Search<'a> {
     // additional graph nodes or cause spurious definition choices.
     fn declarations(&self, at: &Place, local: bool) -> Vec<Place> {
         let mut matches: Vec<_> = self
-            .docs
-            .values()
+            .documents()
             .flat_map(|d| &d.declarations)
             .filter(|d| d.place.name == at.name)
             .map(|d| (d.place.clone(), d.file_local))
             .chain(
                 self.table
                     .declarations(&at.name)
-                    .filter(|d| by_path(self.docs, &d.place.path).is_none())
+                    .filter(|d| !self.has_document(&d.place.path))
                     .map(|d| (d.place, d.file_local)),
             )
             .filter(|(p, file_local)| {
@@ -1320,6 +1326,31 @@ impl<'a> Search<'a> {
         word: &str,
         offset: usize,
     ) -> Vec<crate::symbols::Extra> {
+        let mut symbols = self.typed_members(at, doc, word, offset);
+        if symbols.is_empty() {
+            let suffix = format!(".{word}");
+            symbols.extend(
+                doc.symbols
+                    .iter()
+                    .filter(|s| {
+                        s.place.name.ends_with(&suffix)
+                            && matches!(
+                                s.kind,
+                                crate::symbols::Kind::Variable | crate::symbols::Kind::Constant
+                            )
+                    })
+                    .cloned(),
+            );
+        }
+        symbols
+    }
+    fn typed_members(
+        &self,
+        at: &Place,
+        doc: &Doc,
+        word: &str,
+        offset: usize,
+    ) -> Vec<crate::symbols::Extra> {
         let mut symbols = Vec::new();
         if let Some(key) = doc.member_key(word, offset) {
             symbols.extend(self.extra_named(&at.path, &key, false));
@@ -1353,21 +1384,6 @@ impl<'a> Search<'a> {
                 symbols.extend(self.extra_named(&at.path, &key, false));
             }
         }
-        if symbols.is_empty() {
-            let suffix = format!(".{word}");
-            symbols.extend(
-                doc.symbols
-                    .iter()
-                    .filter(|s| {
-                        s.place.name.ends_with(&suffix)
-                            && matches!(
-                                s.kind,
-                                crate::symbols::Kind::Variable | crate::symbols::Kind::Constant
-                            )
-                    })
-                    .cloned(),
-            );
-        }
         symbols
     }
     fn member_navigation(
@@ -1393,12 +1409,32 @@ impl<'a> Search<'a> {
         self.sorted_symbols(at, symbols)
     }
     pub fn navigation(&self, at: &Place) -> (bool, Vec<Place>) {
-        let doc = by_path(self.docs, &at.path);
+        self.navigate(at, by_path(self.docs, &at.path), false)
+    }
+    pub fn preview_navigation(mut self, at: &Place, doc: &'a Doc) -> (bool, Vec<Place>) {
+        if by_path(self.docs, &doc.path).is_none() {
+            self.preview = Some(doc);
+        }
+        self.navigate(at, Some(doc), true)
+    }
+    fn navigate(&self, at: &Place, doc: Option<&Doc>, preview: bool) -> (bool, Vec<Place>) {
         if let Some(d) = doc
             && let Some((word, start)) = d.word_offset(at.line, at.column)
         {
+            if preview && d.functions.iter().any(|f| f.place.same(at)) {
+                return (false, vec![at.clone()]);
+            }
             if d.is_field(start) {
-                if let Some(targets) = self.member_navigation(at, d, word, start) {
+                if preview {
+                    // Never turn an unknown field into an unrelated global or
+                    // the only field with that spelling in a different type.
+                    let fields = self.typed_members(at, d, word, start);
+                    if !fields.is_empty()
+                        || !d.text[start + word.len()..].trim_start().starts_with('(')
+                    {
+                        return (false, self.sorted_symbols(at, fields));
+                    }
+                } else if let Some(targets) = self.member_navigation(at, d, word, start) {
                     return (false, targets);
                 }
             } else if let Some(local) = d.binding(word, start) {

@@ -502,36 +502,93 @@ fn closing_directive(text: &str, starts: &[usize], line: usize) -> Option<(usize
     Some((line, end))
 }
 
+// An eye can show a different file than the active editor. Keep the
+// workspace snapshot scoped to this preview, never in the editor overlay.
+pub enum PreviewSource {
+    Buffer { id: u64, revision: u64 },
+    File { doc: Box<Doc>, editor: Option<u64> },
+}
+
 pub struct Preview {
     pub target: Option<PreviewTarget>,
     pub target_byte: Option<usize>,
     ui_lang: crate::locale::Lang,
     pub hit: Hit,
     pub snippet: String,
-    pub lang: String,
+    pub source: Option<PreviewSource>,
     pub info: String,
     pub start: usize,
     pub kind: &'static str,
 }
 impl Preview {
     pub fn new(hit: Hit, ui_lang: crate::locale::Lang) -> Self {
-        let lang = match hit.place.path.rsplit('.').next().unwrap_or_default() {
-            "rs" => "rust",
-            "c" | "h" => "c",
-            _ => "cpp",
-        };
         Self {
             ui_lang,
             target: None,
             target_byte: None,
             hit,
-            lang: lang.into(),
+            source: None,
             snippet: String::new(),
             info: ui_lang.text("Reading…", "正在读取…").into(),
             start: 0,
             kind: "symbol",
         }
     }
+    pub fn function_end(&self, doc: &Doc) -> Option<usize> {
+        let p = &self.hit.place;
+        let f = doc
+            .functions
+            .iter()
+            .filter(|f| f.place.name == p.name && f.place.line == p.line)
+            .min_by_key(|f| f.place.column.abs_diff(p.column))?;
+        Some(doc.line_number(f.end.saturating_sub(1)))
+    }
+
+    pub fn document<'a>(&'a self, docs: &'a Docs) -> Option<&'a Doc> {
+        let path = &self.hit.place.path;
+        let doc = match self.source.as_ref()? {
+            PreviewSource::Buffer { id, revision } => {
+                let d = docs.get(id)?;
+                (d.revision == *revision && same_path(path, &d.path)).then_some(d)?
+            }
+            PreviewSource::File { doc: d, .. } => {
+                // An editor snapshot that arrived after readFile takes precedence.
+                match by_path(docs, path) {
+                    Some(open) => (open.text == d.text).then_some(open)?,
+                    None => d.as_ref(),
+                }
+            }
+        };
+        (!doc.dirty && doc.lang != "rust").then_some(doc)
+    }
+
+    // Excerpts preserve raw tabs. Only the target line may have a leading
+    // ellipsis. Align it using the original and displayed UTF-8 target offsets.
+    pub fn line_origin(&self, doc: &Doc, line: usize) -> Option<usize> {
+        if line == self.hit.place.line
+            && let Some(target) = self.target_byte
+        {
+            doc.offset(line, self.hit.place.column)?.checked_sub(target)
+        } else {
+            doc.lines.get(line.checked_sub(1)?).copied()
+        }
+    }
+
+    pub fn symbol(&self, doc: &Doc, offset: usize) -> Option<Place> {
+        let i = doc.names.binary_search_by_key(&offset, |&(a, _)| a).ok()?;
+        let (start, end) = doc.names[i];
+        let line = doc.line_number(start);
+        let shown = self.snippet.lines().nth(line.checked_sub(self.start)?)?;
+        let relative = start.checked_sub(self.line_origin(doc, line)?)?;
+        let name = doc.text.get(start..end)?;
+        (shown.get(relative..relative + name.len())? == name).then(|| Place {
+            path: doc.path.clone(),
+            name: name.to_owned(),
+            line,
+            column: doc.text[doc.lines[line - 1]..start].chars().count() + 1,
+        })
+    }
+
     pub fn fill(&mut self, text: &str, source: &str, end_line: Option<usize>) {
         let starts = line_starts(text);
         if let Some(s) = row(text, &starts, self.hit.place.line) {

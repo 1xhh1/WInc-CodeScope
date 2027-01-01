@@ -7,6 +7,7 @@ from compat_smoke import capture, check
 from index_smoke import names, press, put, snapshot
 from macro_smoke import host, start
 from reader_smoke import node
+from preview_smoke import source_links
 from smoke import spot
 
 
@@ -145,6 +146,34 @@ def exercise(exe, base, colors):
         navigate("Second", 2, driver, 2, direct)
         h.click("expand-all")
         h.see(complete, "已锁定")
+        # The pinned center, inspected editor and next file are all different.
+        # A clean-file switch must leave the original preview usable.
+        press(h.plugin, h.graph, "First", "peek")
+        h.see(complete, "编辑器缓冲区")
+        preview("First")
+        before = source_links(h.screen, "Setup")
+        assert len(before) == 1
+        q = capture(h.user)
+        h.click(before[0])
+        check(q, board, 1, 6)
+        h.see(complete, "已锁定")
+        other = snapshot(3, board, "Setup")
+        other["modified"] = False
+        if colors:
+            h.send("winc/documentOpened", other)
+        h.send("winc/selectionChanged", {k:v for k,v in other.items() if k != "text"})
+        req = h.take("winc/getEditor")
+        h.send(id=req["id"], result=other)
+        for stage in ("正在检查条件", "按条件过滤调用"):
+            h.see(complete, stage)
+            preview("First")
+            assert source_links(h.screen, "Setup") == before, "lost source links after editor switch"
+        q = capture(h.user)
+        h.click(source_links(h.screen, "Finish")[0])
+        check(q, board, 4, 6)
+        h.see(complete, "已锁定")
+        preview("First")
+        print("PASS: repeated preview navigation across three files with condition refresh", colors)
         print("PASS: pinned cross-file calls, delayed conditional filters, direct and full depth", colors)
 
 

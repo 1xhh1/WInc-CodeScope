@@ -1,9 +1,10 @@
-# CodeScope 1.10.0
+# CodeScope 1.11.0
 
 Recommended Winc Git source for editor colors and updates: https://github.com/1xhh1/CodeScope-colors.git . Existing lite subscriptions stay on lite.
 
 ## Recent changes
 
+- **1.11.0** Click a C/C++ name in an eye preview to open its definition or declaration in Winc. Pin the graph to keep reading the same preview across files. Ambiguous names open a list of locations.
 - **1.10.0** Large graphs refresh faster. Page through all callers and call sites beyond the first 80, or collapse while expansion is in progress. Rebuild older indexes once if macro calls are missing. Analysis adds C/C++ data flow and AI context. Trace sources and uses, choose related code and preview Markdown before copying it locally. Save and resume up to 12 reading sessions per workspace from Bookmarks. Check unsaved code and notes before sharing.
 - **1.9.1** Separates the current cursor from saved bookmarks. Fold files, search by line and column, and use **With notes** to find annotated locations. Clearing all bookmarks now asks for confirmation.
 - **1.9.0** Groups the panel into Calls, Analysis, Bookmarks and Project. Choose Trace in Calls to walk one branch at a time and return to any previous step.
@@ -20,6 +21,8 @@ Recommended Winc Git source for editor colors and updates: https://github.com/1x
 - **1.4.1**: Preserve expanded branches across pinned navigation and filter refreshes; Collapse all returns to direct calls and Expand all walks the current reachable graph.
 - **1.4.0**: Exact matching by default for symbol search and outline; definition file and line above the graph; whole-graph collapse, depth and call-site details.
 - **1.3.0**: Redesigned variable and reference views with clickable types, hidden unresolved C library calls and callback candidates.
+
+Click a C/C++ name in the source preview to open its definition or declaration in Winc. Hover to underline a name. If several locations match, choose one in the panel. If no match is available, Winc opens the occurrence you clicked. Lock the graph with Ctrl+Alt+L to keep its center while browsing.
 
 Click an eye to preview. The active eye is filled. Click it again to close, or choose another eye. Use Call site to inspect each occurrence and Definition to return without moving the editor. The checked frame indicates auto preview.
 
