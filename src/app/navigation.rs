@@ -13,6 +13,10 @@ pub struct GraphOptions {
     pub max_depth: usize,
     #[serde(default)]
     pub hide_center_file: bool,
+    #[serde(default)]
+    pub group_by: GroupBy,
+    #[serde(default)]
+    pub prefixes: String,
     pub hide_macros: bool,
     pub resolved_only: bool,
     pub levels: usize,
@@ -95,7 +99,9 @@ impl App {
         self.graph.auto_expanded = false;
         self.chooser = None;
         self.selected = None;
-        self.offsets = [0; 2];
+        // Both whole-graph commands expose every direct call, including
+        // members of a previously folded display group.
+        self.reset_groups(true);
         for node in &mut self.graph.nodes {
             node.expanded = false;
         }
@@ -307,7 +313,7 @@ impl App {
                 self.fold_all(matches!(id, "expand-all" | "reopen-graph"));
                 return true;
             }
-            "graph-options" => {
+            "graph-options" | "group-options" => {
                 self.options.visible = !self.options.visible;
                 self.render();
                 return true;
@@ -350,6 +356,8 @@ impl App {
                 self.options = GraphOptions {
                     visible: true,
                     hide_center_file: self.options.hide_center_file,
+                    group_by: self.options.group_by,
+                    prefixes: self.options.prefixes.clone(),
                     ..Default::default()
                 }
             }

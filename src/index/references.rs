@@ -97,7 +97,12 @@ impl Doc {
     pub fn member_key(&self, name: &str, offset: usize) -> Option<String> {
         self.member_key_in(name, offset, None)
     }
-    fn member_key_in(&self, name: &str, offset: usize, tree: Option<&Tree>) -> Option<String> {
+    pub(crate) fn member_key_in(
+        &self,
+        name: &str,
+        offset: usize,
+        tree: Option<&Tree>,
+    ) -> Option<String> {
         if !self.is_field(offset) {
             return None;
         }
@@ -128,7 +133,11 @@ impl Doc {
     pub(crate) fn member_chain(&self, offset: usize) -> Option<(String, Vec<String>)> {
         self.member_chain_in(offset, &parse_tree(self)?)
     }
-    fn member_chain_in(&self, offset: usize, tree: &Tree) -> Option<(String, Vec<String>)> {
+    pub(crate) fn member_chain_in(
+        &self,
+        offset: usize,
+        tree: &Tree,
+    ) -> Option<(String, Vec<String>)> {
         let field = tree
             .root_node()
             .named_descendant_for_byte_range(offset, offset + 1)?;

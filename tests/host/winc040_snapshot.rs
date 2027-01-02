@@ -2198,6 +2198,10 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
         // editor insertion point, including a second click in the same preview.
         send(&press_named(&mut app,"maximize-graph"));
         reader_frame!("relationships");
+        let named_suffix = |app:&App, prefix:&str, suffix:&str| {
+            app.hits.plugin_page.iter().find(|(r,h)|r.w>0. && r.h>0. && h.id.starts_with(prefix) && h.id.ends_with(suffix))
+                .unwrap_or_else(||panic!("missing actual hit {prefix}*{suffix}")).1.id.to_string()
+        };
         for (w,dark) in [(624,true),(336,false),(256,true)] {
             app.palette=if dark {Arc::clone(&dark_palette)} else {Arc::clone(&light)};
             send(&panel_size(&mut app,w,1040));
@@ -2251,10 +2255,99 @@ fn codescope_graph(locale: &str, width: u32, controls: bool, bookmarks_only: boo
                 let after=reader_frame!("preview-lines-");
                 assert!(after.contains("ControlMode") && after.contains("control.c"));
                 eye_status(&app,Some("ControlMode"));
+                assert!(after.contains("selected-symbol") && after.contains("#08665f"));
+                assert_eq!(after.matches("#08665f").count(),1);
                 save(&app,&format!("source-{label}-{locale}-{w}-opened"));
+                if label == "var" {
+                    assert!(after.contains("#d6eee8"));
+                    for (cmd,ready) in [("-refs","report-tree"),("-writes","report-tree"),("-flow","flow-results")] {
+                        let key = named_suffix(&app,"sel-",cmd);
+                        send(&press_named(&mut app,&key));
+                        let report=reader_frame!(ready);
+                        assert!(report.contains("mode") && report.contains("control.c"));
+                        if cmd=="-writes" {
+                            assert!(report.contains(if zh {"✓ 写入"}else{"✓ Write"}));
+                            // The excerpt is split into colored spans. Assert exact locations of
+                            // mode++, mode += 2 and mode = 4, excluding the read on line 6.
+                            for loc in [" L3:3"," L7:5"," L11:5"," L15:5"] {
+                                assert!(report.contains(loc), "missing {loc} in writes");
+                            }
+                            assert!(!report.contains(" L6:7"));
+                        }
+                        save(&app,&format!("p0{cmd}-{locale}-{w}"));
+                        send(&press_named(&mut app,"report-close"));
+                        reader_frame!("selected-symbol");
+                    }
+                }
+                if label == "call" {
+                    assert!(after.contains("-peek") && !after.contains("-center\""));
+                    for (cmd,dest,content,location) in [
+                        ("-back","control.c",pinned_main,"ApplyPins();"),
+                        ("-forward","driver.c",pinned_driver,"ApplyPins(void)")
+                    ] {
+                        let key = named_suffix(&app,"pos-",cmd);
+                        send(&press_named(&mut app,&key));
+                        let (request,ack)=received.recv_timeout(limit).expect("missing jump history handoff");
+                        assert_eq!(request.targets.len(),1);
+                        assert_eq!(request.targets[0].path,dir.join(dest));
+                        ack.send(true).unwrap();
+                        app.open_files_for_caller(&request.targets,None);
+                        let start=Instant::now();
+                        while app.editor.active().unwrap().is_pending() {
+                            app.poll_loads();
+                            assert!(start.elapsed()<limit);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        let tab=app.editor.active().unwrap();
+                        assert_eq!(tab.path.as_ref(),Some(&dir.join(dest)));
+                        assert_eq!(tab.selection.head,content.find(location).unwrap());
+                        let navigated=reader_frame!("selected-symbol");
+                        assert!(navigated.contains("ControlMode"));
+                        eye_status(&app,Some("ControlMode"));
+                        save(&app,&format!("p0{cmd}-{locale}-{w}"));
+                    }
+                }
+                if label == "size" {
+                    let key=named_suffix(&app,"sel-","-clear");
+                    send(&press_named(&mut app,&key));
+                    let clean=reader_frame!("preview-lines-");
+                    assert!(!clean.contains("selected-symbol") && !clean.contains("#08665f"));
+                    let key=named_suffix(&app,"pos-","-dismiss");
+                    send(&press_named(&mut app,&key));
+                    assert!(!reader_frame!("preview-lines-").contains("-dismiss"));
+                }
             }
             send(&press_named(&mut app,"close"));
             reader_frame!("relationships");
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("graph-group-file");
+            send(&press_named(&mut app,"graph-group-file"));
+            reader_frame!("bucket-");
+            send(&press_named(&mut app,"graph-options"));
+            reader_frame!("bucket-");
+            assert_eq!(count_cards(&app),1);
+            save(&app,&format!("p0-groups-closed-{locale}-{w}"));
+            send(&graph_click(&mut app,"bucket-","driver.c"));
+            let opened=reader_frame!("ApplyPins");
+            assert!(opened.contains("WakeRadio") && !opened.contains("TimerTick"));
+            save(&app,&format!("p0-groups-open-{locale}-{w}"));
+            send(&graph_click(&mut app,"peek-","ApplyPins"));
+            reader_frame!("preview-lines-");
+            eye_status(&app,Some("ApplyPins"));
+            send(&press_named(&mut app,"groups-close"));
+            assert!(!reader_frame!("bucket-").contains("preview-symbol"));
+            send(&press_named(&mut app,"groups-open"));
+            reader_frame!("TimerTick");
+            send(&press_named(&mut app,"layout"));
+            let list=reader_frame!("bucket-");
+            assert!(list.contains("ApplyPins") && !list.contains(r#""relationships""#));
+            save(&app,&format!("p0-groups-list-{locale}-{w}"));
+            send(&press_named(&mut app,"layout"));
+            reader_frame!("relationships");
+            send(&press_named(&mut app,"graph-group-none"));
+            let original=reader_frame!("relationships");
+            assert!(original.contains("ApplyPins") && !original.contains("bucket-"));
+            eprintln!("Verified P0 {locale} {w} native symbol highlights, references, writes, flow, history, groups and list");
             eprintln!("Verified preview symbol clicks {locale} {w}: local declaration, cross-file function and two scrolled occurrences in editor");
         }
         // Optional larger fixture for capturing real in-progress frames, isolated

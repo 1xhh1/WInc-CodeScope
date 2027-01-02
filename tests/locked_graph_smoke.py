@@ -63,6 +63,11 @@ def exercise(exe, base, colors):
 
         # A completed preview must not blink or read again on either render.
         reply_file(request_write())
+        q = capture(h.user)
+        h.click(source_links(h.screen, "Last")[0])
+        check(q, board, 3, 6)
+        h.see(manual, "selected-symbol")
+        preview("Write")
         for enabled in [False, True]:
             h.click("profile-link")
             h.see(manual, "工作区文件")
@@ -72,6 +77,8 @@ def exercise(exe, base, colors):
                 h.see(manual, "按条件过滤调用")
                 preview("Write")
                 assert "工作区文件" in h.screen
+                assert node(h, "selected-symbol")["spans"][0]["text"] == "Last"
+                assert "#08665f" in h.screen and "-back" in h.screen
             else:
                 assert "按条件过滤调用" not in h.screen and "正在检查条件" not in h.screen
         close_write()

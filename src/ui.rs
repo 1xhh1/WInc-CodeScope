@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Panel, RefFilter, Task, View},
+    app::{App, GroupBy, GroupRow, Panel, RefFilter, Task, View},
     diagram::{fit, text_units},
     index::Folders,
     model::*,
@@ -7,7 +7,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 mod bookmarks;
+mod grouping;
 mod reading;
+mod selection;
 mod source_line;
 mod workspace;
 use workspace::*;
@@ -665,7 +667,7 @@ fn graph_controls(app: &App, out: &mut Vec<Value>) {
         lang.text("Display, filter and expand", "显示、过滤与展开"),
         "icons/filter.svg",
         "",
-        f.active() || f.visible,
+        f.active() || f.visible || f.group_by != GroupBy::None,
     ));
     tools.push(maximize(app, Panel::Graph));
     if app.panel != Panel::Graph && panel_width(app) >= 560 {
@@ -709,6 +711,7 @@ fn graph_options(app: &App, out: &mut Vec<Value>) {
     }
     display.push(file_toggle);
     out.push(strip(display));
+    grouping::options(app, out);
     out.push(json!({"type":"input","id":"exclude-names","value":f.exclude,"placeholder":lang.text("Exclude names · log*, trace","排除函数名 · log*, trace")}));
     out.push(json!({
             "type":"input",
@@ -1702,6 +1705,9 @@ pub fn render(app: &App) -> Vec<Value> {
         out.extend(report(app));
         return out;
     }
+    if app.task == Task::Calls || app.reader.visible() {
+        selection::positions(app, &mut out);
+    }
     if let Some(file) = app.reader.mode {
         out.extend(symbol_browser(app, file == View::Outline));
         return out;
@@ -1764,6 +1770,9 @@ pub fn render(app: &App) -> Vec<Value> {
         }
         if app.graph_preview && app.preview.is_some() {
             used += preview_limit(app) + 12;
+            if app.preview.as_ref().is_some_and(|v| v.selection.is_some()) {
+                used += if app.width < 380 { 108 } else { 70 };
+            }
         }
         height.saturating_sub(used) as i32
     });
@@ -1840,6 +1849,12 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
         if app.graph.expanding.is_some() {
             out.push(hint(app.lang.text("Expanding…", "正在展开…")));
         }
+        let viewport = if app.options.group_by != GroupBy::None && !app.trace.active {
+            grouping::status(app, out);
+            viewport.map(|v| v - 40)
+        } else {
+            viewport
+        };
         if app.trace.active && !app.reader.visible() {
             trace_content(app, out, place);
         } else if app.show_list {
@@ -1859,6 +1874,10 @@ fn graph_content(app: &App, out: &mut Vec<Value>, viewport: Option<i32>) {
                 items.push(hint(heading(app, dir, roots.len())));
                 if roots.is_empty() {
                     items.push(hint(empty(app, dir)));
+                }
+                if app.options.group_by != GroupBy::None {
+                    grouping::list(app, dir, &mut items);
+                    continue;
                 }
                 let visible = crate::diagram::visible_nodes(&app.graph, dir);
                 let range = branch_group(app, dir, visible.len(), &mut items);
@@ -2204,8 +2223,10 @@ fn preview(app: &App, out: &mut Vec<Value>) {
         references["subtle"] = json!(true);
         open["compact"] = json!(width < 580);
     }
+    if view.selection.is_none() {
+        controls.push(references);
+    }
     controls.extend([
-        references,
         open,
         icon(
             "close",
@@ -2249,6 +2270,9 @@ fn preview(app: &App, out: &mut Vec<Value>) {
         items.push(strip(controls));
     }
     let doc = view.document(&app.docs);
+    if let Some(s) = view.selection.as_ref().filter(|_| doc.is_some()) {
+        selection::actions(app, s, &mut items);
+    }
     if !view.snippet.is_empty() {
         items.push(json!({"type":"separator"}));
         let digits = (view.start + view.snippet.lines().count().saturating_sub(1))
@@ -2275,7 +2299,15 @@ fn preview(app: &App, out: &mut Vec<Value>) {
                     |start, end| {
                         let base = origin?;
                         doc?.names.binary_search(&(base + start, base + end)).ok()?;
-                        Some(format!("src-{}-{}", app.preview_id, base + start))
+                        let offset = base + start;
+                        let highlight = view.selection.as_ref().and_then(|s| {
+                            if s.offset == offset {
+                                Some(true)
+                            } else {
+                                s.matches.binary_search(&offset).ok().map(|_| false)
+                            }
+                        });
+                        Some((format!("src-{}-{offset}", app.preview_id), highlight))
                     },
                 );
                 // Expand tabs only for display, after matching the original bytes.
@@ -2308,7 +2340,10 @@ fn preview(app: &App, out: &mut Vec<Value>) {
         items.push(source);
     }
     let mut info = view.info.clone();
-    if doc.is_some_and(|d| !d.names.is_empty()) && !view.snippet.is_empty() {
+    if view.selection.is_none()
+        && doc.is_some_and(|d| !d.names.is_empty())
+        && !view.snippet.is_empty()
+    {
         info.push_str(l.text("  ·  Click a name to open in Winc", "  ·  点击符号跳转"));
     }
     items.push(hint(info));

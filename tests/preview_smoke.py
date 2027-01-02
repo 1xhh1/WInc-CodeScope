@@ -196,6 +196,51 @@ def exercise_links(exe, base):
             h.jump(location)
             wait_preview(h, "Inspect")
             assert "已锁定" in h.screen
+        def action(prefix, suffix):
+            key, = [n["id"] for n in all_nodes(json.loads(h.screen))
+                    if n.get("id", "").startswith(prefix + "-") and n["id"].endswith("-" + suffix)]
+            return key
+
+        def selected(word):
+            heading = find_id(json.loads(h.screen), "selected-symbol")
+            assert heading["spans"][0]["text"] == word
+            assert h.screen.count("#08665f") == 1 and "已锁定" in h.screen
+
+        h.click(links("cfg")[1])
+        h.jump(at(file, 2, 11))
+        wait_preview(h, "Inspect")
+        selected("cfg")
+        assert h.screen.count("#d6eee8") == 3
+        obsolete = action("sel", "refs")
+        # Go back to the precise Chinese/emoji-prefixed occurrence, not the declaration.
+        h.click(action("pos", "back"))
+        h.jump(at(file, 3, source.splitlines()[2].index("cfg") + 1))
+        wait_preview(h, "Inspect")
+        h.click(action("pos", "forward"))
+        h.jump(at(file, 2, 11))
+        wait_preview(h, "Inspect")
+        h.click(links("level")[0])
+        h.jump(at(types, 1, 22))
+        wait_preview(h, "Inspect")
+        selected("level")
+        assert h.screen.count("#d6eee8") == 1
+        h.click(obsolete)
+        h.click(action("sel", "owner"))
+        h.jump(at(types, 1, 31))
+        wait_preview(h, "Inspect")
+        h.click(action("sel", "writes"))
+        h.take("winc/render", lambda _: "report-tree" in h.screen)
+        assert "Settings.level" in h.screen and "✓ 写入" in h.screen and file.name in h.screen
+        h.click("report-close")
+        wait_preview(h, "Inspect")
+        selected("level")
+        h.click(action("sel", "clear"))
+        wait_preview(h, "Inspect")
+        assert not find_id(json.loads(h.screen), "selected-symbol")
+        assert "#08665f" not in h.screen
+        h.click(action("pos", "dismiss"))
+        wait_preview(h, "Inspect")
+        assert "-dismiss" not in h.screen
         old = links("cfg")[1]
         h.click(links("Duplicate")[0])
         h.take("winc/render", lambda _: "candidate-tree" in h.screen)
@@ -206,6 +251,9 @@ def exercise_links(exe, base):
         h.jump(at(second, 2, 6))
         h.take("winc/render", lambda _: "candidate-tree" not in h.screen)
         assert find_id(json.loads(h.screen), "preview-symbol")["text"] == "Inspect"
+        selected("Duplicate")
+        assert action("sel", "peek")
+        assert "-center\"" not in h.screen
         h.click(links("Duplicate")[0])
         h.take("winc/render", lambda _: "candidate-tree" in h.screen)
         press(h.plugin, h.graph, "Start", "peek")

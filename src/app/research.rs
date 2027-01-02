@@ -34,6 +34,7 @@ pub struct Research {
     pub sites: bool,
     pub callbacks: bool,
     pub flow: bool,
+    pub include_updates: bool,
     pub previous: Option<Box<Research>>,
     pub depth: usize,
     pub page: usize,
@@ -64,7 +65,7 @@ impl Research {
     pub fn shows(&self, access: Access) -> bool {
         self.path
             || self.filter.accepts(access)
-            || self.flow
+            || (self.flow || self.include_updates && self.filter == RefFilter::Write)
                 && access == Access::Both
                 && matches!(self.filter, RefFilter::Read | RefFilter::Write)
     }
@@ -72,7 +73,12 @@ impl Research {
         self.result
             .rows
             .iter()
-            .filter(|row| filter.accepts(row.access))
+            .filter(|row| {
+                filter.accepts(row.access)
+                    || self.include_updates
+                        && filter == RefFilter::Write
+                        && row.access == Access::Both
+            })
             .count()
     }
     pub fn visible(&self) -> usize {
@@ -87,12 +93,18 @@ impl App {
     pub(super) fn no_symbol(&mut self) {
         self.send("winc/notify",json!({"message":self.lang.text("Select an identifier first.","请先将光标放在标识符上。")}));
     }
-    fn begin_references(&mut self, found: Option<(String, Job)>) {
+    pub(super) fn begin_references(&mut self, found: Option<(String, Job)>, writes: bool) {
         if let Some((title, job)) = found {
             self.next += 1;
             self.research = Research {
                 stamp: self.next,
                 title,
+                filter: if writes {
+                    RefFilter::Write
+                } else {
+                    RefFilter::All
+                },
+                include_updates: writes,
                 job: Some(job),
                 due: Some(Instant::now() + Duration::from_millis(50)),
                 ..Default::default()
@@ -104,14 +116,14 @@ impl App {
     }
     pub(super) fn start_references_doc(&mut self, doc: &Doc, line: usize, column: usize) {
         let found = self.index.references(&self.docs, doc, (line, column));
-        self.begin_references(found);
+        self.begin_references(found, false);
     }
     pub(super) fn start_references(&mut self, at: (u64, usize, usize)) {
         let found = self
             .docs
             .get(&at.0)
             .and_then(|doc| self.index.references(&self.docs, doc, (at.1, at.2)));
-        self.begin_references(found);
+        self.begin_references(found, false);
     }
     pub(super) fn start_references_place(&mut self, place: Place) {
         let open = self.docs.values().find(|d| same_path(&d.path, &place.path));
@@ -119,7 +131,7 @@ impl App {
             let found = self
                 .index
                 .references(&self.docs, doc, (place.line, place.column));
-            self.begin_references(found);
+            self.begin_references(found, false);
         } else {
             self.ask(
                 "winc/readFile",
@@ -271,13 +283,13 @@ impl App {
     pub(super) fn flow_unavailable(&mut self) {
         self.send("winc/notify",json!({"message":self.lang.text("Cannot identify one C/C++ variable. Check the definition or the index.","无法确定唯一的 C/C++ 变量，请核对定义和索引。")}));
     }
-    fn flow_query(&self, doc: &Doc, at: (usize, usize)) -> Option<(String, Job)> {
+    pub(super) fn flow_query(&self, doc: &Doc, at: (usize, usize)) -> Option<(String, Job)> {
         let mode = flow::Options {
             flags: self.profiles.linked.then(|| self.defines.clone()),
         };
         self.index.query_refs(&self.docs, doc, at, Some(mode))
     }
-    fn begin_flow(&mut self, query: Option<(String, Job)>, follow: bool) {
+    pub(super) fn begin_flow(&mut self, query: Option<(String, Job)>, follow: bool) {
         let Some((title, job)) = query else {
             self.flow_unavailable();
             return;
@@ -419,7 +431,9 @@ impl App {
                 return true;
             }
             "preview-references" => {
-                if let Some(place) = self.preview.as_ref().map(|v| v.hit.place.clone()) {
+                if let Some(sel) = self.preview.as_ref().and_then(|v| v.selection.as_ref()) {
+                    self.preview_action(&format!("sel-{}-refs", sel.stamp));
+                } else if let Some(place) = self.preview.as_ref().map(|v| v.hit.place.clone()) {
                     self.start_references_place(place);
                 } else {
                     self.no_symbol();

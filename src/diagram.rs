@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::fmt::Write;
+mod grouped;
 
 const NODE: i32 = 60;
 const STEP: i32 = NODE + 12;
@@ -528,6 +529,10 @@ pub(crate) fn visible_nodes(graph: &Graph, dir: Direction) -> Vec<usize> {
 // Store a position in traversal order, independent of page size or layout.
 // Explicit page buttons set it to the first new row and override selection.
 pub fn anchor(app: &mut App, i: usize) {
+    if app.options.group_by != crate::app::GroupBy::None {
+        app.reveal_group(i);
+        return;
+    }
     let dir = app.graph.nodes[i].dir;
     if let Some(at) = visible_nodes(&app.graph, dir)
         .iter()
@@ -971,7 +976,11 @@ pub fn render(app: &App, place: &Place, viewport: Option<i32>) -> Value {
     } else {
         app.width as i32
     };
-    let (mut d, center, baseline, h) = branches(app, place, width, viewport);
+    let (mut d, center, baseline, h) = if app.options.group_by != crate::app::GroupBy::None {
+        grouped::layout(app, width, viewport)
+    } else {
+        branches(app, place, width, viewport)
+    };
     d.graph_actions(app, center, baseline);
     if app.locked {
         let (px, py) = (center.x + 2, baseline - 11);

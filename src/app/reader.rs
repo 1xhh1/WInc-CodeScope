@@ -286,10 +286,24 @@ impl App {
         let Some(at) = view.symbol(doc, offset) else {
             return;
         };
-        let (declaration, mut targets) = self.index.search(&self.docs).preview_navigation(&at, doc);
+        // Resolve the target and every visible occurrence with the same syntax
+        // tree. A field click must not parse the buffer once per occurrence.
+        let tree = doc
+            .is_field(offset)
+            .then(|| crate::index::references::parse_tree(doc))
+            .flatten();
+        let (declaration, mut targets) =
+            self.index
+                .search(&self.docs)
+                .preview_navigation(&at, doc, tree.as_ref());
         if let Some(map) = &self.profiles.map {
             targets.retain(|p| map.state(p) != crate::preproc::State::Off);
         }
+        let stamp = self.next.wrapping_add(1);
+        let selection =
+            self.describe_symbol(doc, at.clone(), offset, &targets, stamp, tree.as_ref());
+        self.next = stamp;
+        self.preview.as_mut().unwrap().selection = Some(selection);
         self.cancel_navigation();
         self.candidates = None;
         match targets.len() {
@@ -300,12 +314,12 @@ impl App {
                     "No definition or declaration found for {}. Opening the occurrence in Winc.",
                     "未找到 {} 的定义或声明，将打开源码中的使用位置。", at.name)}),
                 );
-                self.jump(at);
+                self.jump_from_preview(at);
             }
-            1 => self.jump(targets.pop().unwrap()),
+            1 => self.jump_from_preview(targets.pop().unwrap()),
             _ => {
                 // Keep the preview visible while the user chooses a location.
-                self.show_candidates(declaration, targets, Some(self.preview_id));
+                self.show_candidates(declaration, targets, Some(stamp));
             }
         }
     }
@@ -530,7 +544,10 @@ impl App {
                 self.highlight_current();
             }
         }
-        if self.reader.auto && self.reader.mode != Some(View::Project) {
+        if self.reader.auto
+            && self.reader.mode != Some(View::Project)
+            && !self.following_preview_jump()
+        {
             self.context_preview();
         }
     }

@@ -107,6 +107,7 @@ impl App {
             || state.options.max_depth > 8
             || state.options.exclude.len() > 2048
             || state.options.file_filter.len() > 1024
+            || state.options.prefixes.len() > 1024
             || state
                 .profiles
                 .iter()

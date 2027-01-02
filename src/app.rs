@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub mod context;
+mod grouping;
+pub use grouping::{GroupBy, GroupRow, Grouped};
 mod navigation;
+mod preview_nav;
 mod profiles;
 mod project;
 mod reader;
@@ -144,11 +147,13 @@ pub struct App {
     semantic_deadline: Option<Instant>,
     semantic_results: [Option<Value>; 2],
     pub trail: Trail,
+    pub positions: preview_nav::Positions,
     pub project: Project,
     pub context: context::Context,
     pub scenes: scenes::Scenes,
     pub research: Research,
     pub options: GraphOptions,
+    pub groups: grouping::GroupState,
     pub graph: Graph,
     pub preview: Option<Preview>,
     pub preview_id: u64,
@@ -284,6 +289,7 @@ impl App {
         self.send("winc/watchSelection", json!({"enabled":true}));
     }
     fn workspace(&mut self, p: &Value) {
+        self.positions = Default::default();
         self.project = Project::default();
         self.scenes = scenes::Scenes::default();
         self.context = context::Context::default();
@@ -698,6 +704,7 @@ impl App {
             "winc/pageClosed" if self.opened => {
                 self.save_project();
                 self.opened = false;
+                self.positions = Default::default();
                 self.close_context();
                 self.scenes.open = false;
                 self.graph.expanding = None;
@@ -739,6 +746,31 @@ impl App {
                 });
                 self.stop_semantic();
                 self.cancel(Cancel::All);
+            }
+            "winc/input" | "winc/submit"
+                if self.opened
+                    && p["page"] == "explore"
+                    && p["id"] == "graph-prefixes"
+                    && self.options.group_by == GroupBy::Prefix =>
+            {
+                let prefixes: String = p["value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(256)
+                    .collect();
+                if prefixes != self.options.prefixes {
+                    self.changed_project();
+                    let preview = self.preview_branch();
+                    self.options.prefixes = prefixes;
+                    self.reset_groups(false);
+                    if let Some(i) = preview {
+                        crate::diagram::anchor(self, i);
+                    }
+                }
+                if method == "winc/submit" {
+                    self.render();
+                }
             }
             "winc/input" | "winc/submit"
                 if self.opened && p["page"] == "explore" && p["id"] == "exclude-names" =>
@@ -898,6 +930,7 @@ impl App {
             .is_none_or(|(a, b)| !a.same(b))
         {
             self.trace.reset_path();
+            self.groups.set_all(false);
         }
         self.graph = Graph {
             center: center.clone(),
@@ -1074,15 +1107,23 @@ impl App {
                 }
             }
         }
-        let saved = self
+        // The editor can follow our link to a different function (or a header).
+        // Keep the selected source excerpt without lighting the new center's eye.
+        let following = self.following_preview_jump();
+        let mut saved = self
             .preview
             .take()
-            .filter(|v| same && v.target.is_some() && !self.reader.visible());
+            .filter(|v| !self.reader.visible() && (same && v.target.is_some() || following));
+        if !same && let Some(v) = &mut saved {
+            v.target = None;
+        }
         let automatic = self.reader.automatic;
         let shown = self.graph_preview;
         // A filter only changes edges. Keep the snippet or outstanding read
         // even when the condition worker finishes before the host replies.
-        let keep_read = saved.is_some() && refresh == Refresh::Filter;
+        let keep_read = saved.as_ref().is_some_and(|v| {
+            refresh == Refresh::Filter || v.selection.is_some() && v.document(&self.docs).is_some()
+        });
         self.reset_queries(
             center,
             if keep_read {
@@ -1955,7 +1996,10 @@ impl App {
         self.ask("winc/showPick",json!({"title":title,"items":items,"placeholder":self.lang.text("Filter by folder or file name", "输入目录或文件名筛选")}), Waiting::Pick(targets));
     }
     fn preview_is_current(&self, stamp: u64) -> bool {
-        stamp == self.preview_id
+        self.preview
+            .as_ref()
+            .and_then(|v| v.selection.as_ref())
+            .is_some_and(|s| s.stamp == stamp)
             && self
                 .preview
                 .as_ref()
@@ -2067,6 +2111,12 @@ impl App {
         if self.focus.is_some_and(|focus| focus != *dir) {
             return None;
         }
+        if !self.trace.active
+            && self.options.group_by != GroupBy::None
+            && !self.group_visible(*dir, path.last()?)
+        {
+            return None;
+        }
         let trace = if self.trace.active {
             self.trace_path()
         } else {
@@ -2142,7 +2192,7 @@ impl App {
         self.load_preview(hit);
         self.render();
     }
-    fn preview_kind(&self, p: &Place) -> &'static str {
+    pub(super) fn preview_kind(&self, p: &Place) -> &'static str {
         // The selected index row also knows about unopened files, prototypes
         // and macros that cannot be inferred from a returned source snippet.
         if self.reader.visible()
@@ -2319,6 +2369,10 @@ impl App {
             self.open_preview_symbol(key);
             return;
         }
+        if raw_id.starts_with("pos-") || raw_id.starts_with("sel-") {
+            self.preview_action(raw_id);
+            return;
+        }
         if raw_id == "candidate-close" {
             self.candidates = None;
             self.render();
@@ -2354,7 +2408,14 @@ impl App {
                 self.candidates = None;
                 self.cancel_navigation();
                 if from_preview {
-                    self.jump(place);
+                    let kind = self.preview_kind(&place);
+                    if let Some(s) = self.preview.as_mut().and_then(|v| v.selection.as_mut()) {
+                        s.target = Some(place.clone());
+                        if kind != "symbol" {
+                            s.kind = kind;
+                        }
+                    }
+                    self.jump_from_preview(place);
                 } else {
                     self.open_hit(Hit::local(place));
                 }
@@ -2416,11 +2477,15 @@ impl App {
                 | "forward"
                 | "reset"
                 | "trail"
-        ) || id.starts_with("graph-")
+        ) || id.starts_with("graph-") && !id.starts_with("graph-group-")
         {
             self.changed_project();
         }
-        if self.research_click(id, p) || self.navigation_click(id) || self.reader_click(id, p) {
+        if self.group_click(id)
+            || self.research_click(id, p)
+            || self.navigation_click(id)
+            || self.reader_click(id, p)
+        {
             return;
         }
         if self.macro_click(id) {
@@ -2449,7 +2514,11 @@ impl App {
                 _ => None,
             } {
                 if let Ok(n) = key.parse::<usize>()
-                    && n < self.graph.nodes.len()
+                    && n < if !self.trace.active && self.options.group_by != GroupBy::None {
+                        self.grouped(BOTH[slot]).rows.len()
+                    } else {
+                        self.graph.nodes.len()
+                    }
                 {
                     self.offsets[slot] = n;
                     self.render();
@@ -2656,6 +2725,7 @@ impl App {
             }
             "reset" => {
                 self.trail = Trail::default();
+                self.positions = Default::default();
                 if let Some(p) = &self.graph.center {
                     self.trail.visit(p);
                 }

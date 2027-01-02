@@ -1326,7 +1326,7 @@ impl<'a> Search<'a> {
         word: &str,
         offset: usize,
     ) -> Vec<crate::symbols::Extra> {
-        let mut symbols = self.typed_members(at, doc, word, offset);
+        let mut symbols = self.typed_members(at, doc, word, offset, None);
         if symbols.is_empty() {
             let suffix = format!(".{word}");
             symbols.extend(
@@ -1350,13 +1350,17 @@ impl<'a> Search<'a> {
         doc: &Doc,
         word: &str,
         offset: usize,
+        tree: Option<&tree_sitter::Tree>,
     ) -> Vec<crate::symbols::Extra> {
         let mut symbols = Vec::new();
-        if let Some(key) = doc.member_key(word, offset) {
+        if let Some(key) = doc.member_key_in(word, offset, tree) {
             symbols.extend(self.extra_named(&at.path, &key, false));
         }
         if symbols.is_empty()
-            && let Some((mut owner, fields)) = doc.member_chain(offset)
+            && let Some((mut owner, fields)) = match tree {
+                Some(t) => doc.member_chain_in(offset, t),
+                None => doc.member_chain(offset),
+            }
             && !fields.is_empty()
         {
             if let Some(next) = self
@@ -1409,15 +1413,26 @@ impl<'a> Search<'a> {
         self.sorted_symbols(at, symbols)
     }
     pub fn navigation(&self, at: &Place) -> (bool, Vec<Place>) {
-        self.navigate(at, by_path(self.docs, &at.path), false)
+        self.navigate(at, by_path(self.docs, &at.path), false, None)
     }
-    pub fn preview_navigation(mut self, at: &Place, doc: &'a Doc) -> (bool, Vec<Place>) {
+    pub fn preview_navigation(
+        mut self,
+        at: &Place,
+        doc: &'a Doc,
+        tree: Option<&tree_sitter::Tree>,
+    ) -> (bool, Vec<Place>) {
         if by_path(self.docs, &doc.path).is_none() {
             self.preview = Some(doc);
         }
-        self.navigate(at, Some(doc), true)
+        self.navigate(at, Some(doc), true, tree)
     }
-    fn navigate(&self, at: &Place, doc: Option<&Doc>, preview: bool) -> (bool, Vec<Place>) {
+    fn navigate(
+        &self,
+        at: &Place,
+        doc: Option<&Doc>,
+        preview: bool,
+        tree: Option<&tree_sitter::Tree>,
+    ) -> (bool, Vec<Place>) {
         if let Some(d) = doc
             && let Some((word, start)) = d.word_offset(at.line, at.column)
         {
@@ -1428,7 +1443,7 @@ impl<'a> Search<'a> {
                 if preview {
                     // Never turn an unknown field into an unrelated global or
                     // the only field with that spelling in a different type.
-                    let fields = self.typed_members(at, d, word, start);
+                    let fields = self.typed_members(at, d, word, start, tree);
                     if !fields.is_empty()
                         || !d.text[start + word.len()..].trim_start().starts_with('(')
                     {

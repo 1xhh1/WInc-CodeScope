@@ -509,7 +509,19 @@ pub enum PreviewSource {
     File { doc: Box<Doc>, editor: Option<u64> },
 }
 
+pub struct SelectedSymbol {
+    pub at: Place,
+    pub offset: usize,
+    pub matches: Vec<usize>,
+    pub kind: &'static str,
+    pub ty: Option<String>,
+    pub target: Option<Place>,
+    pub owner: Option<Place>,
+    pub stamp: u64,
+}
+
 pub struct Preview {
+    pub selection: Option<SelectedSymbol>,
     pub target: Option<PreviewTarget>,
     pub target_byte: Option<usize>,
     ui_lang: crate::locale::Lang,
@@ -525,6 +537,7 @@ impl Preview {
         Self {
             ui_lang,
             target: None,
+            selection: None,
             target_byte: None,
             hit,
             source: None,

@@ -48,6 +48,7 @@ impl Scene {
             && self.options.max_depth <= MAX_DEPTH
             && self.options.exclude.len() <= 2048
             && self.options.file_filter.len() <= 1024
+            && self.options.prefixes.len() <= 1024
             && valid(&self.center)
             && self.cursor.as_ref().is_none_or(valid)
             && self.chain.len() <= MAX_DEPTH
@@ -279,6 +280,8 @@ impl App {
         self.focus = s.focus;
         self.show_list = s.list;
         self.options = s.options;
+        self.groups.set_all(false);
+        self.positions = Default::default();
         self.options.visible = false;
         self.profiles.selected = s.profile;
         self.profiles.linked = s.linked;

@@ -46,7 +46,7 @@ pub(super) fn linked_spans(
     name: &str,
     ty: Option<&str>,
     target: Option<usize>,
-    link: impl Fn(usize, usize) -> Option<String>,
+    link: impl Fn(usize, usize) -> Option<(String, Option<bool>)>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let name = name.rsplit('.').next().unwrap_or(name);
@@ -71,8 +71,16 @@ pub(super) fn linked_spans(
             }
             json!(word)
         };
-        if let Some(id) = id {
+        if let Some((id, highlight)) = id {
             span["link"] = json!(id);
+            if let Some(selected) = highlight {
+                span["bg"] = json!(if selected { "#08665f" } else { "#d6eee8" });
+                span["fg"] = json!(if selected { "#ffffff" } else { "#114d46" });
+                if selected {
+                    span["bold"] = json!(true);
+                    span["underline"] = json!(true);
+                }
+            }
         }
         out.push(span);
     }

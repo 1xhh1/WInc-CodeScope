@@ -3408,6 +3408,19 @@ fn preview_links_fit_winc_message_budget_with_four_hundred_dense_lines() {
     let mut app = preview_app(&text);
     app.width = 256;
     assert_eq!(preview_links(&app).len(), 2 + 399 * 60);
+    let last = preview_links(&app).pop().unwrap().1;
+    click(&mut app, &last);
+    assert_eq!(
+        app.preview
+            .as_ref()
+            .unwrap()
+            .selection
+            .as_ref()
+            .unwrap()
+            .matches
+            .len(),
+        1 + 399 * 60
+    );
     app.render();
     assert!(
         serde_json::to_vec(app.outbox.last().unwrap())
@@ -4589,3 +4602,5 @@ fn automatic_budget_still_allows_manual_expansion_of_a_late_branch() {
     assert!(!a.graph.clipped);
     assert_eq!(a.graph.roots[0].len(), MAX_BRANCHES);
 }
+
+mod p0;

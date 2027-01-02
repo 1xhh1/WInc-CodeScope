@@ -118,6 +118,24 @@ def exercise(exe, base):
         click(h, "graph-apply")
         assert counters(h)[0] - reads < count
         all_callers(h, expected)
+        # Walk the actual process's grouped graph. Both directions are present,
+        # but only the chosen file should be open. The exported graph is unchanged.
+        click(h, "graph-options")
+        click(h, "graph-group-file")
+        click(h, "graph-options")
+        assert names(h.graph) == {"Target"}
+        bucket, = [s for s in h.graph["hotspots"] if s["id"].startswith("bucket-")
+                   and "calls.c" in s["tooltip"]]
+        assert str(count) in bucket["tooltip"] and str(count + 100) in bucket["tooltip"]
+        click(h, bucket["id"])
+        all_callers(h, expected)
+        click(h, "groups-close")
+        assert names(h.graph) == {"Target"}
+        assert export(h) == rows
+        click(h, "groups-open")
+        all_callers(h, expected)
+        click(h, "graph-group-none")
+        all_callers(h, expected)
         click(h, "lock")
         press(h.plugin, h.graph, "Client512", "site")
         graph(h)
